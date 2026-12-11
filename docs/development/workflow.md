@@ -6,6 +6,8 @@ Use format, test, vet, race and warranted integration/security/perf evidence; lo
 
 ## Reproducible foundation check
 
-Use Go 1.26.12 on the 1.26 language baseline and configure writable Go build/module caches in sandboxes. Install it from the official Go release with its published checksum. Run `make check` (format, vet, standard and race tests, module verification) and run `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...`. Protected-branch and hosted CI results must be read separately from local proof.
+Use Go 1.27.5 or the approved patched successor and configure writable Go build/module caches in sandboxes. Install it from the official Go release with its published checksum. Run `make check` (format, vet, standard and race tests, module verification) and run `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...`. Protected-branch and hosted CI results must be read separately from local proof.
 
 The current architecture check rejects direct AWS/transport imports in domain and application services, and only the designated realtime adapter may import the upstream Centrifuge server library. Add direction tests for new boundaries. Runtime integration, secret scanning setup, dependency-review/SBOM, format compatibility, load and paid environment gates are tracked separately; the initial CI does not imply these have run.
+
+Toolchain decision: the initial scanner reported an uncalled Go 1.26.12 standard-library advisory (GO-2026-7038). JSON is planned for request processing, so the baseline is pinned at the fixed 1.27.5 rather than importing a known vulnerable future path.
