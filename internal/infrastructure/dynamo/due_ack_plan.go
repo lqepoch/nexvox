@@ -17,6 +17,41 @@ import (
 // 工作进程并核验代理发布成功的确认。本规划不证明客户端送达、租约实时有效、
 // 事务提交或策略权限；传入的时刻不代表服务商提交时刻。
 func planScheduledV2Acknowledge(p *duePlanner, table string, c dueConfig, f scheduledRetryFence, now time.Time) (*dynamodb.TransactWriteItemsInput, error) {
+	return planScheduledV2LiveFinish(p, table, c, f, now, scheduledFinishPublished)
+}
+
+// planScheduledV2FinalFailure plans exhaustion only for a known unsuccessful
+// broker operation on the last still-live attempt. A future caller must prove
+// that outcome and reconcile the transaction before reporting exhaustion. This
+// builder does not verify a broker failure witness. Do not call it on timeout,
+// cancellation or an otherwise ambiguous broker result.
+// planScheduledV2FinalFailure 仅规划最后一次有效租约内明确失败的代理操作。
+// 未来调用方必须证实该结果并核对事务，方可报告耗尽。本构建器不核验代理失败凭证。
+// 超时、取消或代理结果不明确时不得调用。
+func planScheduledV2FinalFailure(p *duePlanner, table string, c dueConfig, f scheduledRetryFence, now time.Time) (*dynamodb.TransactWriteItemsInput, error) {
+	return planScheduledV2LiveFinish(p, table, c, f, now, scheduledFinishExhausted)
+}
+
+type scheduledFinishTarget uint8
+
+const (
+	scheduledFinishPublished scheduledFinishTarget = iota + 1
+	scheduledFinishExhausted
+)
+
+func planScheduledV2LiveFinish(p *duePlanner, table string, c dueConfig, f scheduledRetryFence, now time.Time, target scheduledFinishTarget) (*dynamodb.TransactWriteItemsInput, error) {
+	var state, tokenDomain string
+	switch target {
+	case scheduledFinishPublished:
+		state, tokenDomain = "published", "nexvox-v2-due-ack-v1"
+	case scheduledFinishExhausted:
+		if f.generation != maxLeaseAttempts {
+			return nil, errDuePlan
+		}
+		state, tokenDomain = "exhausted", "nexvox-v2-due-live-exhaust-v1"
+	default:
+		return nil, errDuePlan
+	}
 	if p == nil || !validTable(table) || !f.route.Valid() || c.tenant != f.route.Tenant() ||
 		f.id.String() == "" || !validID(f.owner) || f.generation < 1 || f.generation > maxLeaseAttempts ||
 		f.revision <= uint64(f.generation) || f.revision == ^uint64(0) ||
@@ -53,7 +88,7 @@ func planScheduledV2Acknowledge(p *duePlanner, table string, c dueConfig, f sche
 		":now": number(nsNow), ":world": str(f.route.World().String()), ":channel": str(f.route.Channel().String()),
 		":rev": dueMarkerRevision(f.revision), ":version": dueMarkerRevision(uint64(c.version)),
 		":shards": dueMarkerRevision(uint64(c.shards)), ":shard": dueMarkerRevision(uint64(shard)),
-		":target": str("published"), ":next": dueMarkerRevision(f.revision + 1),
+		":target": str(state), ":next": dueMarkerRevision(f.revision + 1),
 	}
 	job := types.TransactWriteItem{Update: &types.Update{
 		TableName: &table, Key: map[string]types.AttributeValue{"pk": str(pk), "sk": str(outboxSK)},
@@ -61,7 +96,7 @@ func planScheduledV2Acknowledge(p *duePlanner, table string, c dueConfig, f sche
 		ExpressionAttributeNames: names, ExpressionAttributeValues: values,
 		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureNone,
 	}}
-	token := hash("nexvox-v2-due-ack-v1", table, pk, f.route.World().String(), f.route.Channel().String(), f.owner,
+	token := hash(tokenDomain, table, pk, f.route.World().String(), f.route.Channel().String(), f.owner,
 		strconv.FormatInt(f.generation, 10), strconv.FormatUint(f.revision, 10), duePK(dueLane{c, shard}),
 		strconv.Itoa(int(c.shards)), strconv.FormatInt(nsExpiry, 10), strconv.FormatInt(nsNow, 10))[:32]
 	return &dynamodb.TransactWriteItemsInput{ClientRequestToken: &token, TransactItems: []types.TransactWriteItem{job, marker[0]}}, nil
