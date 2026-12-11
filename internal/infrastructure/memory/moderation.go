@@ -19,9 +19,10 @@ var ErrModerationFull = errors.New("memory moderation pair capacity exhausted")
 // It neither survives restart nor shares state across processes.
 // 它既不会跨重启保留状态，也不会跨进程共享状态。
 type ModerationRepository struct {
-	gate     chan struct{}
-	capacity int
-	rows     map[moderation.Pair]moderation.Snapshot
+	gate        chan struct{}
+	auditedOnly bool
+	capacity    int
+	rows        map[moderation.Pair]moderation.Snapshot
 }
 
 var _ moderation.Repository = (*ModerationRepository)(nil)
@@ -58,6 +59,9 @@ func (r *ModerationRepository) Load(ctx context.Context, pair moderation.Pair) (
 // Capacity, malformed state, and context cancellation are never reported as a conflict.
 // 容量不足、状态无效及上下文取消均不会被报告为版本冲突。
 func (r *ModerationRepository) CompareAndSwap(ctx context.Context, expected uint64, next moderation.Snapshot) error {
+	if r != nil && r.auditedOnly {
+		return moderation.ErrUnavailable
+	}
 	if !validModerationSnapshot(expected, next) {
 		return moderation.ErrInvalid
 	}

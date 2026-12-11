@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -19,8 +20,9 @@ var ErrAuditDenied = errors.New("moderation mutation denied")
 // resolution. A generation is a fence input, not a validated grant.
 // AuditBinding 仅由可信认证及确切对方解析提供；代次是栅栏输入，不是已核验授权。
 type AuditBinding struct {
-	Actor, Peer Principal
-	Generation  uint64
+	Actor, Peer   Principal
+	Generation    uint64
+	GrantRevision uint64
 }
 
 // AuditedCommand identifies the exact logical owner-edge mutation on all retries.
@@ -76,15 +78,64 @@ func (p PreparedAudit) ReplayDigest() [32]byte { return p.digest }
 // MuteLimit 是权威来源在提交新静音时执行的限制。
 func (p PreparedAudit) MuteLimit() time.Duration { return p.maxMute }
 
+// Pair returns the canonical typed state key after checking the binding shape.
+// Pair 检查绑定形式后返回规范的类型化状态键。
+func (p PreparedAudit) Pair() (Pair, error) {
+	b := p.binding
+	if !b.Actor.valid() || !b.Peer.valid() || b.Actor.Tenant != b.Peer.Tenant || b.Actor.Subject == b.Peer.Subject || b.Generation == 0 || b.GrantRevision == 0 {
+		return Pair{}, ErrAuditDenied
+	}
+	return makePair(b.Actor, b.Peer), nil
+}
+
+// Transition derives a new owner edge from a current authoritative snapshot.
+// It never checks current grants or receipts; use only inside the commit fence.
+// Transition 从当前权威快照推导新的所有者关系；不检查当前授权或回执，仅在提交栅栏内使用。
+func (p PreparedAudit) Transition(current Snapshot, now time.Time) (Snapshot, error) {
+	pair, err := p.Pair()
+	if err != nil || !current.valid(pair) || now.IsZero() {
+		return Snapshot{}, ErrUnavailable
+	}
+	edge := &current.First
+	if p.binding.Actor.Subject == pair.Second() {
+		edge = &current.Second
+	}
+	m := p.mutation
+	if edge.Revision != m.ExpectedRevision {
+		return Snapshot{}, ErrConflict
+	}
+	if current.Revision == math.MaxUint64 {
+		return Snapshot{}, ErrUnavailable
+	}
+	switch m.Change {
+	case Block:
+		edge.Blocked = true
+	case Unblock:
+		edge.Blocked = false
+	case Mute:
+		if !m.Until.After(now) || m.Until.Sub(now) > p.maxMute {
+			return Snapshot{}, ErrInvalid
+		}
+		edge.MutedUntil = m.Until.UTC()
+	case Unmute:
+		edge.MutedUntil = time.Time{}
+	default:
+		return Snapshot{}, ErrInvalid
+	}
+	current.Revision++
+	edge.Revision++
+	return current, nil
+}
+
 // AuditedCommitter must atomically check current exact actor, peer, generation
-// and operation authority BEFORE receipt lookup or state mutation. Exact
+// and an affirmative per-action grant at exactly GrantRevision BEFORE receipt lookup or state mutation. Exact
 // authorized replay returns the original sequence, including after mute
 // expiry; changed replay or stale owner revision returns ErrConflict. New
 // operations validate time-dependent eligibility at the authorized write
 // boundary and atomically commit the owned edge, event and receipt. Use
 // canonical typed pair and owner for mutation state, never audit pseudonyms. ErrAuditDenied
 // conceals missing or revoked authority. Errors/timeouts do not prove rollback.
-// AuditedCommitter 必须先原子检查当前确切主体、对方、代次和操作权限，再查找回执或变更。
+// AuditedCommitter 必须先原子检查当前确切主体、对方、代次和确切版本的操作允许授权，再查找回执或变更。
 // 授权的原样重放返回原版本，即使静音已到期；变更重放或过期所有者版本返回 ErrConflict。
 // 新操作在可信写入边界校验与时钟有关的资格，同时提交所有者关系、事件和回执。
 // 变更状态使用规范类型的关系对和所有者，不使用审计化名。
@@ -130,7 +181,7 @@ func (s *AuditedService) Apply(ctx context.Context, b AuditBinding, c AuditedCom
 		return 0, ErrUnavailable
 	}
 	if !b.Actor.valid() || !b.Peer.valid() || b.Actor.Tenant != b.Peer.Tenant ||
-		b.Actor.Subject == b.Peer.Subject || b.Generation == 0 {
+		b.Actor.Subject == b.Peer.Subject || b.Generation == 0 || b.GrantRevision == 0 {
 		return 0, ErrAuditDenied
 	}
 	p, err := s.prepare(b, c)
