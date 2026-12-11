@@ -16,3 +16,4 @@
 - [Proposed: isolated outbox partitions](ADR-0014-isolated-outbox-partitions.md)
 - [Proposed: durable shared-route history](ADR-0015-durable-shared-route-history.md)
 - [Proposed: bounded outbox discovery](ADR-0016-bounded-outbox-discovery.md)
+- [Proposed: session revocation and bounded forced logout](ADR-0017-session-revocation.md)
