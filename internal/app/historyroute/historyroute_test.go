@@ -159,8 +159,13 @@ type restPage struct {
 
 func fetchREST(t *testing.T, server *httptest.Server, route channel.WorldChannelKey, bearerToken, cursor string) (int, []byte) {
 	t.Helper()
-	path := fmt.Sprintf("%s/v1/tenants/%s/worlds/%s/channels/%s/messages?pageSize=1",
-		server.URL, route.Tenant().String(), route.World().String(), route.Channel().String())
+	return fetchRESTWithSize(t, server, route, bearerToken, cursor, 1)
+}
+
+func fetchRESTWithSize(t *testing.T, server *httptest.Server, route channel.WorldChannelKey, bearerToken, cursor string, size uint32) (int, []byte) {
+	t.Helper()
+	path := fmt.Sprintf("%s/v1/tenants/%s/worlds/%s/channels/%s/messages?pageSize=%d",
+		server.URL, route.Tenant().String(), route.World().String(), route.Channel().String(), size)
 	if cursor != "" {
 		path += "&pageToken=" + url.QueryEscape(cursor)
 	}
