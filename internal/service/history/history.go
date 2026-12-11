@@ -4,6 +4,7 @@ package history
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"time"
 	"unicode/utf8"
@@ -119,6 +120,8 @@ type Page struct {
 type Service struct {
 	authorize Authorizer
 	reader    Reader
+	durable   DurableReader
+	lookback  time.Duration
 	cursor    *cursorCodec
 	config    Config
 }
@@ -126,7 +129,19 @@ type Service struct {
 // New constructs an explicit bounded history service; it opens no storage or listener.
 // New 构造具有明确边界的历史服务，不开启存储或监听器。
 func New(authorize Authorizer, reader Reader, config Config) (*Service, error) {
-	if authorize == nil || reader == nil || config.Now == nil ||
+	if reader == nil {
+		return nil, ErrUnavailable
+	}
+	s, err := newService(authorize, config)
+	if err != nil {
+		return nil, err
+	}
+	s.reader = reader
+	return s, nil
+}
+
+func newService(authorize Authorizer, config Config) (*Service, error) {
+	if authorize == nil || config.Now == nil ||
 		config.DefaultPageSize == 0 || config.DefaultPageSize > config.MaxPageSize || config.MaxPageSize > maxPageSize ||
 		config.Timeout <= 0 || config.Timeout > maxTimeout || config.CursorTTL <= 0 || config.CursorTTL > maxCursorTTL {
 		return nil, ErrUnavailable
@@ -138,13 +153,13 @@ func New(authorize Authorizer, reader Reader, config Config) (*Service, error) {
 	// The crypto primitive owns the initialized key; never retain the caller's key slice.
 	// 密码原语持有初始化后的密钥，不保留调用方的密钥切片。
 	config.CursorKey = nil
-	return &Service{authorize: authorize, reader: reader, cursor: cursor, config: config}, nil
+	return &Service{authorize: authorize, cursor: cursor, config: config}, nil
 }
 
 // List reauthorizes the caller before handling cursor contents or reading a page.
 // List 在处理游标内容或读取分页前重新授权当前主体。
 func (s *Service) List(ctx context.Context, actor Actor, query Query) (Page, error) {
-	if ctx == nil || s.authorize == nil || s.reader == nil || s.cursor == nil {
+	if ctx == nil || s == nil || s.authorize == nil || (s.reader == nil && s.durable == nil) || s.cursor == nil {
 		return Page{}, ErrUnavailable
 	}
 	if !query.Route.Valid() {
@@ -182,10 +197,15 @@ func (s *Service) List(ctx context.Context, actor Actor, query Query) (Page, err
 	if !validTime(now) {
 		return Page{}, ErrUnavailable
 	}
+	durable := s.durable != nil
 	bind := binding(actor, query.Route, filter, size)
+	if durable {
+		bind = append(bind, "nexvox-durable-history"...)
+		bind = binary.BigEndian.AppendUint64(bind, uint64(s.lookback))
+	}
 	token := cursorState{issued: now, expires: now.Add(s.config.CursorTTL)}
 	if query.Cursor != "" {
-		token, valid = s.cursor.open(query.Cursor, bind, now, s.config.CursorTTL)
+		token, valid = s.cursor.open(query.Cursor, bind, now, s.config.CursorTTL, durable)
 		if !valid {
 			return Page{}, ErrInvalid
 		}
@@ -194,18 +214,42 @@ func (s *Service) List(ctx context.Context, actor Actor, query Query) (Page, err
 	if window.Through.IsZero() || window.Through.After(token.issued) {
 		window.Through = token.issued
 	}
+	if durable {
+		if window.From.IsZero() {
+			window.From = window.Through.Add(-s.lookback)
+		}
+		if !validTime(window.From) || window.Through.Sub(window.From) > 7*24*time.Hour {
+			return Page{}, ErrInvalid
+		}
+	}
 	if !window.From.IsZero() && window.From.After(window.Through) {
 		return Page{Messages: []message.Envelope{}}, nil
 	}
 	if token.after.ID.String() != "" && !inWindow(token.after.AcceptedAt, window) {
 		return Page{}, ErrInvalid
 	}
-	rows, err := s.reader.ReadHistory(ctx, ReadQuery{Actor: actor, Route: query.Route, Window: window,
-		After: token.after, Limit: int(size) + 1})
-	if err != nil || ctx.Err() != nil || len(rows) > int(size)+1 || !validRows(rows, window, token.after) {
+	read := ReadQuery{Actor: actor, Route: query.Route, Window: window, After: token.after, Limit: int(size) + 1}
+	var rows []message.Envelope
+	var more bool
+	if durable {
+		result, err := s.durableRead(ctx, read, token.authority, size)
+		if err != nil {
+			return Page{}, err
+		}
+		rows, more = result.Messages, result.Next.valid()
+		token.authority = result.Next
+	} else {
+		var err error
+		rows, err = s.reader.ReadHistory(ctx, read)
+		if err != nil {
+			return Page{}, ErrUnavailable
+		}
+		more = len(rows) > int(size)
+	}
+	if ctx.Err() != nil || len(rows) > read.Limit || !validRows(rows, window, token.after) {
 		return Page{}, ErrUnavailable
 	}
-	if query.Cursor != "" || len(rows) > int(size) {
+	if query.Cursor != "" || more {
 		// Do not release a continuation result after expiry or issue an already expired token.
 		// 游标到期后不公开续页结果，也不签发已经到期的新游标。
 		completedAt := s.config.Now().UTC()
@@ -221,7 +265,7 @@ func (s *Service) List(ctx context.Context, actor Actor, query Query) (Page, err
 	}
 	page := Page{Messages: make([]message.Envelope, min(len(rows), int(size)))}
 	copy(page.Messages, rows)
-	if len(rows) > int(size) {
+	if more {
 		last := page.Messages[len(page.Messages)-1]
 		token.after = Anchor{AcceptedAt: last.AcceptedAt(), ID: last.ID()}
 		next, ok := s.cursor.seal(token, bind)
