@@ -39,6 +39,10 @@ func TestMeasureLoopbackSDK(t *testing.T) {
 		report.Missing != 0 || report.Duplicate != 0 || report.Foreign != 0 || report.ClientErrors != 0 {
 		t.Fatalf("unexpected reconciliation report: %+v", report)
 	}
+	if report.Warmup == nil || report.Warmup.Witnessed != 24 || report.Warmup.Publishes < 3 ||
+		report.PublishCallMS == nil || report.PublishCallMS.Samples != 12 {
+		t.Fatalf("warmup not separately witnessed/accounted: %+v", report)
+	}
 	if report.PublishStartToCallbackMS.P50 <= 0 || report.ScheduledToCallbackMS.P99 < report.PublishStartToCallbackMS.P99 ||
 		report.DeliveryWindowMS <= 0 || report.DeliveryPerSecond <= 0 {
 		t.Fatalf("unexpected timing: %+v", report)
