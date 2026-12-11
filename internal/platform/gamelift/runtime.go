@@ -67,11 +67,12 @@ type Config struct {
 // Runtime runs one GameLift process lifecycle. It does not open a listener.
 // Runtime 运行一次 GameLift 进程生命周期，不会自行开启监听。
 type Runtime struct {
-	sdk     ServerSDK
-	life    *lifecycle.Lifecycle
-	config  Config
-	healthy atomic.Bool
-	ran     atomic.Bool
+	sdk              ServerSDK
+	life             *lifecycle.Lifecycle
+	config           Config
+	healthy          atomic.Bool
+	startupAdmission sync.Mutex
+	ran              atomic.Bool
 }
 
 // NewRuntime creates a lifecycle bridge for a fresh, not-ready node.
@@ -84,11 +85,13 @@ func NewRuntime(sdk ServerSDK, life *lifecycle.Lifecycle, cfg Config) (*Runtime,
 	return &Runtime{sdk: sdk, life: life, config: cfg}, nil
 }
 
-// SetDependenciesHealthy supplies a non-blocking health input. The input starts
-// false and must be set true before Run; probes also require local readiness.
-// SetDependenciesHealthy 设置无阻塞的依赖健康状态。初始为假，Run 前须设为真；
-// 健康探针还要求本地节点就绪。
+// SetDependenciesHealthy updates health and serializes that update with initial
+// local admission. Probe reads remain lock-free and also require local readiness.
+// SetDependenciesHealthy 更新健康标记，并与初始本地准入串行化。探针读取仍无锁，
+// 且要求本地节点就绪。
 func (r *Runtime) SetDependenciesHealthy(healthy bool) {
+	r.startupAdmission.Lock()
+	defer r.startupAdmission.Unlock()
 	r.healthy.Store(healthy)
 }
 
@@ -161,6 +164,9 @@ func (r *Runtime) Run(ctx context.Context) (result error) {
 	if err := runCtx.Err(); err != nil {
 		return err
 	}
+	if !r.healthy.Load() {
+		return ErrUnhealthy
+	}
 	readyAttempted = true
 	if r.sdk.ProcessReady(server.ProcessParameters{
 		Port: r.config.Port,
@@ -194,8 +200,10 @@ func (r *Runtime) Run(ctx context.Context) (result error) {
 		return ctx.Err()
 	case runCtx.Err() != nil:
 		return nil
-	case !r.life.MarkReady():
-		return nil
+	}
+	opened, err := r.openAdmission()
+	if err != nil || !opened {
+		return err
 	}
 
 	for {
@@ -216,4 +224,15 @@ func (r *Runtime) Run(ctx context.Context) (result error) {
 			}
 		}
 	}
+}
+
+// Do not hold this gate across SDK callbacks; callbacks can change health.
+// SDK 回调可能更改健康状态，不得跨越 SDK 回调持有此锁。
+func (r *Runtime) openAdmission() (bool, error) {
+	r.startupAdmission.Lock()
+	defer r.startupAdmission.Unlock()
+	if !r.healthy.Load() {
+		return false, ErrUnhealthy
+	}
+	return r.life.MarkReady(), nil
 }
