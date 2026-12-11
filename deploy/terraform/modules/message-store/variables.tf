@@ -15,8 +15,10 @@ variable "region" {
   nullable    = false
 
   validation {
-    condition     = can(regex("^[a-z]{2}(-[a-z0-9]+)+-[0-9]+$", var.region))
-    error_message = "region must have the form of an AWS region code, e.g. us-east-1."
+    # Keep the offline shape aligned with internal/platform/preflight.
+    # 与 internal/platform/preflight 的离线区域格式校验保持一致。
+    condition     = length(var.region) <= 64 && can(regex("^[a-z]{2}(-[a-z0-9]+)+-[1-9][0-9]?$", var.region))
+    error_message = "region must be a canonical region-shaped code of at most 64 characters, e.g. us-east-1."
   }
 }
 
