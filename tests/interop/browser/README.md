@@ -38,3 +38,48 @@ References: [Debian Chromium package](https://packages.debian.org/en/stable/chro
 - From real browser JavaScript, submit the same body and idempotency key twice and assert the same immutable ID with only witnessed acceptance. Check a changed-body replay conflicts if supported by the fixture and that an already-aborted send never crosses the proxy. Record browser/compiler/app revisions and distinguish the result from Node Fetch, browser login, or a deployed endpoint.
 
 后续应在正常沙盒中用一次性配置启动固定版本浏览器，实际构建浏览器 SDK 和本地服务，通过仅在字面回环可访问的同源测试端点校验相同请求重放、已证实接收及取消。在验证完成前不得把 Node Fetch 当作浏览器结果，也不得宣称部署或 CORS 已验证。
+
+## Owned loopback fixture (no Chromium launch)
+
+On Linux with previously verified Go 1.27.5, Node 24.24.0, TypeScript 5.8.3
+and a warmed Go module cache, run:
+
+```sh
+tests/interop/browser/verify-local.sh /absolute/go /absolute/node /absolute/tsc
+```
+
+This builds the actual `cmd/nexvox-local` and browser SDK, checks relay
+rejections, and runs the checked-in page assertions with a small **Node-only**
+DOM and Origin shim. It is a host/relay/module contract check, not browser
+evidence. It downloads nothing and never starts Chromium. The wrapper uses
+only the fresh host, relay, and SDK artifacts it builds from this checkout;
+it does not accept a preexisting upstream URL, host process, or SDK module.
+
+The fixture owns both IPv4 loopback listeners. Its browser-facing relay accepts
+only one exact send path, same-origin POST with the fixture marker, and bounded
+requests/responses; it does not use proxies, DNS, redirects, forwarded headers
+or a browser credential store. The actual host sees only a generated synthetic
+bearer from a disposable owner-only fixture, not the browser marker. The
+relay exposes no history, CORS, WebSocket, ingress policy or production endpoint.
+Its CSP permits only same-origin scripts and connections and forbids frames;
+this is defense in depth, not a browser process or network sandbox. The
+response guard checks bounded JSON and rejects a literal bearer echo. It is
+not a sanitizer for an arbitrary backend. The SDK still sees the accepted
+response bytes and validates their contract.
+Run the fixture on an isolated local runner, never on a public interface or
+a machine shared with untrusted local processes.
+
+For browser acceptance, first qualify the approved Chromium binary with the
+sandboxed `about:blank` probe above. On that same isolated, loopback-only runner
+and with a new disposable profile, start the fixture using
+`browser-fixture --host /absolute/nexvox-local --module /absolute/client.mjs`.
+Use only artifacts you built from the reviewed checkout: direct `--host`
+is a trusted child executable, not proof of listener OS ownership, and
+`--module` is trusted page code. The relay treats the exact literal loopback
+readiness address as that child’s report, not as an independent identity check.
+Navigate only to the single origin the fixture prints. An approved browser controller must use
+a private pipe, never a DevTools TCP listener. Require the page's
+`#result` to change to `passed` under the normal browser sandbox. That assertion
+covers same-ID accepted-only replay, changed-body conflict and no fourth POST
+after a pre-aborted send. Until then keep browser/hosted CI held; the Node check
+does not establish browser, deployed CORS, Unity, Unreal or provider behavior.
