@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import {once} from "node:events";
+import {createServer} from "node:http";
+import {resolve} from "node:path";
+import {test} from "node:test";
+import {pathToFileURL} from "node:url";
+
+const {ApiError, NexVoxRestClient, ProtocolError} = await import(
+  pathToFileURL(resolve(process.env.NEXVOX_SDK_BUILD, "client.mjs")).href
+);
+
+const route = {tenantId: "tenant-a", worldId: "world-a", channelId: "general"};
+const path = "/v1/tenants/tenant-a/worlds/world-a/channels/general/messages";
+const credential = "synthetic.access.token";
+const accepted = {messageId: "message-1", milestones: ["DELIVERY_MILESTONE_ACCEPTED"]};
+const json = (data, status) => new Response(JSON.stringify(data), {status, headers: {"content-type": "application/json"}});
+
+test("sends once and follows history only when explicitly asked against real loopback HTTP", async () => {
+  const requests = [];
+  const tokenSignals = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({method: req.method, path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString()});
+    res.setHeader("Content-Type", "application/json");
+    if (req.method === "POST") {
+      res.statusCode = 202;
+      res.end(JSON.stringify(accepted));
+    } else if (req.url.includes("pageToken")) {
+      res.end(JSON.stringify({messages: []}));
+    } else {
+      res.end(JSON.stringify({
+        messages: [{messageId: "message-1", body: "原始正文", acceptedAt: "2026-12-11T12:00:00.000000007Z"}],
+        nextPageToken: "opaque.page_2",
+      }));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const c = new NexVoxRestClient({
+      origin: `http://127.0.0.1:${server.address().port}`,
+      bearerToken: (signal) => {
+        tokenSignals.push(signal);
+        return credential;
+      },
+    });
+    const {signal} = new AbortController();
+    assert.deepEqual(await c.sendMessage(route, "原始正文", "send-01", signal), accepted);
+    const page = await c.listMessages(route, {pageSize: 3, signal});
+    assert.equal(page.messages[0].acceptedAt, "2026-12-11T12:00:00.000000007Z");
+    assert.equal(page.nextPageToken, "opaque.page_2");
+    assert.equal(requests.length, 2);
+    assert.deepEqual(await c.listMessages(route, {pageSize: 3, pageToken: page.nextPageToken, signal}), {
+      messages: [], nextPageToken: "",
+    });
+    assert.deepEqual(tokenSignals, [signal, signal, signal]);
+    assert.deepEqual(requests.map(({method, path: target}) => ({method, target})), [
+      {method: "POST", target: path},
+      {method: "GET", target: `${path}?pageSize=3`},
+      {method: "GET", target: `${path}?pageSize=3&pageToken=opaque.page_2`},
+    ]);
+    assert.equal(requests[0].headers["idempotency-key"], "send-01");
+    assert.deepEqual(JSON.parse(requests[0].body), {body: "原始正文"});
+    assert.equal(requests[1].headers["idempotency-key"], undefined);
+    assert.ok(requests.every((r) => r.headers.authorization === `Bearer ${credential}`));
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("validates routes, keys, escaped body limits, and paging before obtaining credentials", async () => {
+  let credentialRequests = 0;
+  const c = new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: () => {credentialRequests++; return credential;},
+    fetch: async () => assert.fail("invalid request reached the transport"),
+  });
+  for (const bad of ["", "a/b", "a%2Fb", "illegal\n", "x".repeat(129), "a.b"]) {
+    await assert.rejects(c.sendMessage({...route, tenantId: bad}, "body", "send-01"), TypeError);
+    await assert.rejects(c.sendMessage(route, "body", bad), TypeError);
+  }
+  for (const bad of [-1, 0x100000000, NaN, 1.5]) {
+    await assert.rejects(c.listMessages(route, {pageSize: bad}), TypeError);
+  }
+  await assert.rejects(c.listMessages(route, {pageToken: "a/b"}), TypeError);
+  await assert.rejects(c.listMessages(route, {pageToken: "x".repeat(2049)}), TypeError);
+  await assert.rejects(c.sendMessage(route, "<".repeat(3000), "send-01"), TypeError);
+  await assert.rejects(c.sendMessage(route, "\uD800", "send-01"), TypeError);
+  assert.equal(credentialRequests, 0);
+  assert.throws(() => new NexVoxRestClient({origin: "http://api.example.invalid", bearerToken: () => credential}), TypeError);
+  assert.throws(() => new NexVoxRestClient({origin: "https://user:pass@example.invalid", bearerToken: () => credential}), TypeError);
+});
+
+test("canonical failure categories never trigger automatic request replay or disclose hidden reasons", async () => {
+  const variants = [
+    [400, "invalid_request", "no_retry"], [401, "unauthenticated", "no_retry"],
+    [403, "permission_denied", "no_retry"], [404, "not_found", "no_retry"],
+    [409, "conflict", "no_retry"], [429, "resource_exhausted", "retry_with_hint"],
+    [500, "internal", "no_retry"], [503, "unavailable", "retry_with_backoff"],
+  ];
+  for (const [status, reason, retry] of variants) {
+    let attempts = 0;
+    const c = new NexVoxRestClient({
+      origin: "https://api.example.invalid",
+      bearerToken: () => credential,
+      fetch: async (_url, options) => {
+        attempts++;
+        assert.equal(options.redirect, "error");
+        assert.equal(options.credentials, "omit");
+        assert.equal(options.cache, "no-store");
+        return json({reason, retry}, status);
+      },
+    });
+    await assert.rejects(c.sendMessage(route, "body", "same-id"), (error) => {
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.status, status);
+      assert.equal(error.reason, reason);
+      assert.equal(error.retry, retry);
+      return true;
+    });
+    assert.equal(attempts, 1);
+  }
+  const c = new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: () => credential,
+    fetch: async () => json({reason: "not_found", retry: "no_retry", tenant: "never expose"}, 404),
+  });
+  await assert.rejects(c.listMessages(route), (error) => error instanceof ProtocolError && !error.message.includes("never expose"));
+});
+
+test("rejects invalid lifecycle evidence, malformed responses, and excessive response bytes", async () => {
+  for (const [response, send] of [
+    [json({...accepted, milestones: ["DELIVERY_MILESTONE_READ"]}, 202), true],
+    [json({...accepted, milestones: ["DELIVERY_MILESTONE_ACCEPTED", "DELIVERY_MILESTONE_ACCEPTED"]}, 202), true],
+    [json({...accepted, milestones: ["DELIVERY_MILESTONE_ACCEPTED", "UNSPECIFIED"]}, 202), true],
+    [json({...accepted, messageId: "a/b"}, 202), true],
+    [json({messages: null}, 200), false],
+    [json({messages: [], nextPageToken: "/"}, 200), false],
+    [json({messages: [], nextPageToken: "prior"}, 200), false],
+    [new Response("not json", {status: 202}), true],
+    [new Response(" ".repeat(65537), {status: 202, headers: {"Content-Type": "application/json"}}), true],
+  ]) {
+    const c = new NexVoxRestClient({origin: "https://api.example.invalid", bearerToken: () => credential, fetch: async () => response});
+    await assert.rejects(send ? c.sendMessage(route, "body", "send-01") : c.listMessages(route, {pageToken: "prior"}), ProtocolError);
+  }
+});
+
+test("AbortSignal reaches Fetch and prevents sending after interrupted credential lookup", async () => {
+  const interrupted = new AbortController();
+  const before = new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: async (signal) => {
+      assert.equal(signal, interrupted.signal);
+      interrupted.abort();
+      return credential;
+    },
+    fetch: async () => assert.fail("canceled credential lookup reached Fetch"),
+  });
+  await assert.rejects(before.sendMessage(route, "body", "k", interrupted.signal), {name: "AbortError"});
+  const inFlight = new AbortController();
+  const during = new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: () => credential,
+    fetch: async (_url, {signal}) => {
+      assert.equal(signal, inFlight.signal);
+      inFlight.abort();
+      return json({messages: []}, 200);
+    },
+  });
+  await assert.rejects(during.listMessages(route, {signal: inFlight.signal}), {name: "AbortError"});
+});

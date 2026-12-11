@@ -1,0 +1,20 @@
+# C# NexVox REST v1 client
+
+This project is a .NET 10 REST client, using stock HttpClient and System.Text.Json with no NuGet dependencies. Supply an HTTPS origin and application-managed access credential. HTTP is only accepted for local loopback. The default handler neither follows redirects nor sends cookies. A custom handler must preserve those properties.
+
+本项目是 .NET 10 REST 客户端，使用 HttpClient 和 System.Text.Json，不依赖 NuGet 包。调用方提供 HTTPS 源站和访问凭据，仅本地回环允许 HTTP。默认处理器不跟随重定向，也不发送 Cookie；自定义处理器必须保留这些约束。
+
+```csharp
+using var client = new NexVox.Rest.RestClient(apiOrigin, GetBearerAsync);
+var route = new NexVox.Rest.ChannelRoute("tenant-a", "world-a", "general");
+var receipt = await client.SendMessageAsync(route, "Hello", Guid.NewGuid().ToString("N"), cancellationToken);
+var page = await client.ListMessagesAsync(route, pageSize: 20, cancellationToken: cancellationToken);
+```
+
+There is no automatic request replay. Reuse an idempotency key only for the same canonical send request. An accepted receipt does not imply any later event. A 404 does not disclose whether the resource exists.
+
+客户端不自动重试。仅在重放同一规范化发送请求时复用幂等键。接收回执不代表后续投递事件已经发生。404 不公开资源是否存在。
+
+Run `./verify.sh` with .NET SDK 10.0.405, or set `DOTNET` to its executable. This compiles the project and exercises real loopback Kestrel plus synthetic invalid-input and fault cases. These checks do not verify Unity runtime compatibility, Unity build integration, or any deployed authentication service.
+
+使用 .NET SDK 10.0.405 执行 `./verify.sh`，或通过 `DOTNET` 指定 SDK 可执行文件。验证包括编译、真实 Kestrel 回环以及模拟无效输入和故障，不覆盖 Unity 运行时、Unity 构建集成或部署后的身份验证服务。

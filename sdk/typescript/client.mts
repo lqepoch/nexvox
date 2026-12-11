@@ -1,0 +1,291 @@
+/** A world-local route selector, not an authenticated actor.
+ * 世界内的路由选择参数，不是已认证主体。 */
+export interface ChannelRoute {
+  readonly tenantId: string;
+  readonly worldId: string;
+  readonly channelId: string;
+}
+
+/** Each value represents only the named delivery evidence.
+ * 每个值仅代表对应事件的投递凭证。 */
+export type DeliveryMilestone =
+  | "DELIVERY_MILESTONE_ACCEPTED"
+  | "DELIVERY_MILESTONE_PERSISTED"
+  | "DELIVERY_MILESTONE_PUBLISHED"
+  | "DELIVERY_MILESTONE_DELIVERED"
+  | "DELIVERY_MILESTONE_READ";
+
+/** An acceptance receipt, not a delivery guarantee.
+ * 接收回执，不保证送达。 */
+export interface SendReceipt {
+  readonly messageId: string;
+  readonly milestones: readonly DeliveryMilestone[];
+}
+
+/** A visible history record, without recipient receipt information.
+ * 可见的历史消息不含收件人回执。 */
+export interface HistoryMessage {
+  readonly messageId: string;
+  readonly body: string;
+  readonly acceptedAt: string;
+}
+
+/** One authorized page and its opaque continuation, if any.
+ * 一页获准访问的消息及其可选的后续不透明游标。 */
+export interface HistoryPage {
+  readonly messages: readonly HistoryMessage[];
+  readonly nextPageToken: string;
+}
+
+/** Client inputs and injectable browser-compatible dependencies.
+ * 客户端参数以及可注入的浏览器兼容依赖。 */
+export interface ClientOptions {
+  readonly origin: string;
+  readonly bearerToken: (signal?: AbortSignal) => string | Promise<string>;
+  readonly fetch?: typeof globalThis.fetch;
+}
+
+/** Per-call controls for reading a history page.
+ * 查询消息历史的一次性控制参数。 */
+export interface HistoryOptions {
+  readonly pageSize?: number;
+  readonly pageToken?: string;
+  readonly signal?: AbortSignal;
+}
+
+const statuses = {
+  400: ["invalid_request", "no_retry"],
+  401: ["unauthenticated", "no_retry"],
+  403: ["permission_denied", "no_retry"],
+  404: ["not_found", "no_retry"],
+  409: ["conflict", "no_retry"],
+  429: ["resource_exhausted", "retry_with_hint"],
+  500: ["internal", "no_retry"],
+  503: ["unavailable", "retry_with_backoff"],
+} as const;
+
+type CanonicalFailure = (typeof statuses)[keyof typeof statuses];
+
+/** A recognized, sanitized server failure. A 404 never distinguishes absence from concealment.
+ * 已识别且不含内部细节的服务端错误；404 不区分资源不存在和被隐藏。 */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly reason: CanonicalFailure[0],
+    readonly retry: CanonicalFailure[1],
+  ) {
+    super(reason);
+    this.name = "ApiError";
+  }
+}
+
+/** The response did not match the public REST contract.
+ * 响应不符合公开 REST 契约。 */
+export class ProtocolError extends Error {
+  constructor() {
+    super("Unexpected NexVox response.");
+    this.name = "ProtocolError";
+  }
+}
+
+const milestones = [
+  "DELIVERY_MILESTONE_ACCEPTED",
+  "DELIVERY_MILESTONE_PERSISTED",
+  "DELIVERY_MILESTONE_PUBLISHED",
+  "DELIVERY_MILESTONE_DELIVERED",
+  "DELIVERY_MILESTONE_READ",
+] as const;
+const allowedMilestones = new Set<unknown>(milestones);
+const encoder = new TextEncoder();
+const maxRequestBytes = 16 * 1024;
+const maxEncodedBodyBytes = maxRequestBytes - 256;
+const maxCursorBytes = 2048;
+const maxFailureBytes = 64 * 1024;
+const maxHistoryBytes = 16 * 1024 * 1024;
+
+function isID(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 128 && !/[^A-Za-z0-9_-]/.test(value);
+}
+
+function isCursor(value: unknown): value is string {
+  return typeof value === "string" && value.length <= maxCursorBytes && !/[^A-Za-z0-9._~-]/.test(value);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function exactShape(o: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): boolean {
+  return required.every((key) => Object.hasOwn(o, key)) &&
+    Object.keys(o).every((key) => required.includes(key) || optional.includes(key));
+}
+
+function originURL(origin: string): string {
+  const parsed = new URL(origin);
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+  if ((parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) ||
+      parsed.pathname !== "/" || parsed.username || parsed.password || parsed.href !== `${parsed.origin}/`) {
+    throw new TypeError("Use an HTTPS origin, or HTTP on loopback for local tests.");
+  }
+  return parsed.origin;
+}
+
+function channelPath(route: ChannelRoute): string {
+  const {tenantId, worldId, channelId} = route;
+  if (!isID(tenantId) || !isID(worldId) || !isID(channelId)) {
+    throw new TypeError("Invalid world-local channel ID.");
+  }
+  return `/v1/tenants/${tenantId}/worlds/${worldId}/channels/${channelId}/messages`;
+}
+
+function encodeBody(body: string): string {
+  if (typeof body !== "string" || /[\uD800-\uDFFF]/u.test(body)) {
+    throw new TypeError("Invalid message text.");
+  }
+  // Match the server's conservative escaped-size calculation before sending.
+  // 发送前按服务端保守的转义后字节数计算大小。
+  const encoded = JSON.stringify(body).replace(/[<>&\u2028\u2029]/gu, "\\u0000");
+  const request = JSON.stringify({body});
+  if (encoder.encode(encoded).length > maxEncodedBodyBytes || encoder.encode(request).length > maxRequestBytes) {
+    throw new TypeError("Message exceeds the REST send budget.");
+  }
+  return request;
+}
+
+function isBearer(token: string): boolean {
+  return typeof token === "string" && token.length > 0 && token.length <= maxRequestBytes &&
+    !/[^A-Za-z0-9._~+/=-]/.test(token) && /^[A-Za-z0-9._~+/-]+=*$/.test(token);
+}
+
+function accepted(value: unknown): SendReceipt {
+  if (!isObject(value) || !exactShape(value, ["messageId", "milestones"]) ||
+      !isID(value.messageId) || !Array.isArray(value.milestones) ||
+      !value.milestones.every((m) => allowedMilestones.has(m)) ||
+      new Set(value.milestones).size !== value.milestones.length ||
+      !value.milestones.includes("DELIVERY_MILESTONE_ACCEPTED")) {
+    throw new ProtocolError();
+  }
+  return {messageId: value.messageId, milestones: value.milestones as DeliveryMilestone[]};
+}
+
+function history(value: unknown): HistoryPage {
+  if (!isObject(value) || !exactShape(value, ["messages"], ["nextPageToken"]) || !Array.isArray(value.messages) ||
+      (Object.hasOwn(value, "nextPageToken") && !isCursor(value.nextPageToken))) {
+    throw new ProtocolError();
+  }
+  const messages = value.messages.map((m: unknown): HistoryMessage => {
+    if (!isObject(m) || !exactShape(m, ["messageId", "body", "acceptedAt"]) ||
+        !isID(m.messageId) || typeof m.body !== "string" || typeof m.acceptedAt !== "string" ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(m.acceptedAt) ||
+        /[\r\n]/.test(m.acceptedAt) || !Number.isFinite(Date.parse(m.acceptedAt))) {
+      throw new ProtocolError();
+    }
+    return {messageId: m.messageId, body: m.body, acceptedAt: m.acceptedAt};
+  });
+  return {messages, nextPageToken: typeof value.nextPageToken === "string" ? value.nextPageToken : ""};
+}
+
+async function jsonResponse(response: Response, maxBytes: number): Promise<unknown> {
+  if (response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json" ||
+      response.body === null) {
+    void response.body?.cancel().catch(() => {});
+    throw new ProtocolError();
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", {fatal: true});
+  let text = "";
+  let bytes = 0;
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) throw new ProtocolError();
+      text += decoder.decode(value, {stream: true});
+    }
+    return JSON.parse(text + decoder.decode()) as unknown;
+  } catch {
+    void reader.cancel().catch(() => {});
+    throw new ProtocolError();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** Browser-compatible REST v1 client with no automatic application retries.
+ * 兼容浏览器的 REST v1 客户端，不进行应用层自动重试。 */
+export class NexVoxRestClient {
+  readonly #origin: string;
+  readonly #token: ClientOptions["bearerToken"];
+  readonly #fetch: typeof globalThis.fetch;
+
+  constructor(options: ClientOptions) {
+    this.#origin = originURL(options.origin);
+    this.#token = options.bearerToken;
+    this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  /** Submit once. On an explicit replay, reuse the key only with the same canonical request.
+   * 只提交一次。显式重放时，原键仅可用于同一个规范化请求。 */
+  async sendMessage(route: ChannelRoute, body: string, idempotencyKey: string, signal?: AbortSignal): Promise<SendReceipt> {
+    if (!isID(idempotencyKey)) throw new TypeError("Invalid idempotency key.");
+    const url = this.#origin + channelPath(route);
+    const requestBody = encodeBody(body);
+    const result = await this.#request(url, {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "Idempotency-Key": idempotencyKey},
+      body: requestBody,
+    }, 202, maxFailureBytes, signal);
+    return accepted(result);
+  }
+
+  /** Fetch one page. This method does not follow cursors automatically.
+   * 查询一页，不自动追踪后续游标。 */
+  async listMessages(route: ChannelRoute, options: HistoryOptions = {}): Promise<HistoryPage> {
+    const url = new URL(this.#origin + channelPath(route));
+    if (options.pageSize !== undefined) {
+      if (!Number.isInteger(options.pageSize) || options.pageSize < 0 || options.pageSize > 0xffffffff) {
+        throw new TypeError("Invalid page size.");
+      }
+      url.searchParams.set("pageSize", String(options.pageSize));
+    }
+    if (options.pageToken !== undefined) {
+      if (!isCursor(options.pageToken)) throw new TypeError("Invalid page token.");
+      if (options.pageToken !== "") url.searchParams.set("pageToken", options.pageToken);
+    }
+    const result = history(await this.#request(url.toString(), {method: "GET"}, 200, maxHistoryBytes, options.signal));
+    if ((options.pageSize && result.messages.length > options.pageSize) ||
+        (result.nextPageToken !== "" && result.nextPageToken === options.pageToken)) {
+      throw new ProtocolError();
+    }
+    return result;
+  }
+
+  async #request(url: string, init: RequestInit, expected: number, limit: number, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
+    const token = await this.#token(signal);
+    signal?.throwIfAborted();
+    if (!isBearer(token)) throw new TypeError("Invalid bearer credential.");
+    const headers = new Headers(init.headers);
+    headers.set("Accept", "application/json");
+    headers.set("Authorization", `Bearer ${token}`);
+    const response = await this.#fetch(url, {...init, headers, cache: "no-store", credentials: "omit", redirect: "error", signal: signal ?? null});
+    signal?.throwIfAborted();
+    let value: unknown;
+    try {
+      value = await jsonResponse(response, response.status === expected ? limit : maxFailureBytes);
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+    signal?.throwIfAborted();
+    if (response.status === expected) return value;
+    const failure = statuses[response.status as keyof typeof statuses];
+    if (!failure || (init.method === "GET" && response.status === 409) ||
+        !isObject(value) || !exactShape(value, ["reason", "retry"]) ||
+        value.reason !== failure[0] || value.retry !== failure[1]) {
+      throw new ProtocolError();
+    }
+    throw new ApiError(response.status, failure[0], failure[1]);
+  }
+}
