@@ -1,0 +1,261 @@
+// Package dynamo builds transactional DynamoDB requests behind the storage adapter.
+// dynamo 包在存储适配器内部构造 DynamoDB 事务请求。
+package dynamo
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"time"
+	"unicode/utf8"
+
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+)
+
+const (
+	schemaVersion = "nexvox-outbox-v1"
+	receiptSK     = "RECEIPT"
+	messageSK     = "MESSAGE"
+	outboxSK      = "OUTBOX"
+	maxBodyBytes  = 16 * 1024
+	requestBudget = 3 * time.Second
+)
+
+// Intentionally omit provider exceptions: they can contain stored item contents.
+// 有意省略服务商异常正文，因为它可能包含已存储的条目内容。
+var (
+	// ErrInvalid is a malformed request or configuration.
+	// ErrInvalid 表示请求或配置有误。
+	ErrInvalid = errors.New("invalid DynamoDB outbox request")
+	// ErrConflict is an incompatible replay or an already used message ID.
+	// ErrConflict 表示重放内容不匹配或消息标识已被使用。
+	ErrConflict = errors.New("DynamoDB outbox conflict")
+	// ErrCorrupt is a stored receipt that fails schema or integrity checks.
+	// ErrCorrupt 表示已存储回执未通过模式或完整性校验。
+	ErrCorrupt = errors.New("invalid stored DynamoDB outbox receipt")
+	// ErrDeferred is a known contention or capacity rejection.
+	// ErrDeferred 表示已知的事务争用或容量拒绝。
+	ErrDeferred = errors.New("DynamoDB outbox write deferred")
+	// ErrUnknown means no receipt was confirmed; retry the same logical request.
+	// ErrUnknown 表示尚未确认回执；请重试同一逻辑请求。
+	ErrUnknown = errors.New("DynamoDB outbox write not confirmed")
+)
+
+// Client is the narrow AWS SDK for Go v2 request seam. The caller owns all
+// credential, transport, and endpoint configuration.
+// Client 是精简的 AWS Go SDK v2 请求边界。凭证、传输和端点由调用方配置。
+type Client interface {
+	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
+}
+
+var _ Client = (*dynamodb.Client)(nil)
+
+// Repository writes message, outbox, and idempotency records to a single table.
+// This is the write-side adapter; it does not authorize, publish, claim or replay outbox jobs.
+// Repository 在单表写入消息、发件箱和幂等记录。本适配器只负责写入，
+// 不负责授权、发布、认领或重放发件箱任务。
+type Repository struct {
+	client Client
+	table  string
+}
+
+// Receipt is the confirmed original message for a logical write request.
+// Receipt 是逻辑写请求已确认提交的原始消息。
+type Receipt struct {
+	Route    channel.WorldChannelKey
+	Envelope message.Envelope
+}
+
+// NewRepository accepts a preconfigured client and a literal table name.
+// NewRepository 接收预配置客户端和字面量表名。
+func NewRepository(client Client, table string) (*Repository, error) {
+	if client == nil || !validTable(table) {
+		return nil, ErrInvalid
+	}
+	return &Repository{client: client, table: table}, nil
+}
+
+// Append commits three conditional puts. If the write may have succeeded, it
+// reads the authoritative receipt with strong consistency. An absent receipt
+// cannot disprove an ambiguous write still in flight.
+// Append 提交三个条件写入。如写入可能成功，则强一致读取权威回执。
+// 没有读到回执，并不证明尚在途中的写入一定失败。
+func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
+	body := envelope.Body()
+	accepted, err := envelope.AcceptedAt().MarshalText()
+	if err != nil || !route.Valid() || !validID(actor) || !validID(idempotencyKey) ||
+		envelope.ID().String() == "" || envelope.AcceptedAt().IsZero() || len(body) > maxBodyBytes || !utf8.ValidString(body) {
+		return Receipt{}, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestBudget)
+	defer cancel()
+
+	tenant, world, topic := route.Tenant().String(), route.World().String(), route.Channel().String()
+	intent := hash(schemaVersion, tenant, world, topic, body)
+	receiptPK := "TENANT#" + tenant + "#SEND#" + hash(actor, idempotencyKey)
+	messagePK := "TENANT#" + tenant + "#MESSAGE#" + envelope.ID().String()
+	acceptedAt := string(accepted)
+	token := hash(r.table, receiptPK, messagePK, intent, acceptedAt)[:32]
+
+	msg := item(messagePK, messageSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
+	msg["body"] = str(body)
+	outbox := item(messagePK, outboxSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
+	outbox["state"] = str("pending")
+	receipt := item(receiptPK, receiptSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
+	receipt["intent"] = str(intent)
+	receipt["body_hash"] = str(hash(body))
+
+	_, writeErr := r.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		ClientRequestToken: &token,
+		TransactItems:      []types.TransactWriteItem{r.put(msg), r.put(outbox), r.put(receipt)},
+	}, singleAttempt)
+	if writeErr == nil {
+		return Receipt{Route: route, Envelope: envelope}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, unknown(err)
+	}
+
+	out, readErr := r.client.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: &r.table, Key: map[string]types.AttributeValue{"pk": str(receiptPK), "sk": str(receiptSK)},
+		ConsistentRead: boolPtr(true),
+	}, singleAttempt)
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, unknown(err)
+	}
+	if readErr != nil || out == nil {
+		return Receipt{}, ErrUnknown
+	}
+	if len(out.Item) != 0 {
+		return replay(out.Item, route, receiptPK, intent, body)
+	}
+	return Receipt{}, classify(writeErr)
+}
+
+func (r *Repository) put(row map[string]types.AttributeValue) types.TransactWriteItem {
+	condition := "attribute_not_exists(#pk)"
+	return types.TransactWriteItem{Put: &types.Put{
+		TableName: &r.table, Item: row,
+		ConditionExpression: &condition, ExpressionAttributeNames: map[string]string{"#pk": "pk"},
+	}}
+}
+
+func item(pk, sk, tenant, world, topic, id, accepted string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{
+		"pk": str(pk), "sk": str(sk), "schema": str(schemaVersion),
+		"tenant": str(tenant), "world": str(world), "channel": str(topic),
+		"message_id": str(id), "accepted_at": str(accepted),
+	}
+}
+
+func replay(row map[string]types.AttributeValue, route channel.WorldChannelKey, pk, intent, body string) (Receipt, error) {
+	id, idErr := message.ParseID(getString(row, "message_id"))
+	at, atErr := time.Parse(time.RFC3339Nano, getString(row, "accepted_at"))
+	storedIntent := getString(row, "intent")
+	bodyHash := getString(row, "body_hash")
+	if idErr != nil || atErr != nil || at.IsZero() || !validDigest(storedIntent) || !validDigest(bodyHash) ||
+		getString(row, "pk") != pk || getString(row, "sk") != receiptSK || getString(row, "schema") != schemaVersion ||
+		getString(row, "tenant") != route.Tenant().String() {
+		return Receipt{}, ErrCorrupt
+	}
+	if storedIntent != intent {
+		return Receipt{}, ErrConflict
+	}
+	if getString(row, "world") != route.World().String() || getString(row, "channel") != route.Channel().String() ||
+		bodyHash != hash(body) {
+		return Receipt{}, ErrCorrupt
+	}
+	envelope, err := message.NewEnvelope(id, body, at)
+	if err != nil {
+		return Receipt{}, ErrCorrupt
+	}
+	return Receipt{Route: route, Envelope: envelope}, nil
+}
+
+func classify(writeErr error) error {
+	var canceled *types.TransactionCanceledException
+	if errors.As(writeErr, &canceled) {
+		for _, reason := range canceled.CancellationReasons {
+			if reason.Code == nil {
+				continue
+			}
+			switch *reason.Code {
+			case "ConditionalCheckFailed":
+				return ErrConflict
+			case "TransactionConflict", "ProvisionedThroughputExceeded", "ThrottlingError":
+				return ErrDeferred
+			}
+		}
+	}
+	return ErrUnknown
+}
+
+func unknown(err error) error {
+	return errors.Join(ErrUnknown, err)
+}
+
+func singleAttempt(options *dynamodb.Options) {
+	options.RetryMaxAttempts = 1
+}
+
+func str(value string) types.AttributeValue {
+	return &types.AttributeValueMemberS{Value: value}
+}
+
+func boolPtr(value bool) *bool {
+	return &value
+}
+
+func getString(row map[string]types.AttributeValue, field string) string {
+	if s, ok := row[field].(*types.AttributeValueMemberS); ok && s != nil {
+		return s.Value
+	}
+	return ""
+}
+
+func validID(raw string) bool {
+	_, err := message.ParseID(raw)
+	return err == nil
+}
+
+func validDigest(raw string) bool {
+	if len(raw) != hex.EncodedLen(sha256.Size) {
+		return false
+	}
+	_, err := hex.DecodeString(raw)
+	return err == nil
+}
+
+func validTable(name string) bool {
+	if len(name) < 3 || len(name) > 255 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func hash(parts ...string) string {
+	h := sha256.New()
+	var size [8]byte
+	for _, part := range parts {
+		binary.BigEndian.PutUint64(size[:], uint64(len(part)))
+		_, _ = h.Write(size[:])
+		_, _ = h.Write([]byte(part))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
