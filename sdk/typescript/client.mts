@@ -185,6 +185,42 @@ function history(value: unknown): HistoryPage {
   return {messages, nextPageToken: typeof value.nextPageToken === "string" ? value.nextPageToken : ""};
 }
 
+const maxJSONDepth = 32;
+
+// JSON.parse enforces grammar, but discards duplicate object members. Walk the
+// bounded text first to preserve that evidence and reject excessive nesting
+// before constructing the full JSON object. Decode only disjoint key tokens.
+// JSON.parse 校验语法但会丢弃重复成员。先扫描有界文本，在构造对象前拒绝重复键和过深嵌套；
+// 仅解码互不重叠的键标记。
+function parseUniqueJSON(text: string): unknown {
+  const stack: (Set<string> | null)[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "{" || c === "[") {
+      if (stack.length >= maxJSONDepth) throw new ProtocolError();
+      stack.push(c === "{" ? new Set<string>() : null);
+    } else if (c === "}" || c === "]") {
+      stack.pop();
+    } else if (c === '"') {
+      const start = i;
+      while (++i < text.length && text[i] !== '"') {
+        if (text[i] === "\\") i++;
+      }
+      if (i >= text.length) throw new ProtocolError();
+      const keys = stack.at(-1);
+      if (keys === undefined || keys === null) continue;
+      let separator = i + 1;
+      while (text[separator] === " " || text[separator] === "\t" ||
+             text[separator] === "\n" || text[separator] === "\r") separator++;
+      if (text[separator] !== ":") continue;
+      const key = JSON.parse(text.slice(start, i + 1)) as string;
+      if (keys.has(key)) throw new ProtocolError();
+      keys.add(key);
+    }
+  }
+  return JSON.parse(text) as unknown;
+}
+
 async function jsonResponse(response: Response, maxBytes: number): Promise<unknown> {
   if (response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json" ||
       response.body === null) {
@@ -203,7 +239,7 @@ async function jsonResponse(response: Response, maxBytes: number): Promise<unkno
       if (bytes > maxBytes) throw new ProtocolError();
       text += decoder.decode(value, {stream: true});
     }
-    return JSON.parse(text + decoder.decode()) as unknown;
+    return parseUniqueJSON(text + decoder.decode());
   } catch {
     void reader.cancel().catch(() => {});
     throw new ProtocolError();
