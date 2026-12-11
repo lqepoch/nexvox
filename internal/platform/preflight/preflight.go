@@ -121,11 +121,14 @@ type Config struct {
 
 // Approval must come from a separately trusted review, not the proposed config.
 // Approval 必须来自独立可信审阅，而不是拟部署配置自身。
+// ListenerPort pins the backend TCP port separately from approved private address ranges.
+// ListenerPort 独立于获准的私有地址范围，固定后端 TCP 端口。
 // This checks configuration compatibility, not ownership of a certificate, VPC, or AWS account.
 // 仅校验配置兼容性，不验证证书、VPC 或 AWS 账号的所有权。
 type Approval struct {
 	Deployment      Deployment
 	PrivateNetworks []netip.Prefix
+	ListenerPort    uint16
 	TLS             TLSBoundary
 	PublicWSSOrigin string
 	BrowserOrigins  []string
@@ -159,7 +162,7 @@ func Validate(c Config, a Approval) error {
 		return ErrDevelopment
 	case !validDeployment(c.Deployment) || c.Deployment != a.Deployment:
 		return ErrDeployment
-	case !validListener(c.ListenAddress, a.PrivateNetworks):
+	case !validListener(c.ListenAddress, a.PrivateNetworks, a.ListenerPort):
 		return ErrListener
 	case c.TLS != CustomerEdgeTLS || c.TLS != a.TLS || c.PublicWSSOrigin != a.PublicWSSOrigin ||
 		!validURL(c.PublicWSSOrigin, "wss", false):
@@ -190,13 +193,13 @@ func validDeployment(d Deployment) bool {
 	}
 }
 
-func validListener(raw string, allowed []netip.Prefix) bool {
-	if len(raw) > 128 || len(allowed) == 0 || len(allowed) > maxEntries {
+func validListener(raw string, allowed []netip.Prefix, port uint16) bool {
+	if port == 0 || len(raw) > 128 || len(allowed) == 0 || len(allowed) > maxEntries {
 		return false
 	}
 	endpoint, err := netip.ParseAddrPort(raw)
 	addr := endpoint.Addr()
-	if err != nil || endpoint.Port() == 0 || addr.Zone() != "" || addr.Is4In6() || !addr.IsPrivate() {
+	if err != nil || endpoint.Port() != port || addr.Zone() != "" || addr.Is4In6() || !addr.IsPrivate() {
 		return false
 	}
 	match := false
