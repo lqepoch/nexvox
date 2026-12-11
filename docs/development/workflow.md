@@ -3,3 +3,9 @@
 Architecture must be reviewed before business source. Source of truth: open issues, actual PRs, reports, and latest main. Claim one scope with an issue/branch/worktree and owner + heartbeat. Only the root closes milestones. Parallel tasks have disjoint file ownership; the root reconciles integration. On contention or stale work, inspect Git state and stop duplicate writes. Keep blocker, evidence, owner, next independent task. Never create meaningless commits to satisfy cadence.
 
 Use format, test, vet, race and warranted integration/security/perf evidence; log commit/environment/result/skip reasons. Do not deploy, create paid AWS resources, alter branch safeguards, or use pretend results. Protected branches only receive approved PRs.
+
+## Reproducible foundation check
+
+Use Go 1.26.12 on the 1.26 language baseline and configure writable Go build/module caches in sandboxes. Install it from the official Go release with its published checksum. Run `make check` (format, vet, standard and race tests, module verification) and run `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...`. Protected-branch and hosted CI results must be read separately from local proof.
+
+The current architecture check rejects direct AWS/transport imports in domain and application services, and only the designated realtime adapter may import the upstream Centrifuge server library. Add direction tests for new boundaries. Runtime integration, secret scanning setup, dependency-review/SBOM, format compatibility, load and paid environment gates are tracked separately; the initial CI does not imply these have run.
