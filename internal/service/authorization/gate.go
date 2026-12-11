@@ -47,6 +47,10 @@ const (
 	// Broadcast requests a system broadcast to the channel.
 	// Broadcast 请求向频道发送系统广播。
 	Broadcast
+	// Report requests separately granted report permission. It is not evidence
+	// visibility or authorization for an atomic report commit.
+	// Report 请求独立的举报权限，不代表证据可见性或原子举报提交授权。
+	Report
 )
 
 // Policy is the effective action policy for the verified actor, supplied by the authority.
@@ -131,12 +135,12 @@ func (g Gate) Check(ctx context.Context, key channel.WorldChannelKey, action Act
 	return nil
 }
 
-func known(action Action) bool { return action >= Subscribe && action <= Broadcast }
+func known(action Action) bool { return action >= Subscribe && action <= Report }
 
 func actionBit(action Action) uint8 { return 1 << (action - Subscribe) }
 
 func actionSet(actions []Action) (uint8, bool) {
-	if len(actions) > int(Broadcast-Subscribe+1) {
+	if len(actions) > int(Report-Subscribe+1) {
 		return 0, false
 	}
 	var set uint8
