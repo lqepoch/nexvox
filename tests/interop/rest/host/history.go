@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"net/http"
 	"time"
 
@@ -34,7 +35,9 @@ func (f historySeedPolicy) AuthorizeSend(ctx context.Context, actor send.Verifie
 	return f(ctx, actor, scope)
 }
 
-func fixtureHistory(scope channel.WorldChannelKey, approved send.VerifiedActor, verify func(context.Context, string) (localchat.Identity, error)) (http.Handler, error) {
+func fixtureHistory(scope channel.WorldChannelKey, approved send.VerifiedActor,
+	verify func(context.Context, string) (localchat.Identity, error), countUnavailable func(int),
+) (http.Handler, error) {
 	// Seed independent accepted history so no client races the existing send/dispatch proof.
 	// 独立预置已接收的历史消息，避免客户端与现有发送及分发验证互相竞争。
 	repo, err := memory.NewRepository(memory.Config{MaxRecords: 4, MaxAttempts: 2, Now: time.Now})
@@ -66,13 +69,36 @@ func fixtureHistory(scope channel.WorldChannelKey, approved send.VerifiedActor, 
 	if _, err = rand.Read(key); err != nil {
 		return nil, err
 	}
+	shared := []channel.WorldChannelKey{scope}
+	unavailable := make(map[channel.WorldChannelKey]int, 3)
+	for sdk, name := range []string{"history-unavailable-ts", "history-unavailable-cs", "history-unavailable-cpp"} {
+		id, err := channel.ParseChannelID(name)
+		if err != nil {
+			return nil, err
+		}
+		route, err := channel.NewWorldChannelKey(scope.Tenant(), scope.World(), id)
+		if err != nil {
+			return nil, err
+		}
+		shared = append(shared, route)
+		unavailable[route] = sdk
+	}
 	size := uint32(1)
 	visible, err := historyroute.New(repo, historyFixturePolicy(func(ctx context.Context, actor history.Actor, target channel.WorldChannelKey) error {
-		if actor.Tenant != approved.Tenant || actor.Subject != approved.Subject || target != scope {
+		if actor.Tenant != approved.Tenant || actor.Subject != approved.Subject {
+			return history.ErrDenied
+		}
+		if sdk, failed := unavailable[target]; failed {
+			countUnavailable(sdk)
+			// The real route adapter must hide this trusted dependency detail.
+			// 真实路由适配器必须隐藏这条可信依赖诊断。
+			return errors.New("synthetic private history authority diagnostic")
+		}
+		if target != scope {
 			return history.ErrDenied
 		}
 		return ctx.Err()
-	}), historyroute.Config{SharedRoutes: []channel.WorldChannelKey{scope}, History: history.Config{
+	}), historyroute.Config{SharedRoutes: shared, History: history.Config{
 		DefaultPageSize: size, MaxPageSize: 4, Timeout: time.Second, CursorTTL: time.Minute, CursorKey: key,
 		Now: func() time.Time { return fixtureTime.Add(2 * time.Second) },
 	}})

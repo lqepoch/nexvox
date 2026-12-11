@@ -26,12 +26,15 @@ if (last.Messages.Single() != new HistoryMessage("history-older", "older 原文"
     !string.IsNullOrEmpty(last.NextPageToken))
     throw new InvalidOperationException("Missing exact terminal history page.");
 await Expect(() => denied.ListMessagesAsync(route, 1, page.NextPageToken, deadline.Token), HttpStatusCode.Forbidden, "permission_denied");
+await Expect(() => client.ListMessagesAsync(route with { ChannelId = "history-unavailable-cs" }, 1, cancellationToken: deadline.Token),
+    HttpStatusCode.ServiceUnavailable, "unavailable", "retry_with_backoff");
 Console.WriteLine(first.MessageId);
 
-static async Task Expect(Func<Task> action, HttpStatusCode code, string reason)
+static async Task Expect(Func<Task> action, HttpStatusCode code, string reason, string retry = "no_retry")
 {
     try { await action(); }
-    catch (NexVoxApiException error) when (error.Status == code && error.Reason == reason && error.Retry == "no_retry")
+    catch (NexVoxApiException error) when (error.Status == code && error.Reason == reason && error.Retry == retry &&
+        !error.Message.Contains("synthetic private history authority diagnostic", StringComparison.Ordinal))
     {
         return;
     }
