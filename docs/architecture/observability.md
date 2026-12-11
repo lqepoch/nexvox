@@ -1,0 +1,3 @@
+# Observability and operating signals
+
+Use low-cardinality Prometheus counters/histograms, OTel message path spans sampled without payload, structured logs and CloudWatch exporting where approved. Track connections, auth denial by coarse reason, accepted/persisted/published/delivered/read separately, queue pressure, outbox backlog age, reconnect/recovery misses, invalidation age and adapter failures. Trace by opaque correlation and avoid identity/token/message labels. Define separate synthetic probes for socket reachability and end-to-end authorized message delivery. Report latency distributions, not only averages.
