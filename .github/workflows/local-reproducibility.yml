@@ -1,0 +1,68 @@
+name: Local binary reproducibility
+
+on:
+  pull_request:
+    paths:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.gitattributes'
+      - '.github/workflows/local-reproducibility.yml'
+      - 'tools/repro-local-build/**'
+      - 'tools/binary-inventory/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare-local-binaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOENV: 'off'
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+      GOFLAGS: ''
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOPRIVATE: ''
+      GONOPROXY: none
+      GONOSUMDB: none
+      GOINSECURE: ''
+      GOVCS: '*:off'
+      GOOS: linux
+      GOARCH: amd64
+      GOAMD64: v1
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Verify and prewarm the public module cache
+        run: |
+          test "$(go env GOVERSION)" = go1.27.5
+          go mod edit -json | jq -e '(.Replace // []) | length == 0' >/dev/null
+          go list -mod=readonly -deps ./cmd/nexvox-local >/dev/null
+          go mod verify
+          git diff --exit-code HEAD -- go.mod go.sum
+      - name: Compare two offline builds of committed HEAD
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+        run: |
+          go_bin="$(command -v go)"
+          module_cache="$(go env GOMODCACHE)"
+          tools/repro-local-build/verify.sh "$GITHUB_WORKSPACE" "$go_bin" "$module_cache"
+          # Run the module-scoped inventory once it is part of the checked-out repository.
+          # 仅在所检出的仓库已包含此模块范围的清单工具后运行。
+          if git cat-file -e HEAD:tools/binary-inventory/inventory.sh 2>/dev/null; then
+            tools/binary-inventory/inventory.sh "$GITHUB_WORKSPACE" "$go_bin" "$module_cache"
+          fi
