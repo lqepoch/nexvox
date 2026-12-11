@@ -49,8 +49,31 @@ done
 case "$local_port" in
   ''|*[!0-9]*) cat "$work/server.log" >&2; echo 'No verified loopback listener' >&2; exit 1 ;;
 esac
+# An optional second official local fixture is digest-checked before loading
+# only its server member. No external endpoint or executable override.
+# 可选的第二个官方本地夹具须先校验，只提取服务器；不允许外部端点或可执行文件覆盖。
+valkey_bin=
+if [ -n "${NEXVOX_DYNAMO_VALKEY_ARCHIVE:-}" ]; then
+  archive=$NEXVOX_DYNAMO_VALKEY_ARCHIVE
+  case "$archive" in /*) ;; *) echo 'Valkey archive path must be absolute' >&2; exit 1 ;; esac
+  if [ ! -f "$archive" ] || [ -L "$archive" ]; then
+    echo 'Valkey archive must be a regular file' >&2; exit 1
+  fi
+  head -c 50331649 -- "$archive" >"$work/valkey.tar.gz"
+  printf '%s  %s\n' b6c293fe97ca05fc189258ae5ebe8ff3efddfb68d4060305b2be024884ec7c73 "$work/valkey.tar.gz" | sha256sum --strict --check
+  valkey_bin="$work/valkey-server"
+  tar -xOzf "$work/valkey.tar.gz" valkey-9.2.2-jammy-x86_64/bin/valkey-server >"$valkey_bin"
+  chmod 700 "$valkey_bin"
+fi
 cd "$root"
 env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
   GOCACHE="$go_cache" GOMODCACHE="$mod_cache" GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off GOENV=off \
   NEXVOX_DYNAMO_LOCAL_TEST=1 NEXVOX_DYNAMO_LOCAL_PORT="$local_port" \
   "$go_bin" test -race -count=1 -timeout=45s -v ./tests/integration/dynamo/... ./internal/infrastructure/dynamo
+
+if [ -n "$valkey_bin" ]; then
+  env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+    GOCACHE="$go_cache" GOMODCACHE="$mod_cache" GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off GOENV=off \
+    NEXVOX_DYNAMO_LOCAL_TEST=1 NEXVOX_DYNAMO_LOCAL_PORT="$local_port" NEXVOX_DYNAMO_VALKEY_SERVER="$valkey_bin" \
+    "$go_bin" test -mod=readonly -race -count=1 -timeout=30s -v ./tests/integration/broker -run '^TestDynamoDBLocalV2ToValkeyCrossNode$'
+fi
