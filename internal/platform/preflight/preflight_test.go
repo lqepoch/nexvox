@@ -43,6 +43,7 @@ func fixture(t *testing.T) (Config, Approval) {
 		Timeouts: Timeouts{time.Second, 3 * time.Second, 4 * time.Second, 10 * time.Second, time.Second, 8 * time.Second},
 	}, Approval{
 		Deployment:      deployment,
+		ListenerPort:    8443,
 		PrivateNetworks: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/16"), netip.MustParsePrefix("fd00:20::/48")},
 		TLS:             CustomerEdgeTLS, PublicWSSOrigin: origin, BrowserOrigins: []string{webOrigin},
 		Issuers: []IssuerBinding{clone},
