@@ -38,6 +38,7 @@ type jobSpec struct {
 	Peers   int
 	Events  int
 	Token   string
+	Warmup  string
 	Own     []string
 	Foreign string
 }
@@ -55,6 +56,7 @@ type report struct {
 type payload struct {
 	Shard, Room, Seq int
 	End              bool
+	Warmup           string `json:"warmup,omitempty"`
 }
 
 type workerProcess struct {
@@ -94,7 +96,7 @@ func TestSplitProcessLoopback(t *testing.T) {
 	authorized := make(map[channel.WorldChannelKey]struct{}, plan.workers*plan.rooms)
 	for i := range jobs {
 		keys[i] = make([]channel.WorldChannelKey, plan.rooms)
-		jobs[i] = jobSpec{Shard: i, Peers: plan.peers, Events: plan.events, Token: newShardToken(t), Own: make([]string, plan.rooms)}
+		jobs[i] = jobSpec{Shard: i, Peers: plan.peers, Events: plan.events, Token: newShardToken(t), Warmup: newShardToken(t), Own: make([]string, plan.rooms)}
 		for room := range keys[i] {
 			key, topic := fixtureTopic(t, i, room)
 			keys[i][room], jobs[i].Own[room] = key, topic
@@ -153,12 +155,15 @@ func TestSplitProcessLoopback(t *testing.T) {
 	}
 	_ = addressFD.Close()
 	for i, w := range workers {
-		r := readReport(t, w, "ready", i)
+		r := readReport(t, w, "subscribed", i)
 		if r.Peers != plan.peers || r.Delivered != 0 || r.Failures != 0 {
 			t.Fatalf("bad readiness: %+v", r)
 		}
 	}
-	ready := time.Since(setup)
+	setupElapsed := time.Since(setup)
+	warmStarted := time.Now()
+	verifySplitWarmup(ctx, t, rt, workers, keys, jobs)
+	warmElapsed := time.Since(warmStarted)
 
 	run := time.Now()
 	slot := 0
@@ -207,9 +212,9 @@ func TestSplitProcessLoopback(t *testing.T) {
 	if got != plan.expected {
 		t.Fatalf("delivered %d/%d", got, plan.expected)
 	}
-	t.Logf("split localhost: coordinator pid=%d workers=%d clients=%d rooms=%d publications=%d configured rate=%d/s actual=%d/%d; FD plan coordinator=%d each-worker=%d aggregate=%d, soft limit=%d; ready=%s delivery reconciliation=%s observed=%.2f deliveries/s",
+	t.Logf("split localhost: coordinator pid=%d workers=%d clients=%d rooms=%d publications=%d configured rate=%d/s actual=%d/%d; FD plan coordinator=%d each-worker=%d aggregate=%d, soft limit=%d; subscribe ACKs=%s separate warmup=%s delivery reconciliation=%s observed=%.2f deliveries/s",
 		os.Getpid(), len(workers), plan.totalPeers, plan.rooms*plan.workers, slot, plan.rate, got, plan.expected,
-		plan.serverFDs, plan.workerFDs, plan.aggregateFDs, limit.Cur, ready, elapsed, float64(got)/elapsed.Seconds())
+		plan.serverFDs, plan.workerFDs, plan.aggregateFDs, limit.Cur, setupElapsed, warmElapsed, elapsed, float64(got)/elapsed.Seconds())
 }
 
 func awaitSlot(ctx context.Context, at time.Time) bool {
@@ -311,7 +316,7 @@ func TestLocalShardWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	if spec.Shard < 0 || spec.Shard >= maxWorkers || spec.Peers < 1 || spec.Peers > maxPeers/2 ||
-		spec.Events < 1 || spec.Events > maxEvents || len(spec.Token) != 48 ||
+		spec.Events < 1 || spec.Events > maxEvents || len(spec.Token) != 48 || len(spec.Warmup) != 48 || spec.Warmup == spec.Token ||
 		len(spec.Own) < 1 || len(spec.Own) > min(maxRooms, spec.Peers) || spec.Foreign == "" {
 		t.Fatal("invalid inherited control plan")
 	}
@@ -323,12 +328,18 @@ func TestLocalShardWorker(t *testing.T) {
 		p := dialPeer(ctx, t, addr)
 		t.Cleanup(func() { _ = p.conn.Close() })
 		p.command(ctx, t, &protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: spec.Token + ":" + strconv.Itoa(i)}}, true)
-		p.command(ctx, t, &protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: spec.Foreign}}, false)
-		p.command(ctx, t, &protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: spec.Own[i%len(spec.Own)]}}, true)
+		p.command(ctx, t, &protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: spec.Own[i%len(spec.Own)]}}, true)
+		// Fence synchronous upstream setup before the one warmup frame.
+		// 在唯一预热帧之前确认上游同步订阅设置已完成。
+		p.command(ctx, t, &protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: spec.Foreign}}, false)
 		peers[i] = p
 	}
 	output := json.NewEncoder(os.Stdout)
-	if err := output.Encode(report{Stage: "ready", Shard: spec.Shard, PID: os.Getpid(), Peers: len(peers)}); err != nil {
+	if err := output.Encode(report{Stage: "subscribed", Shard: spec.Shard, PID: os.Getpid(), Peers: len(peers)}); err != nil {
+		t.Fatal(err)
+	}
+	warmed := witnessSplitWarmup(ctx, t, peers, spec)
+	if err := output.Encode(report{Stage: "warmed", Shard: spec.Shard, PID: os.Getpid(), Peers: len(peers), PerRoom: warmed}); err != nil {
 		t.Fatal(err)
 	}
 	var readers sync.WaitGroup
@@ -481,6 +492,9 @@ func (p *wirePeer) reconcile(ctx context.Context, spec jobSpec, room int) error 
 		var message payload
 		if err := json.Unmarshal(reply.Push.Pub.Data, &message); err != nil || (message.Shard != spec.Shard || message.Room != room) {
 			return errors.New("unexpected shard payload")
+		}
+		if message.Warmup != "" {
+			return errors.New("unexpected repeated or late warmup in measured phase")
 		}
 		if message.End {
 			if message.Seq != spec.Events || got != spec.Events {
