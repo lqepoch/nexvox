@@ -52,6 +52,8 @@ type roomPlan struct {
 }
 
 type result struct {
+	Warmup *warmupReport `json:"warmup,omitempty"`
+
 	Status                   string         `json:"status"`
 	Error                    string         `json:"error,omitempty"`
 	Scope                    string         `json:"scope"`
@@ -92,11 +94,13 @@ type latencyReport struct {
 }
 
 type publication struct {
-	Room      int   `json:"room"`
-	Sequence  int   `json:"sequence"`
-	Scheduled int64 `json:"scheduled_ns"`
-	Sent      int64 `json:"sent_ns"`
-	End       bool  `json:"end,omitempty"`
+	Warmup    string `json:"warmup,omitempty"`
+	Attempt   int    `json:"attempt,omitempty"`
+	Room      int    `json:"room"`
+	Sequence  int    `json:"sequence"`
+	Scheduled int64  `json:"scheduled_ns"`
+	Sent      int64  `json:"sent_ns"`
+	End       bool   `json:"end,omitempty"`
 }
 
 type sample struct{ planned, sent time.Duration }
@@ -155,6 +159,10 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 		return res, err
 	}
 	res.ExpectedDeliveries = expected
+	warmup, err := newWarmupState(len(rooms), cfg.connections)
+	if err != nil {
+		return res, err
+	}
 	res.Missing = int64(expected)
 	res.FDLimit, err = checkDescriptors(cfg.connections)
 	if err != nil {
@@ -232,13 +240,16 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 		res.ClientErrors = stats.sdkErrs.Load()
 		res.Missing = int64(expected) - res.ObservedDeliveries
 	}()
-	reportClientError := func(err error) {
-		stats.sdkErrs.Add(1)
+	reportFailure := func(err error) {
 		select {
 		case clientError <- err:
 		default:
 		}
 		stopSetup()
+	}
+	reportClientError := func(err error) {
+		stats.sdkErrs.Add(1)
+		reportFailure(err)
 	}
 
 	queue := make(chan int, len(clients))
@@ -254,7 +265,7 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 					return
 				}
 				roomIndex := id % len(rooms)
-				c, ready, err := makePeer(ctx, endpoint, rooms[roomIndex], roomIndex, id, clock, &stats, done, reportClientError)
+				c, ready, err := makePeer(ctx, endpoint, rooms[roomIndex], roomIndex, id, clock, warmup, &stats, done, reportClientError, reportFailure)
 				clients[id] = c
 				if err != nil {
 					reportClientError(err)
@@ -276,6 +287,14 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 	}
 	if n := established.Load(); n != int64(cfg.connections) {
 		return res, fmt.Errorf("subscription setup stopped at %d/%d: %w", n, cfg.connections, setupCtx.Err())
+	}
+
+	warmed, err := warmup.await(setupCtx, rooms, clientError, func(ctx context.Context, index int, marker publication) error {
+		return publish(ctx, server, rooms[index].key, marker)
+	})
+	res.Warmup = &warmed
+	if err != nil {
+		return res, err
 	}
 
 	epoch := time.Now()
@@ -353,8 +372,8 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 	return res, nil
 }
 
-func makePeer(ctx context.Context, local string, room roomPlan, index, peerID int, start time.Time, stats *sampleStats,
-	result chan<- peerReport, reportError func(error),
+func makePeer(ctx context.Context, local string, room roomPlan, index, peerID int, start time.Time, warmup *warmupState, stats *sampleStats,
+	result chan<- peerReport, reportError, reportFailure func(error),
 ) (*sdk.Client, <-chan struct{}, error) {
 	c := sdk.NewJsonClient("ws://"+local+standalone.WebSocketPath, sdk.Config{
 		Token: syntheticToken + strconv.Itoa(peerID), HandshakeTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second,
@@ -381,7 +400,7 @@ func makePeer(ctx context.Context, local string, room roomPlan, index, peerID in
 	var readyOnce sync.Once
 	s.OnSubscribed(func(sdk.SubscribedEvent) { readyOnce.Do(func() { close(ready) }) })
 	s.OnError(func(e sdk.SubscriptionErrorEvent) { reportError(e.Error) })
-	var finish sync.Once
+	var finish, warmOnce sync.Once
 	seen := make([]bool, room.sends)
 	samples := make([]sample, 0, room.sends)
 	s.OnPublication(func(e sdk.PublicationEvent) {
@@ -391,8 +410,19 @@ func makePeer(ctx context.Context, local string, room roomPlan, index, peerID in
 		}
 		var p publication
 		if err := json.Unmarshal(e.Data, &p); err != nil || p.Room != index {
+			err := errors.New("unexpected room or malformed synthetic payload")
 			stats.foreign.Add(1)
-			send(errors.New("unexpected room or malformed synthetic payload"))
+			reportFailure(err)
+			send(err)
+			return
+		}
+		if p.Warmup != "" || p.Attempt != 0 {
+			if !warmup.mark(index, p, &warmOnce) {
+				err := errors.New("unexpected, foreign or malformed warmup marker")
+				stats.foreign.Add(1)
+				reportFailure(err)
+				send(err)
+			}
 			return
 		}
 		if p.End {

@@ -18,6 +18,15 @@ partial failed runs when at least one call succeeded. This is not a REST
 acceptance, durable write or delivery acknowledgement latency. The app uses a
 live, in-memory broker for this scenario.
 
+Before timed data starts, every peer must witness a run-keyed synthetic warmup
+marker from its own room. This fences server subscription setup beyond the SDK
+subscribe acknowledgement. Warmup is separately reported and excluded from
+publish-call, callback, delivery and rate statistics. The runner retries only
+incomplete rooms (at most five attempts) with 125 ms between rounds, capped at two
+seconds within the existing setup budget. Failure to witness every peer aborts
+before timed publication. Late exact markers from issued attempts are ignored;
+foreign, cross-room or malformed markers are errors.
+
 ## Observed on Dot Cloud
 
 Linux 6.18.64 amd64, 9 logical CPUs visible, about 9.7 GiB system memory visible, 16,384 soft open-file limit; Go 1.27.5; Centrifuge server v0.40.1; SDK v0.13.0. Client and server shared one process and the loopback interface. One final non-race run per row with 32 setup workers, 8 rooms, JSON, in-memory broker and no TLS.
