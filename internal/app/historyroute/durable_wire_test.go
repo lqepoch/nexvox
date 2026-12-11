@@ -173,6 +173,17 @@ func TestDurableHistoryAcrossRealLoopbackTransports(t *testing.T) {
 	if len(first.Messages) != 1 || first.Messages[0].ID != newID.String() || first.Next == "" {
 		t.Fatalf("invalid first REST page: %+v", first)
 	}
+	// Same actor and route, still authorized; only the canonical page size
+	// differs. Reject before reading pointers or bodies, without consuming the cursor.
+	// 主体与路由仍获授权，仅规范分页大小变化。须在读取指针或正文前拒绝，不消耗游标。
+	pointerBeforeResize, bodyBeforeResize := f.pointers.Load(), f.bodies.Load()
+	resizedGRPC, resizeErr := client.ListMessages(ctx, &pb.ListMessagesRequest{Channel: pbScope(target), PageSize: 2, PageToken: first.Next})
+	resizeStatus := status.Convert(resizeErr)
+	if resizedGRPC != nil || resizeStatus.Code() != codes.InvalidArgument ||
+		resizeStatus.Message() != "invalid_request" || len(resizeStatus.Details()) != 0 ||
+		f.pointers.Load() != pointerBeforeResize || f.bodies.Load() != bodyBeforeResize {
+		t.Fatalf("REST cursor with resized gRPC request returned wrong status or reached storage: %s", resizeStatus.Code())
+	}
 	viaGRPC, err := grpcList(target, first.Next)
 	if err != nil || len(viaGRPC.GetMessages()) != 1 || viaGRPC.GetMessages()[0].GetMessageId().GetValue() != oldID.String() {
 		t.Fatalf("REST to gRPC: %v", err)
@@ -180,6 +191,12 @@ func TestDurableHistoryAcrossRealLoopbackTransports(t *testing.T) {
 	gFirst, err := grpcList(target, "")
 	if err != nil || len(gFirst.GetMessages()) != 1 || gFirst.GetNextPageToken() == "" {
 		t.Fatalf("first gRPC page: %v", err)
+	}
+	pointerBeforeResize, bodyBeforeResize = f.pointers.Load(), f.bodies.Load()
+	resizedCode, resizedBody := fetchRESTWithSize(t, rest, target, fixtureBearer, gFirst.GetNextPageToken(), 2)
+	if resizedCode != http.StatusBadRequest || string(resizedBody) != "{\"reason\":\"invalid_request\",\"retry\":\"no_retry\"}\n" ||
+		f.pointers.Load() != pointerBeforeResize || f.bodies.Load() != bodyBeforeResize {
+		t.Fatalf("gRPC cursor with resized REST request returned wrong status or reached storage: %d", resizedCode)
 	}
 	code, body = restList(target, gFirst.GetNextPageToken())
 	next := decodeREST(t, code, body)
