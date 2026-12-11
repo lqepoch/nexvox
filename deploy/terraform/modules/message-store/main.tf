@@ -7,6 +7,7 @@ resource "aws_dynamodb_table" "message_store" {
   hash_key                    = "pk"
   range_key                   = "sk"
   deletion_protection_enabled = true
+  stream_enabled              = false
 
   attribute {
     name = "pk"
