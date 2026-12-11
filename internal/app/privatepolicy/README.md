@@ -1,0 +1,7 @@
+# Private application policy coordinator
+
+A trusted caller supplies its already authenticated canonical actor, a syntactic peer reference, and either Send or History. The coordinator takes the tenant only from that actor, queries the directory in that tenant, requires an exact query echo and a current canonical peer record, and derives the private pair. It never accepts a token, caller-supplied tenant, conversation ID, channel, or destination audience.
+
+Every call needs a fresh general grant for the exact directional actor/peer, unordered pair, and action. A moderation permit alone is not permission. The existing moderation service reads current pair state separately: a bilateral block conceals the scope in either direction, and an inbound mute denies Send only. Authoritative absence, self, mixed tenant, and a blocked pair return the same concealed error without exposing which participant blocked whom. Backend failures are sanitized; observation age and lease deadlines are evaluated again before returning.
+
+The result is an in-process, point-in-time authority result, **not** a cacheable permission, durable acceptance or revocation fence. A future private send/history implementation must decide its persistence/transaction fence, cursor scope, API error mapping and transport contract independently. No route, audience, publication or storage schema for private messages is created by this package. Tests use the actual moderation service and bounded process-local repository; there is no persistence or distributed rollout claim.
