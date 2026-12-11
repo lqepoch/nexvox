@@ -31,6 +31,9 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
+	"github.com/lqepoch/nexvox/internal/observability"
+	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
+	"github.com/lqepoch/nexvox/internal/platform/localops"
 	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
 
@@ -202,20 +205,40 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if err != nil {
 		return errRuntime
 	}
+	var phase lifecycle.Lifecycle
+	var metrics observability.Recorder
+	probes, err := localops.New(listener, &phase, &metrics)
+	if err != nil || ctx.Err() != nil {
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+		defer cancel()
+		_ = chat.Close(shutdown)
+		if ctx.Err() != nil {
+			return nil
+		}
+		return errRuntime
+	}
 	address := listener.Addr().String()
 	mux := http.NewServeMux()
-	mux.Handle("POST "+httpapi.SendMessagePath, chat.SendHandler())
-	mux.Handle("GET "+socketPath, chat.WebSocketHandler())
+	mux.Handle("POST "+httpapi.SendMessagePath, commandAdmission(&phase, chat.SendHandler()))
+	mux.Handle("GET "+socketPath, socketAdmission(&phase, chat.WebSocketHandler()))
+	for _, path := range []string{localops.LivePath, localops.ReadyPath, localops.MetricsPath} {
+		mux.Handle(path, probes)
+	}
 	server := &http.Server{
 		Handler: literalHost(address, mux), ReadHeaderTimeout: time.Second, ReadTimeout: 3 * time.Second,
 		WriteTimeout: 3 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8 * 1024,
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
-	pollCtx, stopPoll := context.WithCancel(ctx)
+	// Stop the worker explicitly after closing admission, not implicitly from the signal context.
+	// 关闭准入后显式停止工作协程，不让信号上下文提前隐式取消它。
+	pollCtx, stopPoll := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopPoll()
 	served, polled := make(chan error, 1), make(chan error, 1)
+	// The app and bound listener are ready for local admission; this is not a broker health assertion.
+	// 应用及已绑定监听器可接收本地工作；这不是消息代理健康状态声明。
+	phase.MarkReady()
 	go func() { served <- server.Serve(listener) }()
-	go func() { polled <- poll(pollCtx, chat) }()
+	go func() { polled <- poll(pollCtx, chat, &metrics) }()
 	var failed bool
 	var serverEnded, pollEnded bool
 	if _, err := fmt.Fprintln(output, "http://"+address); err != nil {
@@ -231,6 +254,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			failed = err != nil
 		}
 	}
+	phaseDone := phase.BeginDrain()
 	stopPoll()
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
 	defer cancel()
@@ -264,13 +288,47 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	case <-drain.Done():
 		failed = true
 	}
+	select {
+	case <-phaseDone:
+	case <-drain.Done():
+		failed = true
+	}
 	if failed {
 		return errRuntime
 	}
 	return nil
 }
 
-func poll(ctx context.Context, chat *localchat.Chat) error {
+func commandAdmission(phase *lifecycle.Lifecycle, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		done, ok := phase.Admit()
+		if !ok {
+			unavailable(w)
+			return
+		}
+		defer done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func socketAdmission(phase *lifecycle.Lifecycle, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The app closes upgraded sockets; never hold a CLI work lease for their whole lifetime.
+		// 应用负责关闭已升级的套接字；CLI 不对全连接生命周期持有工作租约。
+		if phase.State() != lifecycle.Ready {
+			unavailable(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func unavailable(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.Error(w, "local chat unavailable", http.StatusServiceUnavailable)
+}
+
+func poll(ctx context.Context, chat *localchat.Chat, metrics *observability.Recorder) error {
 	ticker := time.NewTicker(pollEvery)
 	defer ticker.Stop()
 	for {
@@ -279,8 +337,13 @@ func poll(ctx context.Context, chat *localchat.Chat) error {
 			return nil
 		case <-ticker.C:
 			attempt, cancel := context.WithTimeout(ctx, pollBudget)
-			_, err := chat.DispatchOnce(attempt)
+			stats, err := chat.DispatchOnce(attempt)
 			cancel()
+			// A settled broker publication is not a client delivery, a read, or a durable write.
+			// 已结算的消息代理发布不等于客户端送达、已读或持久化。
+			for range stats.Acknowledged {
+				metrics.Record(observability.MessagePublished)
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -298,11 +361,13 @@ func literalHost(address string, next http.Handler) http.Handler {
 		for header := range r.Header {
 			key := strings.ToLower(header)
 			if key == "forwarded" || strings.HasPrefix(key, "x-forwarded-") {
+				w.Header().Set("Cache-Control", "private, no-store")
 				http.Error(w, "local requests only", http.StatusForbidden)
 				return
 			}
 		}
 		if r.Host != address {
+			w.Header().Set("Cache-Control", "private, no-store")
 			http.Error(w, "local requests only", http.StatusForbidden)
 			return
 		}
