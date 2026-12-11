@@ -13,3 +13,4 @@
 - [Channel authorization](ADR-0011-channel-authorization.md)
 - [Protocol versioning](ADR-0012-protocol-versioning.md)
 - [Disaster recovery](ADR-0013-disaster-recovery.md)
+- [Proposed: isolated outbox partitions](ADR-0014-isolated-outbox-partitions.md)
