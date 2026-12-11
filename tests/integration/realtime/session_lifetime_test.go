@@ -70,6 +70,14 @@ func TestExistingWebSocketExpiresEvenDuringSubscribe(t *testing.T) {
 			p := openParityPeer(ctx, t, endpoint, codec)
 			expectSessionConnect(ctx, t, p, "short-lived", nil)
 			expectSessionSubscribe(ctx, t, p, 2, generalTopic)
+			// The subscribe acknowledgement precedes completion of upstream's setup
+			// buffer, which can still discard offsetless publications. A later
+			// command reply on this socket fences the synchronous subscription.
+			// 订阅确认先于上游初始化缓冲结束，此时无偏移发布仍可能被丢弃。
+			// 等待同一套接字上的后续命令响应，确保同步订阅完成。
+			p.expectDenied(ctx, t, &protocol.Command{Id: 3, Publish: &protocol.PublishRequest{
+				Channel: generalTopic, Data: []byte(`{"via":"client"}`),
+			}})
 			content := []byte(`{"checked":"before-expiry"}`)
 			if err := host.Publish(ctx, general, content); err != nil {
 				t.Fatal(err)
@@ -86,13 +94,13 @@ func TestExistingWebSocketExpiresEvenDuringSubscribe(t *testing.T) {
 			if !time.Now().Before(expiry) {
 				t.Fatal("test did not reach a live socket before expiry")
 			}
-			sendSessionCommand(ctx, t, p, &protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: slowTopic}})
+			sendSessionCommand(ctx, t, p, &protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: slowTopic}})
 			select {
 			case <-policyEntered:
 			case <-ctx.Done():
 				t.Fatal("slow subscribe did not reach policy while live")
 			}
-			waitExpiredWithoutGrant(ctx, t, p, 3)
+			waitExpiredWithoutGrant(ctx, t, p, 4)
 
 			retry := openParityPeer(ctx, t, endpoint, codec)
 			retry.expectDenied(ctx, t, &protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: "short-lived"}})
