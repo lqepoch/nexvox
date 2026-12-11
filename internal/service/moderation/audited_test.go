@@ -19,6 +19,7 @@ type auditFixtureGrant struct {
 	actor, peer Principal
 	action      Change
 }
+type auditFixtureGrantVersion struct{ generation, revision uint64 }
 type auditFixtureEdge struct {
 	pair  Pair
 	owner SubjectID
@@ -28,7 +29,7 @@ type auditFixtureEdge struct {
 // 此单锁模型验证契约顺序，不验证持久服务商行为。
 type auditFixture struct {
 	mu                   sync.Mutex
-	grants               map[auditFixtureGrant]uint64
+	grants               map[auditFixtureGrant]auditFixtureGrantVersion
 	snapshots            map[auditFixtureEdge]Mutation
 	events               map[[32]byte]AuditEvent
 	receipts             map[[32]byte]auditFixtureReceipt
@@ -47,7 +48,7 @@ func (f *auditFixture) CommitAuthorized(ctx context.Context, p PreparedAudit) (u
 	}
 	a := p.Binding()
 	event, delta := p.Event(), p.Mutation()
-	if f.grants[auditFixtureGrant{a.Actor, a.Peer, delta.Change}] != a.Generation {
+	if f.grants[auditFixtureGrant{a.Actor, a.Peer, delta.Change}] != (auditFixtureGrantVersion{a.Generation, a.GrantRevision}) {
 		return 0, ErrAuditDenied
 	}
 	edge := auditFixtureEdge{makePair(a.Actor, a.Peer), a.Actor.Subject}
@@ -82,7 +83,7 @@ func auditFixtureFor(t *testing.T) (*AuditedService, *auditFixture, AuditBinding
 	t.Helper()
 	a, b := subject(t, "synthetic-tenant", "synthetic-actor"), subject(t, "synthetic-tenant", "synthetic-peer")
 	f := &auditFixture{
-		grants:    map[auditFixtureGrant]uint64{{a, b, Block}: 1, {b, a, Block}: 1, {a, b, Unblock}: 1, {a, b, Mute}: 1},
+		grants:    map[auditFixtureGrant]auditFixtureGrantVersion{{a, b, Block}: {1, 1}, {b, a, Block}: {1, 1}, {a, b, Unblock}: {1, 1}, {a, b, Mute}: {1, 1}},
 		snapshots: make(map[auditFixtureEdge]Mutation), events: make(map[[32]byte]AuditEvent),
 		receipts: make(map[[32]byte]auditFixtureReceipt), sequence: make(map[auditFixtureEdge]uint64),
 		clock: time.Unix(1800000000, 0).UTC(),
@@ -91,7 +92,7 @@ func auditFixtureFor(t *testing.T) (*AuditedService, *auditFixture, AuditBinding
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, f, AuditBinding{a, b, 1}
+	return s, f, AuditBinding{a, b, 1, 1}
 }
 
 func TestAuditedModerationLostReplyAndRevokedReplayAreDistinguished(t *testing.T) {
@@ -104,7 +105,7 @@ func TestAuditedModerationLostReplyAndRevokedReplayAreDistinguished(t *testing.T
 	f.clock = c.Mutation.Until
 	// A new credential for the same owner supersedes the original generation.
 	// 新凭据推进同一所有者代次。
-	f.grants[auditFixtureGrant{b.Actor, b.Peer, Mute}] = 2
+	f.grants[auditFixtureGrant{b.Actor, b.Peer, Mute}] = auditFixtureGrantVersion{2, 1}
 	before := f.receiptReads
 	if v, err := s.Apply(t.Context(), b, c); v != 0 || err != ErrAuditDenied || f.receiptReads != before {
 		t.Fatalf("revoked owner consulted or obtained earlier receipt: %d %v", v, err)
@@ -138,7 +139,7 @@ func TestAuditedModerationAtomicFixtureAndMinimalEventEgress(t *testing.T) {
 	if v, err := s.Apply(t.Context(), b, c); v != 1 || err != nil {
 		t.Fatalf("owner first event: %d %v", v, err)
 	}
-	reverse := AuditBinding{b.Peer, b.Actor, 1}
+	reverse := AuditBinding{b.Peer, b.Actor, 1, 1}
 	if v, err := s.Apply(t.Context(), reverse, c); v != 1 || err != nil {
 		t.Fatalf("opposite owner has independent sequence: %d %v", v, err)
 	}
@@ -212,12 +213,12 @@ func TestAuditReplayCannotRetargetPeerOrChangeAction(t *testing.T) {
 		t.Fatalf("baseline command: %d %v", seq, err)
 	}
 	other := subject(t, b.Actor.Tenant.String(), "other-peer")
-	retarget := AuditBinding{b.Actor, other, b.Generation}
+	retarget := AuditBinding{b.Actor, other, b.Generation, b.GrantRevision}
 	reads := f.receiptReads
 	if seq, err := s.Apply(t.Context(), retarget, cmd); err != ErrAuditDenied || seq != 0 || f.receiptReads != reads {
 		t.Fatalf("disallowed peer reached replay: %d %v", seq, err)
 	}
-	f.grants[auditFixtureGrant{b.Actor, other, Block}] = b.Generation
+	f.grants[auditFixtureGrant{b.Actor, other, Block}] = auditFixtureGrantVersion{b.Generation, b.GrantRevision}
 	if seq, err := s.Apply(t.Context(), retarget, cmd); err != ErrConflict || seq != 0 || f.receiptReads != reads+1 {
 		t.Fatalf("changed authorized peer escaped original command binding: %d %v", seq, err)
 	}
@@ -226,7 +227,7 @@ func TestAuditReplayCannotRetargetPeerOrChangeAction(t *testing.T) {
 	if seq, err := s.Apply(t.Context(), b, cmd); err != ErrAuditDenied || seq != 0 || f.receiptReads != reads {
 		t.Fatalf("disallowed action consulted replay state: %d %v", seq, err)
 	}
-	f.grants[auditFixtureGrant{b.Actor, b.Peer, Unmute}] = b.Generation
+	f.grants[auditFixtureGrant{b.Actor, b.Peer, Unmute}] = auditFixtureGrantVersion{b.Generation, b.GrantRevision}
 	if seq, err := s.Apply(t.Context(), b, cmd); err != ErrConflict || seq != 0 || f.receiptReads != reads+1 {
 		t.Fatalf("different authorized action escaped original command binding: %d %v", seq, err)
 	}

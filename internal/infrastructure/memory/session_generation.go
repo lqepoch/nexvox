@@ -49,6 +49,7 @@ type sessionAuthorityKey struct {
 type SessionGenerationStore[P GenerationPrincipal] struct {
 	gate     chan struct{}
 	capacity int
+	freeSlot func() bool // optional, evaluated only while gate is held
 	rows     map[sessionAuthorityKey]session.Generation
 }
 
@@ -79,7 +80,7 @@ func (s *SessionGenerationStore[P]) Initialize(ctx context.Context, principal P)
 	if current, ok := s.rows[key]; ok {
 		return current, nil
 	}
-	if len(s.rows) >= s.capacity {
+	if len(s.rows) >= s.capacity || (s.freeSlot != nil && !s.freeSlot()) {
 		return 0, ErrSessionGenerationFull
 	}
 	if err := ctx.Err(); err != nil {
