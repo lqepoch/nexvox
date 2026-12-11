@@ -50,7 +50,9 @@ const (
 )
 
 // Policy is the effective action policy for the verified actor, supplied by the authority.
+// It is self-contained: restrictions must name explicit grants, with no duplicates or unknown actions.
 // Policy 是由权威来源提供、适用于已验证主体的有效操作策略。
+// 策略必须自包含：限制项必须指向明确授权，不允许重复项或未知操作。
 type Policy struct {
 	Allowed            []Action
 	RequiresMembership []Action
@@ -114,9 +116,16 @@ func (g Gate) Check(ctx context.Context, key channel.WorldChannelKey, action Act
 		// 不对外透出可能包含敏感细节的权威适配器错误。
 		return ErrUnavailable
 	}
-	if facts.ActorTenant != key.Tenant() || facts.Channel != key ||
-		!contains(facts.Policy.Allowed, action) ||
-		(contains(facts.Policy.RequiresMembership, action) && !facts.Member) {
+	if facts.ActorTenant != key.Tenant() || facts.Channel != key {
+		return ErrDenied
+	}
+	allowed, ok := actionSet(facts.Policy.Allowed)
+	restricted, valid := actionSet(facts.Policy.RequiresMembership)
+	if !ok || !valid || restricted & ^allowed != 0 {
+		return ErrUnavailable
+	}
+	requested := actionBit(action)
+	if allowed&requested == 0 || (restricted&requested != 0 && !facts.Member) {
 		return ErrDenied
 	}
 	return nil
@@ -124,11 +133,22 @@ func (g Gate) Check(ctx context.Context, key channel.WorldChannelKey, action Act
 
 func known(action Action) bool { return action >= Subscribe && action <= Broadcast }
 
-func contains(actions []Action, wanted Action) bool {
-	for _, action := range actions {
-		if action == wanted {
-			return true
-		}
+func actionBit(action Action) uint8 { return 1 << (action - Subscribe) }
+
+func actionSet(actions []Action) (uint8, bool) {
+	if len(actions) > int(Broadcast-Subscribe+1) {
+		return 0, false
 	}
-	return false
+	var set uint8
+	for _, action := range actions {
+		if !known(action) {
+			return 0, false
+		}
+		bit := actionBit(action)
+		if set&bit != 0 {
+			return 0, false
+		}
+		set |= bit
+	}
+	return set, true
 }
