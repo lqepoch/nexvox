@@ -1,0 +1,146 @@
+package memory
+
+import (
+	"container/heap"
+	"context"
+	"sort"
+	"time"
+
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/service/history"
+)
+
+const maxHistoryLookahead = 1001
+
+// HistoryReader exposes volatile accepted rows only for explicitly opted-in shared routes.
+// HistoryReader 仅对明确启用的共享路由公开易失性已接收记录。
+// A route-level grant must cover every record on these routes; private/per-record filtering is not implemented here.
+// 这些路由的路由级授权必须涵盖所有记录；此处不实现私有或逐记录过滤。
+type HistoryReader struct {
+	repo   *Repository
+	routes map[channel.WorldChannelKey]struct{}
+}
+
+var _ history.Reader = (*HistoryReader)(nil)
+
+// NewHistoryReader copies the shared-route allowlist. The history service must reauthorize each request.
+// NewHistoryReader 复制共享路由允许列表。历史服务必须对每次请求重新授权。
+func NewHistoryReader(repo *Repository, sharedRoutes []channel.WorldChannelKey) (*HistoryReader, error) {
+	if repo == nil || repo.cfg.MaxRecords == 0 || len(sharedRoutes) == 0 || len(sharedRoutes) > maxRecords {
+		return nil, ErrInvalid
+	}
+	routes := make(map[channel.WorldChannelKey]struct{}, len(sharedRoutes))
+	for _, route := range sharedRoutes {
+		if !route.Valid() {
+			return nil, ErrInvalid
+		}
+		if _, exists := routes[route]; exists {
+			return nil, ErrInvalid
+		}
+		routes[route] = struct{}{}
+	}
+	return &HistoryReader{repo: repo, routes: routes}, nil
+}
+
+// ReadHistory returns a bounded sorted copy of accepted rows, not a durability or delivery receipt.
+// ReadHistory 返回有界并已排序的接收记录副本，不代表持久化或投递回执。
+func (r *HistoryReader) ReadHistory(ctx context.Context, q history.ReadQuery) ([]message.Envelope, error) {
+	if ctx == nil || r == nil || r.repo == nil || !validRead(q) {
+		return nil, ErrInvalid
+	}
+	if _, ok := r.routes[q.Route]; !ok {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := r.selectRows(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	// Only the selected immutable envelopes leave the lock; sort the owned slice separately.
+	// 只有选出的不可变信封离开锁；对本调用拥有的切片单独排序。
+	sort.Slice(rows, func(i, j int) bool { return newer(rows[i], rows[j]) })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func validRead(q history.ReadQuery) bool {
+	if !q.Route.Valid() || q.Actor.Tenant != q.Route.Tenant() || !validOpaque(q.Actor.Subject) ||
+		q.Limit <= 0 || q.Limit > maxHistoryLookahead || !validHistoryTime(q.Window.Through) ||
+		(!q.Window.From.IsZero() && (!validHistoryTime(q.Window.From) || q.Window.From.After(q.Window.Through))) {
+		return false
+	}
+	if q.After.ID.String() == "" {
+		return q.After.AcceptedAt.IsZero()
+	}
+	return validHistoryTime(q.After.AcceptedAt) && !q.After.AcceptedAt.After(q.Window.Through) &&
+		(q.Window.From.IsZero() || !q.After.AcceptedAt.Before(q.Window.From))
+}
+
+func validHistoryTime(at time.Time) bool {
+	year := at.UTC().Year()
+	return !at.IsZero() && year >= 1 && year <= 9999
+}
+
+func (r *HistoryReader) selectRows(ctx context.Context, q history.ReadQuery) (oldestFirst, error) {
+	repo := r.repo
+	repo.mu.Lock()
+	defer repo.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	records := repo.order[q.Route.Tenant()]
+	picked := make(oldestFirst, 0, min(q.Limit, len(records)))
+	// The existing tenant index bounds the scan without inspecting other tenants.
+	// 使用现有租户索引限制扫描范围，不读取其他租户。
+	for _, item := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if item.entry.Route != q.Route {
+			continue
+		}
+		entry := item.entry.Envelope
+		at := entry.AcceptedAt()
+		if at.After(q.Window.Through) || (!q.Window.From.IsZero() && at.Before(q.Window.From)) {
+			continue
+		}
+		if q.After.ID.String() != "" && (at.After(q.After.AcceptedAt) ||
+			(at.Equal(q.After.AcceptedAt) && entry.ID().String() >= q.After.ID.String())) {
+			continue
+		}
+		switch {
+		case len(picked) < q.Limit:
+			heap.Push(&picked, entry)
+		case newer(entry, picked[0]):
+			picked[0] = entry
+			heap.Fix(&picked, 0)
+		}
+	}
+	return picked, nil
+}
+
+func newer(a, b message.Envelope) bool {
+	if a.AcceptedAt().Equal(b.AcceptedAt()) {
+		return a.ID().String() > b.ID().String()
+	}
+	return a.AcceptedAt().After(b.AcceptedAt())
+}
+
+type oldestFirst []message.Envelope
+
+func (h oldestFirst) Len() int           { return len(h) }
+func (h oldestFirst) Less(i, j int) bool { return newer(h[j], h[i]) }
+func (h oldestFirst) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *oldestFirst) Push(value any)    { *h = append(*h, value.(message.Envelope)) }
+func (h *oldestFirst) Pop() any {
+	last := len(*h) - 1
+	value := (*h)[last]
+	(*h)[last] = message.Envelope{}
+	*h = (*h)[:last]
+	return value
+}
