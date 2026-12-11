@@ -170,3 +170,63 @@ test("AbortSignal reaches Fetch and prevents sending after interrupted credentia
   });
   await assert.rejects(during.listMessages(route, {signal: inFlight.signal}), {name: "AbortError"});
 });
+
+test("rejects ambiguous response members without retrying or leaking the response", async () => {
+  const stamp = "2026-12-11T12:00:00Z";
+  const cases = [
+    [202, `{"messageId":"hidden-first","messageId":"message-1","milestones":["DELIVERY_MILESTONE_ACCEPTED"]}`, true],
+    [202, String.raw`{"messageId":"hidden-first","message\u0049d":"message-1","milestones":["DELIVERY_MILESTONE_ACCEPTED"]}`, true],
+    [409, `{"reason":"hidden-first","reason":"conflict","retry":"no_retry"}`, true],
+    [503, String.raw`{"reason":"unavailable","retry":"hidden-first","re\u0074ry":"retry_with_backoff"}`, true],
+    [200, `{"messages":[{"messageId":"message-1","body":"hidden-first","body":"visible","acceptedAt":"${stamp}"}]}`, false],
+    [202, `{"messageId":"message-1","milestones":["DELIVERY_MILESTONE_ACCEPTED"],}`, true],
+    [202, `{"messageId":"message-1","milestones":["DELIVERY_MILESTONE_ACCEPTED"]} null`, true],
+  ];
+  for (const [status, raw, send] of cases) {
+    let calls = 0;
+    const client = new NexVoxRestClient({origin: "https://api.example.invalid", bearerToken: () => credential,
+      fetch: async () => {
+        calls++;
+        return new Response(raw, {status, headers: {"Content-Type": "application/json"}});
+      },
+    });
+    await assert.rejects(send ? client.sendMessage(route, "body", "send-01") : client.listMessages(route),
+      (error) => error instanceof ProtocolError && !error.message.includes("hidden-first"));
+    assert.equal(calls, 1);
+  }
+});
+
+test("accepts distinct row objects and treats escaped quotes and structural punctuation as string data", async () => {
+  const messages = [
+    {messageId: "message-1", body: 'quoted " and backslash \\ { } [ ] : 原文', acceptedAt: "2026-12-11T12:00:00Z"},
+    {messageId: "message-2", body: 'ends with a backslash \\', acceptedAt: "2026-12-11T11:00:00Z"},
+  ];
+  const client = new NexVoxRestClient({origin: "https://api.example.invalid", bearerToken: () => credential,
+    fetch: async () => json({messages}, 200),
+  });
+  assert.deepEqual(await client.listMessages(route), {messages, nextPageToken: ""});
+});
+
+test("caps structural nesting before invoking the full native JSON parser", async () => {
+  for (const depth of [32, 33]) {
+    const raw = "[".repeat(depth) + "null" + "]".repeat(depth);
+    const response = new Response(raw, {status: 200, headers: {"Content-Type": "application/json"}});
+    const client = new NexVoxRestClient({origin: "https://api.example.invalid", bearerToken: () => credential,
+      fetch: async () => response,
+    });
+    // Both values are invalid history schemas. Observe full parse admission
+    // without exporting the internal scanner or widening the SDK interface.
+    const parse = JSON.parse;
+    let fullParses = 0;
+    JSON.parse = (...args) => {
+      if (args[0] === raw) fullParses++;
+      return parse(...args);
+    };
+    try {
+      await assert.rejects(client.listMessages(route), ProtocolError);
+    } finally {
+      JSON.parse = parse;
+    }
+    assert.equal(fullParses, depth === 32 ? 1 : 0);
+  }
+});
