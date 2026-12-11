@@ -4,7 +4,7 @@ This opt-in test uses the official **DynamoDB Local 3.3.2** Amazon distribution,
 not a mock and not the hosted AWS service. Use Linux x86-64, Java 21, Go 1.27.5
 and a warmed Go module cache. No admin permissions or real AWS credentials
 are needed. Ordinary `go test ./...` runs the endpoint-guard tests but skips
-the emulator-dependent test.
+the emulator-dependent tests.
 
 [AWS download and checksum links](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.DownloadingAndRunning.html)
 point to a rolling release URL. The runner pins SHA-256
@@ -33,5 +33,16 @@ write, conflicting intent, tenant point-key separation, exclusive concurrent
 claims, retry timing, stale owner generation, one successful concurrent
 acknowledgment, and final-attempt crash exhaustion. It does not show hosted
 IAM, traffic limits, service durability, multi-region behavior, production
-clock skew, due-job discovery, or delivery receipts. See
+clock skew, deployed worker discovery, or delivery receipts. See
 [AWS's documented emulator differences](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.UsageNotes.html#DynamoDBLocal.Differences).
+
+
+The same launcher also exercises the dormant scheduled V2 planner requests in
+their owning Go package: accept → strong due query and exact pending-row read →
+claim → retry → reclaim → ACK. A test-only marker revision mismatch must fail
+the marker condition and leave the job and both marker positions unchanged.
+The suite restores that synthetic marker and verifies stale claim/ACK rejection,
+no partial replay writes, exact receipt/message preservation, and terminal marker
+removal. This is a fixed small emulator contract test, not a workload benchmark.
+It does not execute a worker, publish to a broker, authorize a caller, or grant
+any runtime/hosted capabilities.

@@ -2,15 +2,8 @@ package dynamo_test
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
-	"net"
-	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,91 +12,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	smithyendpoints "github.com/aws/smithy-go/endpoints"
 
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
+	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
-
-const fixtureRegion = "us-east-1"
-
-type fixedResolver struct{ endpoint url.URL }
-
-func (r fixedResolver) ResolveEndpoint(_ context.Context, params dynamodb.EndpointParameters) (smithyendpoints.Endpoint, error) {
-	if params.Region == nil || *params.Region != fixtureRegion {
-		return smithyendpoints.Endpoint{}, errors.New("unexpected local fixture region")
-	}
-	return smithyendpoints.Endpoint{URI: r.endpoint}, nil
-}
-
-type guardedTransport struct {
-	host      string
-	transport *http.Transport
-}
-
-func (g guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	u := req.URL
-	if req.Method != http.MethodPost || u == nil || u.Host != g.host || u.Scheme != "http" || u.User != nil || u.Opaque != "" ||
-		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.RawPath != "" && u.RawPath != "/") ||
-		(u.Path != "" && u.Path != "/") || (req.Host != "" && req.Host != g.host) {
-		return nil, errors.New("DynamoDB fixture rejected a non-local endpoint")
-	}
-	return g.transport.RoundTrip(req)
-}
-
-func localClient(port string) (*dynamodb.Client, func(), error) {
-	n, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
-		return nil, nil, errors.New("DynamoDB fixture requires a canonical nonzero port")
-	}
-	host := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(n)).String()
-	dialer := net.Dialer{Timeout: time.Second}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if network != "tcp" || address != host {
-				return nil, errors.New("DynamoDB fixture blocked a non-local dial")
-			}
-			return dialer.DialContext(ctx, "tcp4", host)
-		},
-	}
-	// No credential or endpoint discovery, HTTP proxy, redirects, or TLS fallback.
-	// 不使用凭证或端点发现、HTTP 代理、重定向或 TLS 回退。
-	client := dynamodb.New(dynamodb.Options{
-		Region: fixtureRegion, Retryer: aws.NopRetryer{},
-		EndpointResolverV2: fixedResolver{endpoint: url.URL{Scheme: "http", Host: host}},
-		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-			return aws.Credentials{AccessKeyID: "NEXVOXLOCALTEST", SecretAccessKey: "dummy-local-fixture-only", Source: "synthetic-local"}, nil
-		}),
-		HTTPClient: &http.Client{
-			Transport:     guardedTransport{host: host, transport: transport},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Timeout:       4 * time.Second,
-		},
-	})
-	return client, transport.CloseIdleConnections, nil
-}
-
-func TestLocalEndpointGuards(t *testing.T) {
-	for _, port := range []string{"", "0", "0080", "-1", "65536", "localhost:8000", "127.0.0.1:8000", "443/path"} {
-		if _, _, err := localClient(port); err == nil {
-			t.Fatal("invalid port accepted")
-		}
-	}
-	for _, endpoint := range []string{
-		"http://127.0.0.1:8001/", "http://localhost:8000/", "http://169.254.169.254/",
-		"https://127.0.0.1:8000/", "http://127.0.0.1:8000/path", "http://127.0.0.1:8000/?query",
-		"http://user@127.0.0.1:8000/",
-	} {
-		request, err := http.NewRequest(http.MethodPost, endpoint, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := (guardedTransport{host: "127.0.0.1:8000"}).RoundTrip(request); err == nil {
-			t.Fatal("unexpected endpoint accepted")
-		}
-	}
-}
 
 func assertError(t *testing.T, got, want error) {
 	t.Helper()
@@ -134,37 +48,6 @@ func envelope(t *testing.T, id, body string, now time.Time) message.Envelope {
 	return e
 }
 
-func tableFor(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
-	t.Helper()
-	random := make([]byte, 8)
-	if _, err := rand.Read(random); err != nil {
-		t.Fatal(err)
-	}
-	table := "NexVoxLocalProof_" + hex.EncodeToString(random)
-	_, err := client.CreateTable(ctx, &dynamodb.CreateTableInput{
-		TableName: &table,
-		AttributeDefinitions: []types.AttributeDefinition{
-			{AttributeName: aws.String("pk"), AttributeType: types.ScalarAttributeTypeS},
-			{AttributeName: aws.String("sk"), AttributeType: types.ScalarAttributeTypeS},
-		},
-		KeySchema: []types.KeySchemaElement{
-			{AttributeName: aws.String("pk"), KeyType: types.KeyTypeHash},
-			{AttributeName: aws.String("sk"), KeyType: types.KeyTypeRange},
-		},
-		BillingMode: types.BillingModePayPerRequest,
-	})
-	assertError(t, err, nil)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, err := client.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: &table})
-		if err != nil {
-			t.Errorf("delete synthetic local table: %v", err)
-		}
-	})
-	return table
-}
-
 func rowAt(t *testing.T, ctx context.Context, client *dynamodb.Client, table string, route channel.WorldChannelKey, id message.ID, kind string) map[string]types.AttributeValue {
 	t.Helper()
 	out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
@@ -190,12 +73,12 @@ func TestDynamoDBLocalTransactionAndLeases(t *testing.T) {
 	if os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("opt-in: run tests/integration/dynamo/verify.sh with the pinned AWS archive")
 	}
-	client, closeTransport, err := localClient(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
+	client, closeTransport, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
 	assertError(t, err, nil)
 	t.Cleanup(closeTransport)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	table := tableFor(t, ctx, client)
+	table := localfixture.Table(t, ctx, client)
 	sender, err := dynamo.NewRepository(client, table)
 	assertError(t, err, nil)
 	primary, foreign := accountRoute(t, "proof-a"), accountRoute(t, "proof-b")
