@@ -102,6 +102,7 @@ func run(fixtureFile string) (result error) {
 	restricted := send.VerifiedActor{Tenant: tenant, Subject: "restricted-user"}
 	var sequence atomic.Uint64
 	var publishes, rejects, subscriptions atomic.Uint64
+	var unavailableHistory [3]atomic.Uint64
 	verify := func(ctx context.Context, token string) (localchat.Identity, error) {
 		if err := ctx.Err(); err != nil {
 			return localchat.Identity{}, err
@@ -116,7 +117,7 @@ func run(fixtureFile string) (result error) {
 		}
 		return localchat.Identity{Actor: actor, ExpiresAt: time.Now().Add(2 * time.Minute)}, nil
 	}
-	readHistory, err := fixtureHistory(scope, approved, verify)
+	readHistory, err := fixtureHistory(scope, approved, verify, func(sdk int) { unavailableHistory[sdk].Add(1) })
 	if err != nil {
 		return err
 	}
@@ -193,6 +194,11 @@ func run(fixtureFile string) (result error) {
 	if publishes.Load() != 9 || rejects.Load() != 3 || subscriptions.Load() != 1 {
 		return fmt.Errorf("unexpected policy checks: accepted=%d denied=%d subscriptions=%d",
 			publishes.Load(), rejects.Load(), subscriptions.Load())
+	}
+	for sdk, name := range []string{"TypeScript", "C#", "C++"} {
+		if got := unavailableHistory[sdk].Load(); got != 1 {
+			return fmt.Errorf("expected one unavailable history authority call for %s, got %d", name, got)
+		}
 	}
 	if err := verifyPublication(app, ws, topic, id); err != nil {
 		return err

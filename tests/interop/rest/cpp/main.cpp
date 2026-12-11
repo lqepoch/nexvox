@@ -11,10 +11,11 @@ using namespace std::chrono_literals;
 using namespace nexvox::rest;
 
 template <typename F>
-void Expect(F call, long status, std::string_view reason) {
+void Expect(F call, long status, std::string_view reason, std::string_view retry = "no_retry") {
     try { call(); }
     catch (const ApiError& error) {
-        if (error.status() == status && error.reason() == reason && error.retry() == "no_retry") return;
+        if (error.status() == status && error.reason() == reason && error.retry() == retry &&
+            std::string_view(error.what()).find("synthetic private history authority diagnostic") == std::string_view::npos) return;
         throw;
     }
     throw std::runtime_error("Fixture did not return the expected public error.");
@@ -52,6 +53,9 @@ int main(int argc, char** argv) try {
     expectMessage(last, "history-older", "older 原文", "2026-12-11T12:00:00.000000007Z");
     if (!last.next_page_token.empty()) throw std::runtime_error("Unexpected history continuation.");
     Expect([&] { restricted.ListMessages(scope, 1, page.next_page_token); }, 403, "permission_denied");
+    auto unavailable = scope;
+    unavailable.channel_id = "history-unavailable-cpp";
+    Expect([&] { client.ListMessages(unavailable, 1); }, 503, "unavailable", "retry_with_backoff");
     std::cout << first.message_id << '\n';
     return 0;
 } catch (const std::exception& error) {

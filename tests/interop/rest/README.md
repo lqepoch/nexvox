@@ -8,6 +8,15 @@ On the same loopback HTTP host, each shipped SDK also reads two seeded, truly ac
 
 在同一个回环 HTTP 宿主上，三种 SDK 都通过真实 Go 历史记录组合查询两条预置且实际已接收的消息。每页一条，校验标识、Unicode 正文、纳秒时间戳和不透明续页游标，并确认受限主体不能使用该游标。预置历史仓库独立于发送和分发场景，不证明发送处理器与持久化历史记录已接通。
 
+Separate synthetic shared routes make the real history authority unavailable.
+Each SDK must surface the sanitized typed 503 `unavailable` /
+`retry_with_backoff`, without exposing the private diagnostic or retrying on
+its own. The Go host checks exactly one authority call on each SDK’s assigned route.
+
+独立的合成共享路由使真实历史记录策略返回不可用。三种 SDK 均须返回脱敏后的
+503 `unavailable` 和 `retry_with_backoff`，不得暴露私有诊断或自动重试。
+Go 宿主按 SDK 路由核对，确保每个客户端只调用一次策略。
+
 Run `./verify.sh` with project Go, Node/TypeScript, .NET 10 SDK, C++20, pkg-config/libcurl, nlohmann/json 3.12.0, and the SDK sources in the checkout. Set `GO`, `NODE`, `TSC_JS`, `DOTNET`, `CXX`, or `NLOHMANN_INCLUDE` for local tool paths. This verifies TypeScript through Node Fetch, not a browser. It does not verify durable history, gRPC, production authentication, CORS, Unity, or Unreal. The fixture has no cloud access.
 
 在工作区包含相关 SDK 源码后，使用项目 Go、Node/TypeScript、.NET 10 SDK、C++20、pkg-config/libcurl 及 nlohmann/json 3.12.0 执行 `./verify.sh`。可通过 `GO`、`NODE`、`TSC_JS`、`DOTNET`、`CXX` 或 `NLOHMANN_INCLUDE` 指定本地工具。TypeScript 使用 Node Fetch 测试，不代表浏览器实测；不验证持久化历史记录、gRPC、生产鉴权、CORS、Unity 或 Unreal，也不会访问云端。
