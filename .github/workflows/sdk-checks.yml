@@ -1,0 +1,114 @@
+name: SDK verification
+
+on:
+  pull_request:
+    paths:
+      - 'sdk/**'
+      - 'api/**'
+      - 'internal/api/**'
+      - '.github/workflows/sdk-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  typescript:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify TypeScript SDK
+        run: |
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/nexvox-typescript.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/node" "$work/typescript" "$work/home" "$work/tmp"
+
+          # Pin the official Node release digest and npm's published TypeScript SHA-512 integrity.
+          # 固定 Node 官方发行摘要和 npm 发布的 TypeScript SHA-512 完整性值。
+          # https://nodejs.org/en/blog/release/v24.24.0
+          # https://registry.npmjs.org/typescript/5.8.3
+          curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 180 \
+            https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz -o "$work/node.tar.xz"
+          printf '%s  %s\n' e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 "$work/node.tar.xz" | sha256sum --strict --check
+          tar --no-same-owner --no-same-permissions --strip-components=1 -xf "$work/node.tar.xz" -C "$work/node"
+          curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 180 \
+            https://registry.npmjs.org/typescript/-/typescript-5.8.3.tgz -o "$work/typescript.tgz"
+          printf '%s  %s\n' a757625ba4ea2fd2f4ee7371bd130cee130cc387395cea3fd626cbe1a0081a6480b7db254c4d57830e4a5aea1fdae4cebc283d058ed9462f86685fbbb1f80f79 "$work/typescript.tgz" | sha512sum --strict --check
+          tar --no-same-owner --no-same-permissions --strip-components=1 -xf "$work/typescript.tgz" -C "$work/typescript"
+
+          # Do not pass runner tokens or service credentials to checkout-controlled scripts.
+          # 不向来自检出的脚本传递运行器令牌或服务凭据。
+          env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            NODE="$work/node/bin/node" TSC_JS="$work/typescript/bin/tsc" \
+            /bin/sh sdk/typescript/verify.sh
+
+  csharp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify .NET SDK
+        run: |
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/nexvox-csharp.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/dotnet" "$work/home" "$work/tmp" "$work/packages"
+
+          # Pin the linux-x64 SDK and SHA-512 listed in Microsoft's .NET 10 release manifest.
+          # 固定 Microsoft .NET 10 发行清单中的 linux-x64 SDK 和 SHA-512。
+          # https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json
+          curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 240 \
+            https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-x64.tar.gz -o "$work/dotnet.tar.gz"
+          printf '%s  %s\n' 04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5 "$work/dotnet.tar.gz" | sha512sum --strict --check
+          tar --no-same-owner --no-same-permissions -xf "$work/dotnet.tar.gz" -C "$work/dotnet"
+          env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            DOTNET="$work/dotnet/dotnet" DOTNET_ROOT="$work/dotnet" \
+            DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 NUGET_PACKAGES="$work/packages" \
+            /bin/sh sdk/csharp/verify.sh
+
+  cpp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify C++ SDK
+        run: |
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/nexvox-cpp.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/include/nlohmann" "$work/home" "$work/tmp"
+
+          # Runner-image compiler and libcurl use Ubuntu's signed packages if headers are missing.
+          # 编译器和 libcurl 使用运行器镜像；缺少头文件时使用 Ubuntu 签名软件包。
+          if ! pkg-config --atleast-version=7.85.0 libcurl; then
+            sudo --non-interactive apt-get -o Acquire::Retries=3 update
+            sudo --non-interactive apt-get -o Acquire::Retries=3 install -y --no-install-recommends libcurl4-openssl-dev
+          fi
+          curl --version
+          python3 --version
+
+          # Pin upstream's single header; the SDK script verifies the same digest before compilation.
+          # 固定上游单头文件；SDK 脚本在编译前复核相同摘要。
+          # https://github.com/nlohmann/json/releases/tag/v3.12.0
+          curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 180 \
+            https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp -o "$work/include/nlohmann/json.hpp"
+          printf '%s  %s\n' aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63 "$work/include/nlohmann/json.hpp" | sha256sum --strict --check
+          env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            CXX=/usr/bin/c++ NLOHMANN_INCLUDE="$work/include" \
+            /bin/sh sdk/cpp/verify.sh
