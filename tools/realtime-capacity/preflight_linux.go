@@ -26,6 +26,8 @@ const maxRead = 64 * 1024
 type plan struct{ Peers, Workers, PerPeerKiB, PerWorkerMiB, CoordinatorMiB, PortsReserved, RequiredCPUMilli uint64 }
 
 type budget struct {
+	PortRangeAfterReservations, TCPBoundEphemeralPorts uint64
+
 	FDSoft, FDSystemFree, MemoryHost, MemoryCgroup, CPUMilli, Ports, PIDFree                            uint64
 	FDSoftKnown, FDSystemKnown, MemoryHostKnown, MemoryCgroupKnown, CPUQuotaKnown, PortsKnown, PIDKnown bool
 }
@@ -68,7 +70,7 @@ func calculate(p plan, b budget) report {
 	require(b.MemoryHostKnown, r.MemoryBytes <= b.MemoryHost*3/4, "visible host memory")
 	require(b.MemoryCgroupKnown, r.MemoryBytes <= b.MemoryCgroup*3/4, "cgroup memory")
 	require(b.CPUQuotaKnown, p.RequiredCPUMilli <= b.CPUMilli*3/4, "runtime/cgroup CPU")
-	require(b.PortsKnown, r.SocketPorts <= b.Ports*3/4, "loopback ephemeral ports")
+	require(b.PortsKnown, r.SocketPorts <= b.Ports*3/4, "visible TCP ephemeral port headroom")
 	require(b.PIDKnown, r.Tasks <= b.PIDFree*3/4, "cgroup process/task headroom")
 	if len(r.Reasons) == 0 {
 		r.Status = "estimate-fits-not-authorized"
@@ -106,7 +108,10 @@ func localBudget(ctx context.Context) budget {
 		if l && h && low > 0 && low <= high && high <= 65535 {
 			raw, ok := readRaw(ctx, "/proc/sys/net/ipv4/ip_local_reserved_ports")
 			if ok {
-				b.Ports, b.PortsKnown = usablePorts(low, high, raw)
+				b.PortRangeAfterReservations, b.TCPBoundEphemeralPorts, b.PortsKnown = localPortBudget(ctx, low, high, raw)
+				if b.PortsKnown {
+					b.Ports = b.PortRangeAfterReservations - b.TCPBoundEphemeralPorts
+				}
 			}
 		}
 	}
@@ -166,6 +171,10 @@ func readRaw(ctx context.Context, path string) (string, bool) {
 }
 
 func usablePorts(low, high uint64, raw string) (uint64, bool) {
+	return reservedPortSlots(low, high, raw, nil)
+}
+
+func reservedPortSlots(low, high uint64, raw string, used *[65536]bool) (uint64, bool) {
 	if low < 1 || high > 65535 || low > high {
 		return 0, false
 	}
@@ -196,6 +205,11 @@ func usablePorts(low, high uint64, raw string) (uint64, bool) {
 		previous = z
 		if start, end := max(a, low), min(z, high); start <= end {
 			slots -= end - start + 1
+			if used != nil {
+				for port := start; port <= end; port++ {
+					used[port] = true
+				}
+			}
 		}
 	}
 	return slots, true
