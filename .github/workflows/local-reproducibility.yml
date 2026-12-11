@@ -60,9 +60,9 @@ jobs:
         run: |
           go_bin="$(command -v go)"
           module_cache="$(go env GOMODCACHE)"
-          tools/repro-local-build/verify.sh "$GITHUB_WORKSPACE" "$go_bin" "$module_cache"
-          # Run the module-scoped inventory once it is part of the checked-out repository.
-          # 仅在所检出的仓库已包含此模块范围的清单工具后运行。
-          if git cat-file -e HEAD:tools/binary-inventory/inventory.sh 2>/dev/null; then
-            tools/binary-inventory/inventory.sh "$GITHUB_WORKSPACE" "$go_bin" "$module_cache"
-          fi
+          commit="$(git rev-parse --verify 'HEAD^{commit}')"
+          work="$(mktemp -d "$RUNNER_TEMP/nexvox-binary-evidence.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          tools/repro-local-build/verify.sh "$GITHUB_WORKSPACE" "$go_bin" "$module_cache" >"$work/repro"
+          tools/binary-inventory/inventory.sh "$GITHUB_WORKSPACE" "$go_bin" "$module_cache" >"$work/inventory"
+          tools/repro-local-build/bind-evidence.sh "$commit" "$work/repro" "$work/inventory"
