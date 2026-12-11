@@ -83,16 +83,31 @@ func main() {
 func input(args []string) (netip.AddrPort, string, error) {
 	flags := flag.NewFlagSet("nexvox-local", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	fixturePath := flags.String("fixture", "", "owner-only synthetic fixture")
-	bind := flags.String("bind", "127.0.0.1:0", "literal loopback")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *fixturePath == "" {
+	var fixturePath string
+	bind := "127.0.0.1:0"
+	// A second selector must not replace the reviewed fixture or bind.
+	// 不允许第二个选择参数替换已审阅的测试数据或监听地址。
+	once := func(name, description string, dest *string) {
+		seen := false
+		flags.Func(name, description, func(value string) error {
+			if seen {
+				return errUsage
+			}
+			seen = true
+			*dest = value
+			return nil
+		})
+	}
+	once("fixture", "owner-only synthetic fixture", &fixturePath)
+	once("bind", "literal loopback", &bind)
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || fixturePath == "" {
 		return netip.AddrPort{}, "", errUsage
 	}
-	address, err := netip.ParseAddrPort(*bind)
+	address, err := netip.ParseAddrPort(bind)
 	if err != nil || (address.Addr() != netip.MustParseAddr("127.0.0.1") && address.Addr() != netip.IPv6Loopback()) {
 		return netip.AddrPort{}, "", errBind
 	}
-	return address, *fixturePath, nil
+	return address, fixturePath, nil
 }
 
 func loadFixture(path string) (fixture, error) {
