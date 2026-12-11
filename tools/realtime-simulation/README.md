@@ -21,3 +21,21 @@ allocated wire bytes or measured throughput.
 本地离线模型分配 50,000 个逻辑用户至 16 个分片与四个租户，验证 257 个频道的
 逻辑扇出。它不建立 WebSocket、不使用真实中间件，也不模拟真实速率或测量延迟。
 本结果不证明真实 50,000 并发连接、生产吞吐或任何负载等级通过。
+
+## Optional two-phase churn and reshard model
+
+```sh
+go run -mod=readonly ./tools/realtime-simulation --churn
+```
+
+The same logical population first uses 16 shards, then a separate immutable
+20-shard epoch. A fixed membership transition removes 2,500 hot-room members
+and adds 2,500 within the same tenant; 27,500 remain. Each phase performs 286
+modeled publications (950,000 expected unique deliveries) and reports
+independent hot delivery counts per shard. Equal per-shard modeled hot
+delivery is a distribution check, not scheduling fairness or a queue SLO.
+Tests independently inject old-epoch routes, removed members, foreign members,
+wrong shards, drops and duplicates.
+
+两阶段模型校验逻辑分片从 16 切换到 20，热点频道退出与加入各 2,500 名同租户
+用户，分开记录每阶段及每分片结果。不验真实迁移竞态、投递速率或网络容量。

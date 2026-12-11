@@ -216,13 +216,19 @@ func eligible(id, shard int, expected publicationScope) bool {
 }
 
 func main() {
-	if len(os.Args) != 1 {
-		fmt.Fprintln(os.Stderr, "simulation has a fixed profile and accepts no arguments or endpoints")
+	if len(os.Args) != 1 && !(len(os.Args) == 2 && os.Args[1] == "--churn") {
+		fmt.Fprintln(os.Stderr, "simulation has fixed profiles; use --churn for the two-epoch model")
 		os.Exit(2)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	report, err := run(ctx)
+	var report any
+	var err error
+	if len(os.Args) == 2 {
+		report, err = simulateChurn(ctx)
+	} else {
+		report, err = run(ctx)
+	}
 	if encodeErr := json.NewEncoder(os.Stdout).Encode(report); encodeErr != nil {
 		fmt.Fprintln(os.Stderr, encodeErr)
 		os.Exit(1)
