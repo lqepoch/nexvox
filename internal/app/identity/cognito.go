@@ -88,7 +88,10 @@ type Authenticated struct {
 // Config supplies explicit Cognito policy, resolver and operation budgets.
 // Config 提供明确的 Cognito 策略、解析器及操作时限。
 type Config struct {
-	Cognito         cognito.Config
+	Cognito cognito.Config
+	// Tenant pins this issuer configuration to one independently approved local tenant.
+	// Tenant 将此签发方配置固定到独立批准的本地租户。
+	Tenant          channel.TenantID
 	Resolver        Resolver
 	RefreshInterval time.Duration
 	RefreshTimeout  time.Duration
@@ -141,7 +144,7 @@ func StartCognito(parent context.Context, cfg Config) (*Authenticator, error) {
 
 func configValid(cfg Config) bool {
 	age := cfg.Cognito.MaxKeyAge
-	return cfg.Resolver != nil && cfg.Cognito.Issuer != "" && age > 0 &&
+	return cfg.Resolver != nil && cfg.Tenant.String() != "" && cfg.Cognito.Issuer != "" && age > 0 &&
 		cfg.RefreshInterval >= minRefreshInterval && cfg.RefreshInterval <= age/2 &&
 		cfg.RefreshTimeout > 0 && cfg.RefreshTimeout <= maxRefreshWait &&
 		cfg.RefreshTimeout < age-cfg.RefreshInterval &&
@@ -237,7 +240,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, raw string) (Authentic
 		return Authenticated{}, ErrUnavailable
 	}
 	validity := minTime(binding.ValidUntil, binding.ObservedAt.Add(a.cfg.MaxBindingAge), external.ExpiresAt)
-	if binding.External != key || binding.Tenant.String() == "" || binding.User.String() == "" ||
+	if binding.External != key || a.cfg.Tenant.String() == "" || binding.Tenant != a.cfg.Tenant || binding.User.String() == "" ||
 		binding.ValidUntil.IsZero() || !now.Before(validity) {
 		return Authenticated{}, ErrUnavailable
 	}
