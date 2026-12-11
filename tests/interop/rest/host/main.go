@@ -102,6 +102,24 @@ func run(fixtureFile string) (result error) {
 	restricted := send.VerifiedActor{Tenant: tenant, Subject: "restricted-user"}
 	var sequence atomic.Uint64
 	var publishes, rejects, subscriptions atomic.Uint64
+	verify := func(ctx context.Context, token string) (localchat.Identity, error) {
+		if err := ctx.Err(); err != nil {
+			return localchat.Identity{}, err
+		}
+		actor := approved
+		switch {
+		case subtle.ConstantTimeCompare([]byte(token), []byte(allow)) == 1:
+		case subtle.ConstantTimeCompare([]byte(token), []byte(deny)) == 1:
+			actor = restricted
+		default:
+			return localchat.Identity{}, httpapi.ErrUnauthenticated
+		}
+		return localchat.Identity{Actor: actor, ExpiresAt: time.Now().Add(2 * time.Minute)}, nil
+	}
+	readHistory, err := fixtureHistory(scope, approved, verify)
+	if err != nil {
+		return err
+	}
 	app, err := localchat.New(localchat.Config{
 		Memory: memory.Config{MaxRecords: 16, MaxAttempts: 2, Now: time.Now},
 		Send: send.Config{Timeout: time.Second, Now: func() time.Time { return fixtureTime },
@@ -110,20 +128,7 @@ func run(fixtureFile string) (result error) {
 			}},
 		Dispatch: dispatch.Config{Tenant: tenant, WorkerID: "interop-worker", BatchSize: 4,
 			Lease: time.Second, PublishTimeout: time.Millisecond * 200, RetryDelay: time.Millisecond * 10},
-		Verify: func(ctx context.Context, token string) (localchat.Identity, error) {
-			if err := ctx.Err(); err != nil {
-				return localchat.Identity{}, err
-			}
-			actor := approved
-			switch {
-			case subtle.ConstantTimeCompare([]byte(token), []byte(allow)) == 1:
-			case subtle.ConstantTimeCompare([]byte(token), []byte(deny)) == 1:
-				actor = restricted
-			default:
-				return localchat.Identity{}, httpapi.ErrUnauthenticated
-			}
-			return localchat.Identity{Actor: actor, ExpiresAt: time.Now().Add(2 * time.Minute)}, nil
-		},
+		Verify: verify,
 		Check: func(ctx context.Context, actor send.VerifiedActor, route channel.WorldChannelKey, action authorization.Action) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -151,6 +156,7 @@ func run(fixtureFile string) (result error) {
 
 	mux := http.NewServeMux()
 	mux.Handle("POST "+httpapi.SendMessagePath, app.SendHandler())
+	mux.Handle("GET "+httpapi.ListMessagesPath, readHistory)
 	mux.Handle("GET "+wsPath, app.WebSocketHandler())
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: budget, ReadTimeout: budget,
 		WriteTimeout: budget, IdleTimeout: budget, MaxHeaderBytes: 8192}

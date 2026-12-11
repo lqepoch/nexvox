@@ -19,4 +19,10 @@ const publicError = (code, reason) => (error) =>
 await assert.rejects(client.sendMessage(route, body + " mutated", key, deadline), publicError(409, "conflict"));
 await assert.rejects(support(denied).sendMessage(route, body, key, deadline), publicError(403, "permission_denied"));
 await assert.rejects(client.sendMessage({...route, tenantId: "absent-tenant"}, body, key, deadline), publicError(404, "not_found"));
+const page = await client.listMessages(route, {pageSize: 1, signal: deadline});
+assert.deepEqual(page.messages, [{messageId: "history-newer", body: "newer 😀", acceptedAt: "2026-12-11T12:00:01.000000007Z"}]);
+assert.ok(page.nextPageToken);
+const last = await client.listMessages(route, {pageSize: 1, pageToken: page.nextPageToken, signal: deadline});
+assert.deepEqual(last, {messages: [{messageId: "history-older", body: "older 原文", acceptedAt: "2026-12-11T12:00:00.000000007Z"}], nextPageToken: ""});
+await assert.rejects(support(denied).listMessages(route, {pageSize: 1, pageToken: page.nextPageToken, signal: deadline}), publicError(403, "permission_denied"));
 console.log(first.messageId);
