@@ -67,19 +67,33 @@ func TestHostLifecycleWithRealWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	const topic = "world:test:local:chat"
-	for i, body := range []string{
-		`{"id":1,"connect":{"token":"synthetic"}}`,
-		`{"id":2,"subscribe":{"channel":"world:test:local:chat"}}`,
+	const permissionDeniedCode = 103
+	for i, command := range []struct {
+		body          string
+		wantErrorCode uint32
+	}{
+		{body: `{"id":1,"connect":{"token":"synthetic"}}`},
+		{body: `{"id":2,"subscribe":{"channel":"world:test:local:chat"}}`},
+		// Wait for another same-socket command reply. The successful subscribe
+		// acknowledgement alone does not fence upstream's offsetless setup buffer.
+		// 等待同一套接字的后续命令响应；订阅确认不能单独保证上游无偏移缓冲已结束。
+		{body: `{"id":3,"subscribe":{"channel":"world:test:local:ungranted"}}`, wantErrorCode: permissionDeniedCode},
 	} {
-		if err := ws.WriteMessage(websocket.TextMessage, []byte(body)); err != nil {
+		if err := ws.WriteMessage(websocket.TextMessage, []byte(command.body)); err != nil {
 			t.Fatal(err)
 		}
 		var reply struct {
-			ID    int             `json:"id"`
-			Error json.RawMessage `json:"error"`
+			ID    int `json:"id"`
+			Error *struct {
+				Code uint32 `json:"code"`
+			} `json:"error"`
 		}
-		if err := ws.ReadJSON(&reply); err != nil || reply.ID != i+1 || len(reply.Error) != 0 {
-			t.Fatalf("bad reply: %v %s", err, reply.Error)
+		if err := ws.ReadJSON(&reply); err != nil || reply.ID != i+1 {
+			t.Fatalf("bad reply for command %d: %v %+v", i+1, err, reply)
+		}
+		if command.wantErrorCode == 0 && reply.Error != nil ||
+			command.wantErrorCode != 0 && (reply.Error == nil || reply.Error.Code != command.wantErrorCode) {
+			t.Fatalf("wrong permission result for command %d: %+v", i+1, reply.Error)
 		}
 	}
 	tenant, _ := channel.ParseTenantID("test")

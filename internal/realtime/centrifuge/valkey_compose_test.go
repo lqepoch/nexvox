@@ -68,7 +68,12 @@ func TestValkeyThroughStandaloneApplication(t *testing.T) {
 	compositionCommand(t, peerB, 2, "subscribe", map[string]string{"channel": topicA}, false)
 	compositionCommand(t, peerA, 3, "subscribe", map[string]string{"channel": topicA}, true)
 	compositionCommand(t, peerB, 3, "subscribe", map[string]string{"channel": topicB}, true)
+	// A later command on each socket fences the broker's synchronous
+	// subscribe setup; the ACK alone does not fence offsetless publications.
+	// 每个套接字的后续命令确保同步订阅初始化结束；订阅确认不能保证无偏移消息已可投递。
 	compositionCommand(t, peerA, 4, "publish", map[string]string{"channel": topicA, "data": "wire publication"}, false)
+	compositionCommand(t, peerB, 4, "publish", map[string]string{"channel": topicB, "data": "wire publication"}, false)
+	witnessCompositionReadiness(ctx, t, publisher, peerA, keyA, topicA, peerB, keyB, topicB)
 
 	payloadB := []byte(`{"from":"host-a","tenant":"b"}`)
 	if err := publisher.Publish(ctx, keyB, payloadB); err != nil {
@@ -97,6 +102,46 @@ func TestValkeyThroughStandaloneApplication(t *testing.T) {
 			_ = unavailable.Wait()
 		}
 		t.Fatal("application started without its explicitly selected broker")
+	}
+}
+
+func witnessCompositionReadiness(ctx context.Context, t *testing.T, publisher *standalone.Server,
+	peerA *websocket.Conn, keyA channel.WorldChannelKey, topicA string,
+	peerB *websocket.Conn, keyB channel.WorldChannelKey, topicB string,
+) {
+	t.Helper()
+	// These are unmeasured, single-attempt witnesses from the opposite host.
+	// Exact topic and body checks reject foreign, old or unknown publications.
+	// 这些跨主机探测只发一次且不计入实测；严格核对主题和正文，拒绝跨租户、旧消息或未知消息。
+	readyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	key := hex.EncodeToString(nonce[:])
+	a := []byte(`{"readiness":"` + key + `:a"}`)
+	b := []byte(`{"readiness":"` + key + `:b"}`)
+	if err := publisher.Publish(readyCtx, keyA, a); err != nil {
+		t.Fatalf("publish tenant A readiness: %v", err)
+	}
+	if err := publisher.Publish(readyCtx, keyB, b); err != nil {
+		t.Fatalf("publish tenant B readiness: %v", err)
+	}
+	for _, witness := range []struct {
+		peer  *websocket.Conn
+		topic string
+		data  []byte
+	}{{peerA, topicA, a}, {peerB, topicB, b}} {
+		deadline, _ := readyCtx.Deadline()
+		if err := witness.peer.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		var frame compositionFrame
+		if err := witness.peer.ReadJSON(&frame); err != nil || frame.ID != 0 || frame.Error != nil ||
+			frame.Push == nil || frame.Push.Channel != witness.topic || string(frame.Push.Pub.Data) != string(witness.data) {
+			t.Fatalf("expected only exact opposite-node readiness for %s, got %+v: %v", witness.topic, frame, err)
+		}
 	}
 }
 
