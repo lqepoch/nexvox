@@ -1,0 +1,649 @@
+{
+  "openapi": "3.1.2",
+  "info": {
+    "title": "NexVox Message API",
+    "version": "1.0.0",
+    "description": "World-local messaging. Tenant and channel identifiers are untrusted route selectors: actor and tenant authority are derived from verified credentials and checked for both operations.\n世界内消息服务。租户和频道标识只是未经验证的路由参数；主体和租户权限来自已验证凭据，两项操作均须校验权限。"
+  },
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/messages": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TenantId"
+        },
+        {
+          "$ref": "#/components/parameters/WorldId"
+        },
+        {
+          "$ref": "#/components/parameters/ChannelId"
+        }
+      ],
+      "post": {
+        "operationId": "SendMessage",
+        "summary": "Send a world-local channel message\n发送世界内频道消息",
+        "description": "Authorize the route and payload before acceptance or idempotent replay. Report success only after the applicable acceptance fence; later delivery is asynchronous.\n接收或幂等重放前须对路由和载荷授权。通过适用的接收关口后才能返回成功，后续投递是异步的。",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessageRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted with witnessed milestones, not a delivery guarantee.\n已接收并返回已有凭证，不保证送达。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendMessageResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Denied"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/Exhausted"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "get": {
+        "operationId": "ListMessages",
+        "summary": "List authorized channel history\n列出获准访问的频道历史",
+        "description": "Check channel and history authorization on every page, applying current visibility. Return only the approved page; no message receipt or broker offset is exposed.\n每页重新校验频道和历史权限，并按当前可见性过滤。仅返回该页获准记录，不公开回执或代理偏移量。",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PageSize"
+          },
+          {
+            "$ref": "#/components/parameters/PageToken"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized history page. An empty page uses the same response shape.\n获准访问的历史分页。空页使用相同响应结构。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListMessagesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Denied"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/Exhausted"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Supply a valid NexVox bearer credential. An actor ID or tenant selector does not replace authentication.\n使用有效的 NexVox Bearer 凭据。主体标识或租户参数不能替代身份验证。"
+      }
+    },
+    "headers": {
+      "PrivateNoStore": {
+        "description": "Do not store private history or concealment responses in caches.\n不得缓存私有历史或隐藏资源的响应。",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "private, no-store"
+        }
+      },
+      "BearerChallenge": {
+        "description": "Bearer authentication challenge without private details.\n不含私有细节的 Bearer 身份验证质询。",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "example": "Bearer"
+      },
+      "RetryAfter": {
+        "description": "Optional authoritative reset or retry delay in HTTP-date or delay-seconds form.\n可选的权威重置或重试时间，使用 HTTP 日期或延迟秒数。",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "parameters": {
+      "TenantId": {
+        "name": "tenantId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/TenantId"
+        }
+      },
+      "WorldId": {
+        "name": "worldId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/WorldId"
+        }
+      },
+      "ChannelId": {
+        "name": "channelId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ChannelId"
+        }
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/OpaqueId"
+        },
+        "description": "Supply exactly one opaque key (1–128 ASCII letters, digits, hyphens, or underscores), scoped by verified tenant, actor, and SendMessage operation. An unchanged canonical payload replays the prior result; a different payload conflicts. The header does not authorize access.\n只传入一个不透明键（1–128 个 ASCII 字母、数字、连字符或下划线），绑定已验证的租户、主体及 SendMessage 操作。规范化载荷不变时重放前次结果，改变时产生冲突。该标头不授予访问权限。"
+      },
+      "PageSize": {
+        "name": "pageSize",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0
+        },
+        "description": "Zero or omitted uses the server default. Requests above the service limit are rejected.\n零或省略表示采用服务端默认值。超过服务上限时拒绝请求。"
+      },
+      "PageToken": {
+        "name": "pageToken",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Absent or empty starts a traversal. The opaque token is bound to the verified actor, route, and query, and cannot bypass reauthorization.\n省略或留空开始遍历。不透明令牌绑定已验证主体、路由和查询，不能绕过重新授权。"
+      }
+    },
+    "schemas": {
+      "OpaqueId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "not": {
+          "pattern": "[^A-Za-z0-9_-]"
+        }
+      },
+      "TenantId": {
+        "$ref": "#/components/schemas/OpaqueId",
+        "description": "Opaque tenant identifier; not proof of access.\n不透明租户标识，不代表访问授权。"
+      },
+      "WorldId": {
+        "$ref": "#/components/schemas/OpaqueId",
+        "description": "Opaque world identifier within the tenant.\n租户内的不透明世界标识。"
+      },
+      "ChannelId": {
+        "$ref": "#/components/schemas/OpaqueId",
+        "description": "Opaque channel identifier within the world.\n世界内的不透明频道标识。"
+      },
+      "MessageId": {
+        "$ref": "#/components/schemas/OpaqueId",
+        "description": "Immutable within the channel scope, not a broker offset.\n在频道作用域内不可变，不是消息代理偏移量。"
+      },
+      "SendMessageRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "Message text, subject to server request and channel limits.\n消息正文，受服务端请求及频道限制。"
+          }
+        }
+      },
+      "DeliveryMilestone": {
+        "type": "string",
+        "enum": [
+          "DELIVERY_MILESTONE_ACCEPTED",
+          "DELIVERY_MILESTONE_PERSISTED",
+          "DELIVERY_MILESTONE_PUBLISHED",
+          "DELIVERY_MILESTONE_DELIVERED",
+          "DELIVERY_MILESTONE_READ"
+        ],
+        "description": "Independently witnessed acceptance, durable commit, broker publication, application delivery receipt, or explicit read receipt.\n独立证实的接收、持久化提交、代理发布、应用层送达回执或明确已读回执。"
+      },
+      "SendMessageResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId",
+          "milestones"
+        ],
+        "properties": {
+          "messageId": {
+            "$ref": "#/components/schemas/MessageId"
+          },
+          "milestones": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/components/schemas/DeliveryMilestone"
+            },
+            "contains": {
+              "const": "DELIVERY_MILESTONE_ACCEPTED"
+            },
+            "description": "Unordered observed milestones visible to this caller. Acceptance alone is not persistence, publication, delivery, or read.\n仅含调用者可见的已证实事件，顺序无意义。接收本身不代表持久化、发布、送达或已读。"
+          }
+        }
+      },
+      "Message": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId",
+          "body",
+          "acceptedAt"
+        ],
+        "properties": {
+          "messageId": {
+            "$ref": "#/components/schemas/MessageId"
+          },
+          "body": {
+            "type": "string"
+          },
+          "acceptedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ListMessagesResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messages"
+        ],
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Message"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "description": "Empty or omitted when the authorized traversal has ended.\n获准遍历结束时为空或省略。"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason",
+          "retry"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "enum": [
+              "invalid_request",
+              "unauthenticated",
+              "permission_denied",
+              "not_found",
+              "conflict",
+              "resource_exhausted",
+              "internal",
+              "unavailable"
+            ]
+          },
+          "retry": {
+            "type": "string",
+            "enum": [
+              "no_retry",
+              "retry_with_hint",
+              "retry_with_backoff"
+            ],
+            "description": "Guidance only for replay-safe requests; never an automatic retry mandate.\n仅作为可安全重放请求的提示，不要求自动重试。"
+          }
+        }
+      }
+    },
+    "responses": {
+      "Invalid": {
+        "description": "Invalid request, paging parameters, or cursor.\n请求、分页参数或游标无效。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "invalid_request"
+                    },
+                    "retry": {
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "invalid_request",
+              "retry": "no_retry"
+            }
+          }
+        }
+      },
+      "Unauthenticated": {
+        "description": "Authentication is required or invalid.\n缺少身份凭据，或凭据无效。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          },
+          "WWW-Authenticate": {
+            "$ref": "#/components/headers/BearerChallenge"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "unauthenticated"
+                    },
+                    "retry": {
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "unauthenticated",
+              "retry": "no_retry"
+            }
+          }
+        }
+      },
+      "Denied": {
+        "description": "Permission denied where revealing the refusal is allowed.\n仅在可公开拒绝原因的情况下返回权限不足。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "permission_denied"
+                    },
+                    "retry": {
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "permission_denied",
+              "retry": "no_retry"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Absent or concealed channel; the public response must not distinguish them.\n频道不存在或被隐藏；公开响应不得区分两种情况。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "not_found"
+                    },
+                    "retry": {
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "not_found",
+              "retry": "no_retry"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The same idempotency key was reused with a different canonical payload.\n同一幂等键被用于不同的规范化载荷。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "conflict"
+                    },
+                    "retry": {
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "conflict",
+              "retry": "no_retry"
+            }
+          }
+        }
+      },
+      "Exhausted": {
+        "description": "Budget exceeded; consider retry only with an authoritative hint and replay-safe request.\n超出额度；只有具备权威重试提示且请求可安全重放时，才考虑重试。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          },
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "resource_exhausted"
+                    },
+                    "retry": {
+                      "const": "retry_with_hint"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "resource_exhausted",
+              "retry": "retry_with_hint"
+            }
+          }
+        }
+      },
+      "Internal": {
+        "description": "Unexpected failure; no internal details are returned.\n发生意外故障，不公开内部细节。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "internal"
+                    },
+                    "retry": {
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "internal",
+              "retry": "no_retry"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "Authority or service temporarily unavailable; retry only if replay-safe.\n权威状态或服务暂不可用；仅可对能安全重放的请求重试。",
+        "headers": {
+          "Cache-Control": {
+            "$ref": "#/components/headers/PrivateNoStore"
+          },
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "reason": {
+                      "const": "unavailable"
+                    },
+                    "retry": {
+                      "const": "retry_with_backoff"
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {
+              "reason": "unavailable",
+              "retry": "retry_with_backoff"
+            }
+          }
+        }
+      }
+    }
+  }
+}

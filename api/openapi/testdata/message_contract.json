@@ -1,0 +1,27 @@
+{
+  "send": {
+    "body": "synthetic content"
+  },
+  "accepted": {
+    "messageId": "message-fixture-01",
+    "milestones": ["DELIVERY_MILESTONE_ACCEPTED"]
+  },
+  "history": {
+    "messages": [
+      {
+        "messageId": "message-fixture-01",
+        "body": "synthetic content",
+        "acceptedAt": "2026-12-11T12:00:00Z"
+      }
+    ],
+    "nextPageToken": "opaque-fixture"
+  },
+  "absent": {
+    "reason": "not_found",
+    "retry": "no_retry"
+  },
+  "concealed": {
+    "reason": "not_found",
+    "retry": "no_retry"
+  }
+}
