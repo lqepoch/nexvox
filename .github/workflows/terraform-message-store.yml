@@ -1,0 +1,90 @@
+name: Terraform message-store checks
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/terraform-message-store.yml'
+      - 'deploy/terraform/modules/message-store/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/terraform-message-store.yml'
+      - 'deploy/terraform/modules/message-store/**'
+
+permissions:
+  contents: read
+
+jobs:
+  terraform-message-store-offline:
+    name: Terraform format, validate, and mock tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Fetch checksum-pinned HashiCorp releases
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/nexvox-terraform-tools"
+          mkdir -p "$tools"
+          cd "$tools"
+
+          terraform_archive=terraform_1.17.3_linux_amd64.zip
+          provider_archive=terraform-provider-aws_6.75.0_linux_amd64.zip
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 \
+            --output "$terraform_archive" "https://releases.hashicorp.com/terraform/1.17.3/$terraform_archive"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 \
+            --output "$provider_archive" "https://releases.hashicorp.com/terraform-provider-aws/6.75.0/$provider_archive"
+          sha256sum --check --strict <<'SHA256'
+          c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510  terraform_1.17.3_linux_amd64.zip
+          6b59582cebdf72fbd59bb5d857c2e6c9e1621d3e6aac0ebd74ec86616de80c6a  terraform-provider-aws_6.75.0_linux_amd64.zip
+          SHA256
+
+          unzip -q "$terraform_archive" terraform
+          mkdir -p mirror/registry.terraform.io/hashicorp/aws
+          mv "$provider_archive" mirror/registry.terraform.io/hashicorp/aws/
+          # Only the verified mirror is available to Terraform; never contact the provider registry.
+          # Terraform 只使用已校验的镜像，禁止访问提供程序注册中心。
+          cat > offline.tfrc <<CONFIG
+          provider_installation {
+            filesystem_mirror {
+              path    = "$tools/mirror"
+              include = ["registry.terraform.io/hashicorp/aws"]
+            }
+          }
+          CONFIG
+
+      - name: Run Terraform with no AWS credentials or network
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/nexvox-terraform-tools"
+          work="$RUNNER_TEMP/nexvox-message-store-check"
+          mkdir -p "$work/home" "$work/tmp"
+          cp -R "$GITHUB_WORKSPACE/deploy/terraform/modules/message-store" "$work/module"
+          cd "$work/module"
+
+          # The provider's local Unix socket still works in an isolated network namespace.
+          # 独立网络命名空间不影响提供程序通过本地 Unix 套接字通信。
+          # Drop privilege and the runner environment before invoking repository-controlled tests.
+          # 运行仓库内测试前降权，并清除继承的运行器环境。
+          terraform_offline() {
+            local data_dir="$1"
+            shift
+            sudo -n /usr/bin/unshare --net -- \
+              /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs -- \
+              /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+                CHECKPOINT_DISABLE=1 TF_IN_AUTOMATION=1 AWS_EC2_METADATA_DISABLED=true \
+                TF_CLI_CONFIG_FILE="$tools/offline.tfrc" TF_DATA_DIR="$data_dir" \
+                "$tools/terraform" "$@"
+          }
+
+          terraform_offline "$work/module-data" fmt -check -recursive
+          terraform_offline "$work/module-data" init -backend=false -input=false -no-color
+          terraform_offline "$work/module-data" test -no-color
+          terraform_offline "$work/fixture-data" -chdir=tests/fixtures/validate init -backend=false -input=false -no-color
+          terraform_offline "$work/fixture-data" -chdir=tests/fixtures/validate validate -no-color
