@@ -64,6 +64,7 @@ var _ Client = (*dynamodb.Client)(nil)
 type Repository struct {
 	client Client
 	table  string
+	layout OutboxLayout
 }
 
 // Receipt is the confirmed original message for a logical write request.
@@ -76,10 +77,17 @@ type Receipt struct {
 // NewRepository accepts a preconfigured client and a literal table name.
 // NewRepository 接收预配置客户端和字面量表名。
 func NewRepository(client Client, table string) (*Repository, error) {
-	if client == nil || !validTable(table) {
+	return NewRepositoryWithLayout(client, table, OutboxLayoutV1)
+}
+
+// NewRepositoryWithLayout explicitly selects an outbox layout for new writes.
+// Existing receipts can be replayed, but are never migrated by this adapter.
+// NewRepositoryWithLayout 为新写入显式选择发件箱布局。历史回执可以重放，但适配器不迁移记录。
+func NewRepositoryWithLayout(client Client, table string, layout OutboxLayout) (*Repository, error) {
+	if client == nil || !validTable(table) || !layout.valid() {
 		return nil, ErrInvalid
 	}
-	return &Repository{client: client, table: table}, nil
+	return &Repository{client: client, table: table, layout: layout}, nil
 }
 
 // Append commits three conditional puts. If the write may have succeeded, it
@@ -103,14 +111,15 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 	tenant, world, topic := route.Tenant().String(), route.World().String(), route.Channel().String()
 	intent := hash(schemaVersion, tenant, world, topic, body)
 	receiptPK := "TENANT#" + tenant + "#SEND#" + hash(actor, idempotencyKey)
-	messagePK := "TENANT#" + tenant + "#MESSAGE#" + envelope.ID().String()
+	messagePK := messagePartitionKey(route.Tenant(), envelope.ID())
+	outboxPK, outboxSchema := r.layout.address(route.Tenant(), envelope.ID())
 	acceptedAt := string(accepted)
-	token := hash(r.table, receiptPK, messagePK, intent, acceptedAt)[:32]
+	token := r.layout.writeToken(r.table, receiptPK, messagePK, outboxPK, intent, acceptedAt)
 
 	msg := item(messagePK, messageSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
 	msg["body"] = str(body)
-	outbox := item(messagePK, outboxSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
-	outbox["state"] = str("pending")
+	outbox := item(outboxPK, outboxSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
+	outbox["schema"], outbox["state"] = str(outboxSchema), str("pending")
 	receipt := item(receiptPK, receiptSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
 	receipt["intent"] = str(intent)
 	receipt["body_hash"] = str(hash(body))

@@ -128,7 +128,7 @@ func mustLease(t *testing.T, r *LeaseRepository, route channel.WorldChannelKey, 
 
 func wantState(t *testing.T, f *leaseFake, route channel.WorldChannelKey, id message.ID, want string) inputRecord {
 	t.Helper()
-	record := f.rows[[2]string{outboxPK(route.Tenant(), id), outboxSK}]
+	record := f.rows[[2]string{messagePartitionKey(route.Tenant(), id), outboxSK}]
 	if got := getString(record.item, "state"); got != want {
 		t.Fatalf("outbox state = %q, want %q", got, want)
 	}
@@ -166,7 +166,7 @@ func TestConditionalLifecycleReusesAppendSchema(t *testing.T) {
 		t.Fatal("claim did not preserve route, stable message identity and exact lease")
 	}
 	last := wantState(t, f, route, e.ID(), "leased").last
-	if last == nil || keyOf(last.Key) != ([2]string{outboxPK(route.Tenant(), e.ID()), outboxSK}) ||
+	if last == nil || keyOf(last.Key) != ([2]string{messagePartitionKey(route.Tenant(), e.ID()), outboxSK}) ||
 		*last.TableName != "NexVox_Test" || last.ReturnValues != types.ReturnValueAllNew ||
 		last.ReturnValuesOnConditionCheckFailure != types.ReturnValuesOnConditionCheckFailureNone ||
 		!strings.Contains(*last.UpdateExpression, "if_not_exists(#generation, :zero) + :one") ||
@@ -207,7 +207,7 @@ func TestConditionalLifecycleReusesAppendSchema(t *testing.T) {
 	expect(t, r.Retry(t.Context(), second, time.Second), ErrLeaseLost)
 	_, err = r.Claim(t.Context(), route.Tenant(), e.ID(), "owner", time.Second)
 	expect(t, err, ErrNotClaimable)
-	if getString(f.rows[[2]string{outboxPK(route.Tenant(), e.ID()), messageSK}].item, "body") != e.Body() {
+	if getString(f.rows[[2]string{messagePartitionKey(route.Tenant(), e.ID()), messageSK}].item, "body") != e.Body() {
 		t.Fatal("outbox settlement modified durable message")
 	}
 }

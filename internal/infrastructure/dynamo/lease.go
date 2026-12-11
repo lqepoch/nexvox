@@ -53,6 +53,7 @@ var _ LeaseClient = (*dynamodb.Client)(nil)
 type LeaseRepository struct {
 	client LeaseClient
 	table  string
+	layout OutboxLayout
 	now    func() time.Time
 	last   atomic.Int64
 }
@@ -95,10 +96,18 @@ func (l Lease) AcceptedAt() time.Time { return l.accepted }
 // NewLeaseRepository 要求预配置客户端、表名及可信 UTC 时钟。时钟读取须迅速且并发安全；
 // 部署方必须限制不同工作进程间的时钟偏差。DynamoDB 比较传入时刻，而非自身时钟。
 func NewLeaseRepository(client LeaseClient, table string, now func() time.Time) (*LeaseRepository, error) {
-	if client == nil || !validTable(table) || now == nil {
+	return NewLeaseRepositoryWithLayout(client, table, now, OutboxLayoutV1)
+}
+
+// NewLeaseRepositoryWithLayout binds known-key lease operations to one layout.
+// It does not fall back to another keyspace, discover jobs, or read message bodies.
+// NewLeaseRepositoryWithLayout 将单键租约操作绑定到一种布局，不回退到其他键空间，
+// 不搜索任务，也不读取消息正文。
+func NewLeaseRepositoryWithLayout(client LeaseClient, table string, now func() time.Time, layout OutboxLayout) (*LeaseRepository, error) {
+	if client == nil || !validTable(table) || now == nil || !layout.valid() {
 		return nil, ErrInvalid
 	}
-	return &LeaseRepository{client: client, table: table, now: now}, nil
+	return &LeaseRepository{client: client, table: table, layout: layout, now: now}, nil
 }
 
 // Claim conditionally leases a single due or expired known record. An ambiguous
@@ -232,15 +241,16 @@ func (r *LeaseRepository) update(ctx context.Context, in *dynamodb.UpdateItemInp
 }
 
 func (r *LeaseRepository) knownItem(tenant channel.TenantID, id message.ID, now time.Time) *dynamodb.UpdateItemInput {
+	pk, schema := r.layout.address(tenant, id)
 	return &dynamodb.UpdateItemInput{
 		TableName: &r.table,
-		Key:       map[string]types.AttributeValue{"pk": str(outboxPK(tenant, id)), "sk": str(outboxSK)},
+		Key:       map[string]types.AttributeValue{"pk": str(pk), "sk": str(outboxSK)},
 		ExpressionAttributeNames: map[string]string{
 			"#schema": "schema", "#tenant": "tenant", "#message": "message_id", "#state": "state",
 			"#owner": "lease_owner", "#generation": "lease_generation", "#expires": "lease_expires_ns",
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":schema": str(schemaVersion), ":tenant": str(tenant.String()), ":message": str(id.String()),
+			":schema": str(schema), ":tenant": str(tenant.String()), ":message": str(id.String()),
 			":leased": str("leased"), ":now": number(now.UnixNano()),
 		},
 		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureNone,
@@ -248,6 +258,10 @@ func (r *LeaseRepository) knownItem(tenant channel.TenantID, id message.ID, now 
 }
 
 func (r *LeaseRepository) readLease(row map[string]types.AttributeValue, tenant channel.TenantID, id message.ID, owner string, expiry int64) (Lease, error) {
+	pk, schema := r.layout.address(tenant, id)
+	if r.layout == OutboxLayoutV2 && !validV2OutboxMetadata(row) {
+		return Lease{}, ErrCorrupt
+	}
 	generation, err := readNumber(row, "lease_generation")
 	exp, expErr := readNumber(row, "lease_expires_ns")
 	world, worldErr := channel.ParseWorldID(getString(row, "world"))
@@ -255,9 +269,9 @@ func (r *LeaseRepository) readLease(row map[string]types.AttributeValue, tenant 
 	accepted, acceptedErr := time.Parse(time.RFC3339Nano, getString(row, "accepted_at"))
 	if err != nil || expErr != nil || worldErr != nil || topicErr != nil || acceptedErr != nil || accepted.IsZero() ||
 		generation <= 0 || generation > maxLeaseAttempts || exp != expiry ||
-		getString(row, "pk") != outboxPK(tenant, id) || getString(row, "sk") != outboxSK ||
+		getString(row, "pk") != pk || getString(row, "sk") != outboxSK ||
 		getString(row, "tenant") != tenant.String() || getString(row, "message_id") != id.String() ||
-		getString(row, "schema") != schemaVersion || getString(row, "state") != "leased" ||
+		getString(row, "schema") != schema || getString(row, "state") != "leased" ||
 		getString(row, "lease_owner") != owner {
 		return Lease{}, ErrCorrupt
 	}
@@ -297,10 +311,6 @@ func timestamp(t time.Time) (int64, error) {
 
 func validLeaseKey(ctx context.Context, tenant channel.TenantID, id message.ID) bool {
 	return ctx != nil && tenant.String() != "" && id.String() != ""
-}
-
-func outboxPK(tenant channel.TenantID, id message.ID) string {
-	return "TENANT#" + tenant.String() + "#MESSAGE#" + id.String()
 }
 
 func number(n int64) types.AttributeValue {
