@@ -146,13 +146,23 @@ func main() {
 	}
 }
 
-func measure(parent context.Context, cfg profile) (res result, retErr error) {
+func measure(parent context.Context, cfg profile) (result, error) {
+	return measureWithBroker(parent, cfg, nil)
+}
+
+func measureWithBroker(parent context.Context, cfg profile, attach adapter.BrokerAttachment) (res result, retErr error) {
+	if attach != nil && cfg.connections > 32 {
+		return res, errors.New("broker-backed fixture is limited to 32 loopback peers")
+	}
 	res = result{
 		Scope:    "ephemeral IPv4 localhost, same process, JSON WS, in-memory broker, no TLS",
 		Platform: runtime.GOOS + "/" + runtime.GOARCH, Go: runtime.Version(), CPUs: runtime.NumCPU(),
 		Server: moduleVersion("github.com/centrifugal/centrifuge"), SDK: moduleVersion("github.com/centrifugal/centrifuge-go"),
 		Requested: cfg.connections, Rooms: cfg.rooms, Workers: cfg.parallel,
 		OfferedPerSecond: cfg.rate, OfferedDurationSeconds: cfg.duration.Seconds(),
+	}
+	if attach != nil {
+		res.Scope = "ephemeral IPv4 localhost, same process, JSON WS, attached broker, no TLS"
 	}
 	rooms, totalSends, expected, err := prepare(cfg)
 	if err != nil {
@@ -181,6 +191,7 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 	server, err := standalone.Start(ctx, standalone.Config{
 		ListenAddress: "127.0.0.1:0", DrainTimeout: drainBudget,
 	}, adapter.Config{
+		AttachBroker: attach,
 		Authenticate: func(_ context.Context, token string) (adapter.Subject, error) {
 			rawID, fixture := strings.CutPrefix(token, syntheticToken)
 			id, err := strconv.Atoi(rawID)
