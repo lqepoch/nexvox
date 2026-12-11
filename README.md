@@ -38,4 +38,5 @@ licenses do not license NexVox.
 - [Repository audit](docs/architecture/repository-audit.md)
 - [ADR index](docs/adr/README.md)
 - [Development](docs/development/workflow.md)
+- [Local development demo](docs/development/local-demo.md)
 - [Roadmap and workstreams](https://github.com/lqepoch/nexvox/issues/1)
