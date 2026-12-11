@@ -1,0 +1,4 @@
+message_id {
+  value: "message-fixture-01"
+}
+milestones: DELIVERY_MILESTONE_ACCEPTED

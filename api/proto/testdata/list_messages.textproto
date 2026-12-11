@@ -1,0 +1,13 @@
+channel {
+  tenant_id {
+    value: "synthetic-tenant"
+  }
+  world_id {
+    value: "synthetic-world"
+  }
+  channel_id {
+    value: "synthetic-channel"
+  }
+}
+page_size: 20
+page_token: "opaque-fixture"

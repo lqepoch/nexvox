@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+package nexvox.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/lqepoch/nexvox/api/proto/nexvox/v1;nexvoxv1";
+option csharp_namespace = "NexVox.V1";
+
+// TenantId identifies a tenant, not proof of tenancy.
+// TenantId 标识租户，不代表租户权限。
+message TenantId {
+  string value = 1;
+}
+
+// WorldId identifies a world within a tenant.
+// WorldId 标识租户内的世界。
+message WorldId {
+  string value = 1;
+}
+
+// ChannelId identifies a channel within its assigned scope.
+// ChannelId 标识其所属作用域内的频道。
+message ChannelId {
+  string value = 1;
+}
+
+// MessageId is immutable within the channel scope and is not a broker offset.
+// MessageId 在频道作用域内不可变，不是消息代理偏移量。
+message MessageId {
+  string value = 1;
+}
+
+// WorldChannel names a world-local route; every field is required at validation.
+// WorldChannel 指定世界内的路由；应用层校验要求三个字段完整。
+// Calling identity comes from verified transport credentials, not this route.
+// 调用主体取自已验证的传输凭据，不从路由字段推定。
+message WorldChannel {
+  TenantId tenant_id = 1;
+  WorldId world_id = 2;
+  ChannelId channel_id = 3;
+}
+
+// MessageService exposes world-local message use cases, not raw broker operations.
+// MessageService 提供世界内消息用例，不开放底层消息代理操作。
+service MessageService {
+  // SendMessage succeeds only after the applicable acceptance fence.
+  // SendMessage 仅在通过适用的接收校验关口后成功。
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+
+  // ListMessages rechecks caller history authorization on every paged request.
+  // ListMessages 每次分页请求都重新核验调用者的历史记录权限。
+  rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
+}
+
+// SendMessageRequest contains the requested route and client replay key, not actor identity.
+// SendMessageRequest 包含路由和客户端重放键，不包含主体身份。
+message SendMessageRequest {
+  WorldChannel channel = 1;
+  string body = 2;
+
+  // Required. Scoped by the authenticated tenant, actor, and SendMessage operation.
+  // 必填。作用域由已验证的租户、主体和 SendMessage 操作共同确定。
+  // Same canonical payload replays the previous result; changed payload conflicts.
+  // 相同规范化载荷重放前次结果，修改载荷则产生冲突。
+  // Use 1–128 ASCII letters, digits, hyphens, or underscores.
+  // 使用 1–128 个 ASCII 字母、数字、连字符或下划线。
+  string idempotency_key = 3;
+}
+
+// SendMessageResponse reports only the exact evidence authorized for the caller.
+// SendMessageResponse 只报告允许该调用者查看的确切投递凭证。
+message SendMessageResponse {
+  MessageId message_id = 1;
+
+  // Includes ACCEPTED on success. Order is not meaningful; omitted evidence is not implied.
+  // 成功时包含 ACCEPTED。顺序无语义，未报告的投递凭证不得推定。
+  repeated DeliveryMilestone milestones = 2;
+}
+
+// DeliveryMilestone identifies witnessed evidence, not an exactly-once guarantee.
+// DeliveryMilestone 表示有凭证的投递事件，不保证严格一次。
+enum DeliveryMilestone {
+  DELIVERY_MILESTONE_UNSPECIFIED = 0;
+  // Acceptance is not a claim of persistence, publication, or receipt.
+  // 接收不代表已持久化、已发布或已收到回执。
+  DELIVERY_MILESTONE_ACCEPTED = 1;
+  // Persisted is emitted only when the durable write committed.
+  // 仅在持久化写入提交后报告已持久化。
+  DELIVERY_MILESTONE_PERSISTED = 2;
+  // Published is a broker acknowledgement, not an application receipt.
+  // 发布是消息代理确认，不是应用层回执。
+  DELIVERY_MILESTONE_PUBLISHED = 3;
+  // Delivered requires an explicit application receipt.
+  // 送达需要明确的应用层回执。
+  DELIVERY_MILESTONE_DELIVERED = 4;
+  // Read requires an explicit read receipt.
+  // 已读需要明确的已读回执。
+  DELIVERY_MILESTONE_READ = 5;
+}
+
+// ListMessagesRequest selects a bounded page from an authorized channel history.
+// ListMessagesRequest 从允许访问的频道历史中选择一页有界结果。
+message ListMessagesRequest {
+  WorldChannel channel = 1;
+
+  // Zero requests the server default; values above the server limit are rejected.
+  // 零表示使用服务端默认值；超过服务端上限时拒绝。
+  uint32 page_size = 2;
+
+  // Omit for the first page. The opaque token is bound to the actor, route, and query.
+  // 首页留空。不透明令牌绑定主体、路由和查询条件。
+  string page_token = 3;
+}
+
+// ListMessagesResponse contains only messages visible to this caller.
+// ListMessagesResponse 只包含对当前调用者可见的消息。
+message ListMessagesResponse {
+  repeated Message messages = 1;
+
+  // Empty means there is no further page in this traversal.
+  // 为空表示本次遍历没有下一页。
+  string next_page_token = 2;
+}
+
+// Message is the immutable channel history record, not recipient receipt state.
+// Message 是不可变的频道历史记录，不包含收件人的回执状态。
+message Message {
+  MessageId message_id = 1;
+  string body = 2;
+  google.protobuf.Timestamp accepted_at = 3;
+}

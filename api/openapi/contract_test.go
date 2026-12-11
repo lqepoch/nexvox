@@ -1,0 +1,212 @@
+package openapi_test
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+type object = map[string]any
+
+const route = "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/messages"
+
+func load(t *testing.T, path string) object {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root object
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func at(t *testing.T, o object, path ...string) object {
+	t.Helper()
+	for i, k := range path {
+		child, ok := o[k].(object)
+		if !ok {
+			t.Fatalf("missing object at %s", strings.Join(path[:i+1], "/"))
+		}
+		o = child
+	}
+	return o
+}
+
+func list(t *testing.T, o object, key string) []any {
+	t.Helper()
+	items, ok := o[key].([]any)
+	if !ok {
+		t.Fatalf("%s is not a list", key)
+	}
+	return items
+}
+
+func verifyRefs(t *testing.T, doc object, cur any) {
+	t.Helper()
+	switch value := cur.(type) {
+	case object:
+		if ref, ok := value["$ref"].(string); ok {
+			if !strings.HasPrefix(ref, "#/components/") {
+				t.Fatalf("unexpected external reference: %s", ref)
+			}
+			at(t, doc, strings.Split(strings.TrimPrefix(ref, "#/"), "/")...)
+		}
+		for _, v := range value {
+			verifyRefs(t, doc, v)
+		}
+	case []any:
+		for _, item := range value {
+			verifyRefs(t, doc, item)
+		}
+	}
+}
+
+func TestOperationBoundary(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	verifyRefs(t, doc, doc)
+	paths := at(t, doc, "paths")
+	p := at(t, paths, route)
+	if len(paths) != 1 || len(p) != 3 {
+		t.Fatal("unexpected path or operation")
+	}
+	if !reflect.DeepEqual(doc["security"], []any{object{"BearerAuth": []any{}}}) ||
+		at(t, doc, "components", "securitySchemes", "BearerAuth")["scheme"] != "bearer" {
+		t.Fatal("Bearer authentication contract changed")
+	}
+
+	// Every untrusted selector must remain typed and mandatory, independent of authentication.
+	// 每个不可信路由参数必须保留类型并设为必填，且不得代替身份验证。
+	params := list(t, p, "parameters")
+	for i, name := range []string{"TenantId", "WorldId", "ChannelId"} {
+		if len(params) != 3 || !reflect.DeepEqual(params[i], object{"$ref": "#/components/parameters/" + name}) {
+			t.Fatalf("route does not reference %s", name)
+		}
+		parameter := at(t, doc, "components", "parameters", name)
+		if parameter["required"] != true || parameter["in"] != "path" ||
+			at(t, parameter, "schema")["$ref"] != "#/components/schemas/"+name {
+			t.Fatalf("%s is not a typed required route parameter", name)
+		}
+	}
+
+	schemas := at(t, doc, "components", "schemas")
+	sendRequest := at(t, schemas, "SendMessageRequest")
+	if sendRequest["additionalProperties"] != false || len(at(t, sendRequest, "properties")) != 1 ||
+		at(t, sendRequest, "properties", "body")["type"] != "string" {
+		t.Fatal("send body must not accept caller-supplied actor identity")
+	}
+	post := at(t, p, "post")
+	get := at(t, p, "get")
+	if post["operationId"] != "SendMessage" || get["operationId"] != "ListMessages" || post["security"] != nil || get["security"] != nil {
+		t.Fatal("operation identity or Bearer inheritance changed")
+	}
+	if !reflect.DeepEqual(list(t, post, "parameters"), []any{object{"$ref": "#/components/parameters/IdempotencyKey"}}) {
+		t.Fatal("send must require an idempotency key")
+	}
+	key := at(t, doc, "components", "parameters", "IdempotencyKey")
+	if key["name"] != "Idempotency-Key" || key["in"] != "header" || key["required"] != true ||
+		at(t, key, "schema")["$ref"] != "#/components/schemas/OpaqueId" {
+		t.Fatal("idempotency key transport contract changed")
+	}
+	if !reflect.DeepEqual(list(t, get, "parameters"), []any{
+		object{"$ref": "#/components/parameters/PageSize"}, object{"$ref": "#/components/parameters/PageToken"},
+	}) {
+		t.Fatal("history pagination contract changed")
+	}
+	if at(t, doc, "components", "parameters", "PageSize", "schema")["maximum"] != float64(4294967295) {
+		t.Fatal("page size must retain the protobuf uint32 bound")
+	}
+}
+
+func TestPublicStatuses(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	fixtures := load(t, "testdata/message_contract.json")
+	if !reflect.DeepEqual(fixtures["absent"], fixtures["concealed"]) {
+		t.Fatal("absence and concealment fixtures must have the same public result")
+	}
+	p := at(t, doc, "paths", route)
+	listResponses := at(t, p, "get", "responses")
+	sendResponses := at(t, p, "post", "responses")
+	if len(listResponses) != 8 || len(sendResponses) != 9 {
+		t.Fatal("unexpected public status surface")
+	}
+	for _, entry := range []struct {
+		code, component, reason, retry string
+		inList                         bool
+	}{
+		{"400", "Invalid", "invalid_request", "no_retry", true},
+		{"401", "Unauthenticated", "unauthenticated", "no_retry", true},
+		{"403", "Denied", "permission_denied", "no_retry", true},
+		{"404", "NotFound", "not_found", "no_retry", true},
+		{"409", "Conflict", "conflict", "no_retry", false},
+		{"429", "Exhausted", "resource_exhausted", "retry_with_hint", true},
+		{"500", "Internal", "internal", "no_retry", true},
+		{"503", "Unavailable", "unavailable", "retry_with_backoff", true},
+	} {
+		wantRef := "#/components/responses/" + entry.component
+		if at(t, sendResponses, entry.code)["$ref"] != wantRef ||
+			(entry.inList && at(t, listResponses, entry.code)["$ref"] != wantRef) {
+			t.Errorf("unexpected public contract for %s", entry.code)
+		}
+		if !entry.inList && listResponses[entry.code] != nil {
+			t.Errorf("GET incorrectly exposes send-only %s", entry.code)
+		}
+		r := at(t, doc, "components", "responses", entry.component)
+		if at(t, r, "headers", "Cache-Control")["$ref"] != "#/components/headers/PrivateNoStore" {
+			t.Errorf("status %s may be cached", entry.code)
+		}
+		example := at(t, r, "content", "application/json", "example")
+		if !reflect.DeepEqual(example, object{"reason": entry.reason, "retry": entry.retry}) {
+			t.Errorf("status %s reason or retry changed", entry.code)
+		}
+		if entry.code == "404" && !reflect.DeepEqual(example, fixtures["concealed"]) {
+			t.Error("concealment fixture diverges from the canonical 404")
+		}
+	}
+	at(t, doc, "components", "responses", "Unauthenticated", "headers", "WWW-Authenticate")
+	at(t, doc, "components", "responses", "Exhausted", "headers", "Retry-After")
+	at(t, sendResponses, "202")
+	at(t, listResponses, "200")
+}
+
+func TestLifecycleFixtures(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	fixtures := load(t, "testdata/message_contract.json")
+	schemas := at(t, doc, "components", "schemas")
+	want := []any{"DELIVERY_MILESTONE_ACCEPTED", "DELIVERY_MILESTONE_PERSISTED", "DELIVERY_MILESTONE_PUBLISHED", "DELIVERY_MILESTONE_DELIVERED", "DELIVERY_MILESTONE_READ"}
+	if got := list(t, at(t, schemas, "DeliveryMilestone"), "enum"); !slices.Equal(got, want) {
+		t.Fatal("public delivery values no longer match the v1 protobuf")
+	}
+	m := at(t, schemas, "SendMessageResponse", "properties", "milestones")
+	if m["uniqueItems"] != true || at(t, m, "contains")["const"] != want[0] ||
+		!reflect.DeepEqual(list(t, at(t, fixtures, "accepted"), "milestones"), want[:1]) {
+		t.Fatal("acceptance must not synthesize later evidence")
+	}
+	text := at(t, fixtures, "send")["body"]
+	id := at(t, fixtures, "accepted")["messageId"]
+	history := list(t, at(t, fixtures, "history"), "messages")
+	if len(history) != 1 {
+		t.Fatal("expected one synthetic history item")
+	}
+	record, ok := history[0].(object)
+	if !ok || record["messageId"] != id || record["body"] != text || record["milestones"] != nil {
+		t.Fatal("history does not preserve the synthetic message or leaked a receipt")
+	}
+	if at(t, schemas, "Message", "properties", "acceptedAt")["format"] != "date-time" {
+		t.Fatal("history acceptance time lost its date-time format")
+	}
+	if _, err := time.Parse(time.RFC3339, record["acceptedAt"].(string)); err != nil {
+		t.Fatalf("invalid synthetic acceptance timestamp: %v", err)
+	}
+	idPattern := regexp.MustCompile(at(t, schemas, "OpaqueId", "not")["pattern"].(string))
+	if idPattern.MatchString(id.(string)) || !idPattern.MatchString("invalid\n") {
+		t.Fatal("ID schema accepts an invalid route character")
+	}
+}
