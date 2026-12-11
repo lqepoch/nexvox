@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	issuer      = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Example"
-	externalSub = "provider-subject-not-a-local-user"
+	issuer        = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Example"
+	externalSub   = "provider-subject-not-a-local-user"
+	fixtureTenant = "authoritative-tenant"
 )
 
 type resolveFunc func(context.Context, IssuerSubject) (Binding, error)
@@ -59,7 +60,9 @@ func (c *testClock) add(by time.Duration) {
 func atFixtureTime() time.Time { return time.Unix(1_800_000_000, 0).UTC() }
 
 func fixtureConfig(resolver Resolver) Config {
+	tenant, _ := channel.ParseTenantID(fixtureTenant)
 	return Config{
+		Tenant:   tenant,
 		Cognito:  cognito.Config{Issuer: issuer, ClientID: "client", RequiredScopes: []string{"game/chat"}, MaxKeyAge: 40 * time.Second},
 		Resolver: resolver, RefreshInterval: 10 * time.Second, RefreshTimeout: time.Second,
 		BindingTimeout: time.Second, MaxBindingAge: 30 * time.Second,
@@ -68,7 +71,7 @@ func fixtureConfig(resolver Resolver) Config {
 
 func validBinding(t *testing.T, clock *testClock, key IssuerSubject) Binding {
 	t.Helper()
-	tenant, err := channel.ParseTenantID("authoritative-tenant")
+	tenant, err := channel.ParseTenantID(fixtureTenant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +136,7 @@ func TestStartupFailsClosedAndHonorsDeadline(t *testing.T) {
 	for _, invalid := range []Config{
 		{},
 		func() Config { c := cfg; c.Resolver = nil; return c }(),
+		func() Config { c := cfg; c.Tenant = channel.TenantID{}; return c }(),
 		func() Config { c := cfg; c.Cognito.ClientID = ""; return c }(),
 		func() Config { c := cfg; c.RefreshInterval = c.Cognito.MaxKeyAge; return c }(),
 		func() Config { c := cfg; c.BindingTimeout = 10 * time.Second; return c }(),
@@ -202,6 +206,11 @@ func TestBindingRejectsStaleForeignMalformedOrMissing(t *testing.T) {
 		{"expired lease", func(b *Binding) error { b.ValidUntil = b.ObservedAt; return nil }, ErrUnavailable},
 		{"missing lease", func(b *Binding) error { b.ValidUntil = time.Time{}; return nil }, ErrUnavailable},
 		{"missing user", func(b *Binding) error { b.User = UserID{}; return nil }, ErrUnavailable},
+		{"same-user foreign tenant binding", func(b *Binding) error {
+			tenant, err := channel.ParseTenantID("other-tenant")
+			b.Tenant = tenant
+			return err
+		}, ErrUnavailable},
 		{"missing tenant", func(b *Binding) error { b.Tenant = channel.TenantID{}; return nil }, ErrUnavailable},
 		{"authority outage", func(*Binding) error { return errors.New("private storage detail") }, ErrUnavailable},
 		{"revoked", func(*Binding) error { return fmt.Errorf("wrapped: %w", ErrNoBinding) }, ErrUnauthenticated},
