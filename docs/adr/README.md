@@ -17,3 +17,4 @@
 - [Proposed: durable shared-route history](ADR-0015-durable-shared-route-history.md)
 - [Proposed: bounded outbox discovery](ADR-0016-bounded-outbox-discovery.md)
 - [Proposed: session revocation and bounded forced logout](ADR-0017-session-revocation.md)
+- [Proposed: private-message delivery without counterpart disclosure](ADR-0018-private-message-delivery.md)
