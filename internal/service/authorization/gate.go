@@ -123,13 +123,17 @@ func (g Gate) Check(ctx context.Context, key channel.WorldChannelKey, action Act
 	if facts.ActorTenant != key.Tenant() || facts.Channel != key {
 		return ErrDenied
 	}
-	allowed, ok := actionSet(facts.Policy.Allowed)
-	restricted, valid := actionSet(facts.Policy.RequiresMembership)
+	return checkPolicy(facts.Policy, facts.Member, action)
+}
+
+func checkPolicy(policy Policy, member bool, action Action) error {
+	allowed, ok := actionSet(policy.Allowed)
+	restricted, valid := actionSet(policy.RequiresMembership)
 	if !ok || !valid || restricted & ^allowed != 0 {
 		return ErrUnavailable
 	}
 	requested := actionBit(action)
-	if allowed&requested == 0 || (restricted&requested != 0 && !facts.Member) {
+	if allowed&requested == 0 || (restricted&requested != 0 && !member) {
 		return ErrDenied
 	}
 	return nil
