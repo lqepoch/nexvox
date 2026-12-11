@@ -53,3 +53,27 @@ the two samples: this second run recorded scheduled-send-to-callback p50 3.11 ms
 p95 40.98 ms, p99 71.52 ms and max 90.65 ms. Maximum scheduling lag reached
 51.36 ms. Record this variation rather than using the earlier p99 as a target or
 assuming the cause of the lag.
+
+## Opt-in local Valkey comparison fixture
+
+On Linux/amd64, pass the absolute path to the official Valkey 9.2.2
+`valkey-9.2.2-jammy-x86_64.tar.gz` release archive. The checked-in
+[SHA-256 manifest](testdata/valkey-9.2.2-jammy-x86_64.tar.gz.sha256) pins the
+whole published archive. The fixture verifies a private copy before extracting
+only the expected regular `bin/valkey-server` member; it never downloads or
+executes the supplied file directly. One bounded archive verification feeds
+three sequential samples, each with a fresh broker process. Verification is
+not part of the benchmark clock.
+
+```sh
+NEXVOX_LOAD_VALKEY_ARCHIVE=/absolute/path/to/valkey-9.2.2-jammy-x86_64.tar.gz \
+  go test -mod=readonly -race -v ./tools/realtime-load -run '^TestMeasureLocalValkey$' -count=1 -timeout=70s
+```
+
+This uses the same peer warmup and exact reconciliation, but with an owned
+native Valkey process on an ephemeral IPv4 loopback port and one app node. The
+separate opt-in fixture is fixed to 32 peers, four rooms and one second; the
+regular command and its caps are unchanged. The broker address and ephemeral
+synthetic password are generated internally, not supplied by the operator.
+No Valkey persistence, multi-node capacity, existing endpoints, TLS, or
+deployed performance is measured.
