@@ -95,8 +95,9 @@ type Config struct {
 }
 
 type group struct {
-	floor session.Generation
-	items map[message.ID]*entry
+	observedBan observedBanPolicy
+	floor       session.Generation
+	items       map[message.ID]*entry
 }
 
 type entry struct {
@@ -121,13 +122,15 @@ type entry struct {
 // 重启后重置。时钟追平前，进程内的物理关闭通知可能保持待处理，独立验证的代次栅栏继续生效。
 // 已发出的清理可以完成；时钟不确定不表示已物理关闭。
 type Registry struct {
-	authority  GenerationAuthority
-	cfg        Config
-	mu         sync.Mutex
-	total      int
-	inFlight   int
-	clockFloor time.Time
-	users      map[Principal]*group
+	admission    AccountBanAuthority
+	admissionAge time.Duration
+	authority    GenerationAuthority
+	cfg          Config
+	mu           sync.Mutex
+	total        int
+	inFlight     int
+	clockFloor   time.Time
+	users        map[Principal]*group
 }
 
 // Registration is an opaque handle for one reservation, not an authorization or credential.
@@ -161,7 +164,8 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	}
 	op, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	defer cancel()
-	before, err := r.readGeneration(op, p)
+	first, err := r.readRegistration(op, p)
+	before := first.generation
 	if err != nil {
 		return nil, err
 	}
@@ -170,16 +174,26 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	r.mu.Lock()
 	timeOK := r.observeTimeLocked(now)
 	g := r.users[p]
+	var eligibility error
+	if timeOK && op.Err() == nil {
+		eligibility = r.registrationDecisionLocked(g, first, now, observedBanPolicy{})
+	}
 	switch {
 	case op.Err() != nil:
 		r.mu.Unlock()
 		return nil, ErrUnavailable
 	case !timeOK:
-		if g != nil {
+		if g != nil && r.admission == nil {
 			r.observeLocked(g, before)
 		}
 		r.mu.Unlock()
 		return nil, ErrUnavailable
+	case eligibility != nil:
+		if g != nil && eligibility == ErrInactive {
+			r.observeLocked(g, before)
+		}
+		r.mu.Unlock()
+		return nil, eligibility
 	case lifetime.Check(now, before) != nil:
 		if g != nil {
 			r.observeLocked(g, before)
@@ -201,7 +215,7 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 		return nil, ErrCapacity
 	}
 	if g == nil {
-		g = &group{floor: before, items: make(map[message.ID]*entry)}
+		g = &group{floor: before, observedBan: first.policy.policyStamp(), items: make(map[message.ID]*entry)}
 		r.users[p] = g
 	} else {
 		r.observeLocked(g, before)
@@ -210,19 +224,28 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	r.total++
 	r.mu.Unlock()
 
-	after, readErr := r.readGeneration(op, p)
+	last, readErr := r.readRegistration(op, p)
+	after := last.generation
 	finished := r.sampleTime(op)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// Record every acquired sample, even after a failed/canceled authority check.
 	// 记录每次已获取的采样，包括权威检查失败或取消时。
 	timeOK = r.observeTimeLocked(finished)
-	if readErr == nil && op.Err() == nil {
+	if r.admission == nil && readErr == nil && op.Err() == nil {
 		r.observeLocked(g, after)
 	}
 	if readErr != nil || op.Err() != nil || !timeOK {
 		r.removeLocked(g, e)
 		return nil, ErrUnavailable
+	}
+	decision := r.registrationDecisionLocked(g, last, finished, first.policy.policyStamp())
+	if r.admission != nil && decision != ErrUnavailable {
+		r.observeLocked(g, after)
+	}
+	if decision != nil {
+		r.removeLocked(g, e)
+		return nil, decision
 	}
 	if e.fenced || after < g.floor || lifetime.Check(finished, after) != nil {
 		r.removeLocked(g, e)
