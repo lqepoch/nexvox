@@ -86,7 +86,12 @@ type Config struct {
 	ConcurrentNotify int
 	Timeout          time.Duration
 	RetryDelay       time.Duration
-	Now              func() time.Time
+	// Now provides a trusted wall-clock sample; rollback suspends local validation.
+	// It runs without the registry lock and should return promptly. A delayed
+	// sample older than a concurrently committed sample is conservatively rejected.
+	// Now 提供可信墙钟采样；时钟倒退时暂停本地校验。
+	// 此函数无锁调用，应及时返回；若采样因延迟早于已提交的并发采样，保守拒绝。
+	Now func() time.Time
 }
 
 type group struct {
@@ -107,15 +112,22 @@ type entry struct {
 	nextAttempt time.Time
 }
 
-// Registry stores only bounded local, non-durable connection state.
-// Registry 只保存有界、非持久的本地连接状态。
+// Registry stores bounded local, non-durable connection state. Its shared clock
+// floor covers observed samples only and resets on restart. Until catch-up,
+// reconciliation may leave physical notifications pending across the process
+// while independently verified generation fences persist. Already-issued
+// cleanup may finish; clock uncertainty is not a terminal closure receipt.
+// Registry 保存有界、非持久的本地连接状态。共享时钟下限只覆盖已观察的采样，
+// 重启后重置。时钟追平前，进程内的物理关闭通知可能保持待处理，独立验证的代次栅栏继续生效。
+// 已发出的清理可以完成；时钟不确定不表示已物理关闭。
 type Registry struct {
-	authority GenerationAuthority
-	cfg       Config
-	mu        sync.Mutex
-	total     int
-	inFlight  int
-	users     map[Principal]*group
+	authority  GenerationAuthority
+	cfg        Config
+	mu         sync.Mutex
+	total      int
+	inFlight   int
+	clockFloor time.Time
+	users      map[Principal]*group
 }
 
 // Registration is an opaque handle for one reservation, not an authorization or credential.
@@ -153,24 +165,27 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	if err != nil {
 		return nil, err
 	}
-	now := r.cfg.Now()
-	if now.IsZero() {
-		return nil, ErrUnavailable
-	}
-	if lifetime.Check(now, before) != nil {
-		// A stale registration attempt can still inform the already tracked principal's floor.
-		// 过期注册尝试仍可告知当前已跟踪主体的代次下限。
-		r.observeExisting(op, p, before)
-		return nil, ErrInactive
-	}
-
 	e := &entry{principal: p, id: id, lifetime: lifetime, notify: notify, provisional: true}
+	now := r.sampleTime(op)
 	r.mu.Lock()
+	timeOK := r.observeTimeLocked(now)
 	g := r.users[p]
 	switch {
 	case op.Err() != nil:
 		r.mu.Unlock()
 		return nil, ErrUnavailable
+	case !timeOK:
+		if g != nil {
+			r.observeLocked(g, before)
+		}
+		r.mu.Unlock()
+		return nil, ErrUnavailable
+	case lifetime.Check(now, before) != nil:
+		if g != nil {
+			r.observeLocked(g, before)
+		}
+		r.mu.Unlock()
+		return nil, ErrInactive
 	case g != nil && before < g.floor:
 		r.mu.Unlock()
 		return nil, ErrInactive
@@ -196,13 +211,16 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	r.mu.Unlock()
 
 	after, readErr := r.readGeneration(op, p)
-	finished := r.cfg.Now()
+	finished := r.sampleTime(op)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Record every acquired sample, even after a failed/canceled authority check.
+	// 记录每次已获取的采样，包括权威检查失败或取消时。
+	timeOK = r.observeTimeLocked(finished)
 	if readErr == nil && op.Err() == nil {
 		r.observeLocked(g, after)
 	}
-	if readErr != nil || op.Err() != nil || finished.Before(now) {
+	if readErr != nil || op.Err() != nil || !timeOK {
 		r.removeLocked(g, e)
 		return nil, ErrUnavailable
 	}
@@ -225,12 +243,22 @@ func (r *Registry) readGeneration(ctx context.Context, p Principal) (session.Gen
 	return gen, nil
 }
 
-func (r *Registry) observeExisting(ctx context.Context, p Principal, gen session.Generation) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if g := r.users[p]; g != nil && ctx.Err() == nil {
-		r.observeLocked(g, gen)
+func (r *Registry) sampleTime(ctx context.Context) time.Time {
+	if ctx.Err() != nil {
+		return time.Time{}
 	}
+	return r.cfg.Now()
+}
+
+func (r *Registry) observeTimeLocked(now time.Time) bool {
+	// Expiry uses UTC wall time, not the runtime's elapsed monotonic clock.
+	// 到期判断使用 UTC 墙钟，而非运行时的单调累计时钟。
+	now = now.UTC()
+	if now.IsZero() || now.Before(r.clockFloor) {
+		return false
+	}
+	r.clockFloor = now
+	return true
 }
 
 func (r *Registry) observeLocked(g *group, gen session.Generation) {
@@ -278,10 +306,11 @@ func (h *Registration) Validate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := r.cfg.Now()
+	now := r.sampleTime(op)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if op.Err() != nil || now.IsZero() {
+	timeOK := r.observeTimeLocked(now)
+	if op.Err() != nil {
 		return ErrUnavailable
 	}
 	if g.items[e.id] != e || e.released {
@@ -291,6 +320,9 @@ func (h *Registration) Validate(ctx context.Context) error {
 		return ErrUnavailable
 	}
 	r.observeLocked(g, gen)
+	if !timeOK {
+		return ErrUnavailable
+	}
 	if e.fenced || e.lifetime.Check(now, gen) != nil {
 		e.fenced = true
 		return ErrInactive
@@ -339,13 +371,18 @@ func (r *Registry) Reconcile(ctx context.Context, p Principal) (Reconciliation, 
 	if err != nil {
 		return Reconciliation{}, err
 	}
-	now := r.cfg.Now()
-	if now.IsZero() {
-		return Reconciliation{}, ErrUnavailable
-	}
+	now := r.sampleTime(op)
 	r.mu.Lock()
 	g := r.users[p]
-	if op.Err() != nil || (g != nil && gen < g.floor) {
+	timeOK := r.observeTimeLocked(now)
+	if op.Err() != nil {
+		r.mu.Unlock()
+		return Reconciliation{}, ErrUnavailable
+	}
+	if g != nil {
+		r.observeLocked(g, gen)
+	}
+	if !timeOK || (g != nil && gen < g.floor) {
 		r.mu.Unlock()
 		return Reconciliation{}, ErrUnavailable
 	}
@@ -353,7 +390,6 @@ func (r *Registry) Reconcile(ctx context.Context, p Principal) (Reconciliation, 
 		r.mu.Unlock()
 		return Reconciliation{}, nil
 	}
-	r.observeLocked(g, gen)
 	candidates := make([]*entry, 0, len(g.items))
 	for _, e := range g.items {
 		if !now.Before(e.lifetime.ExpiresAt()) {
