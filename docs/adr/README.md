@@ -1,0 +1,15 @@
+# Architecture decisions
+
+- [Go language](ADR-0001-go-language.md)
+- [Embed Centrifuge OSS](ADR-0002-centrifuge-core.md)
+- [No upstream fork](ADR-0003-no-upstream-fork.md)
+- [Modular monolith](ADR-0004-modular-monolith.md)
+- [GameLift topology](ADR-0005-aws-gamelift.md)
+- [Cognito access-token identity](ADR-0006-cognito-authentication.md)
+- [Valkey for realtime broker](ADR-0007-valkey-broker.md)
+- [DynamoDB durable authority](ADR-0008-dynamodb-storage.md)
+- [Message delivery states](ADR-0009-message-delivery-semantics.md)
+- [Multi-tenant namespace](ADR-0010-multi-tenancy.md)
+- [Channel authorization](ADR-0011-channel-authorization.md)
+- [Protocol versioning](ADR-0012-protocol-versioning.md)
+- [Disaster recovery](ADR-0013-disaster-recovery.md)

@@ -1,0 +1,3 @@
+# Initial repository audit
+
+Snapshot 2026-12-11: public `lqepoch/nexvox`, default and sole branch `main`, sole `Initial commit` `f897339b1c8c05563fb6567d6c5e780358793622c87667cb92ed4d356989481e` (64-digit OID). Untruncated tree had `README.md` only (8 bytes). No open issues or PRs at snapshot. No tracked business code, Go module or lockfile, tests, CI YAML, license, security policy, AGENTS or Skills. Actions read endpoint was unavailable, so prior run history is not independently verified. No application build or capacity baseline exists. Epic #1 opened after snapshot. Preserve initial default branch protection; doc-only architecture should go through a PR before the business phase.

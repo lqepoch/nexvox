@@ -1,0 +1,5 @@
+# Defensive threat model
+
+Trust boundaries: public WSS, identity/JWKS, game-server administration, cross-node broker, durable store and build/release. Spoofing: issuer binding and workload auth. Tampering and disclosure: signed short tokens, TLS, request schema, per-channel access and tenant partition scopes, deny unauthenticated admin endpoints. Repudiation: versioned audit and correlation without raw tokens/content. DoS: defend via handshake, frame and decompressed-size caps, token bucket, bounded pending sends, resource isolation and safe error messages. Privilege escalation: server-derived attributes only, role separation, server-side deny on stale/failure, verify authorization on every access path.
+
+Use local, non-offensive negative assertions for invalid login, stale generation, membership changes, wrong audience, cross-tenant isolation, expiry and malformed input. Protect AWS IAM and grants, exclude credentials from fixtures, pin and review OSS dependencies. Revoke/drain behavior measured, not claimed instant for already-in-flight frames.

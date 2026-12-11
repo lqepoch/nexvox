@@ -1,0 +1,5 @@
+# Data authorities and storage
+
+DynamoDB is the durable authority for tenant identity links, membership, moderation, protected inbox/outbox and auditable mutations. Base key reads and conditional transaction checks gate decisions; a GSI is for eventual discovery only. Proposed escaped tenant-prefixed keys: TENANT/account + IDENTITY issuer-sub; TENANT/channel + MEMBER player; TENANT/player + SESSION/BLOCK/BAN; TENANT/channel/time-bucket/shard + sequence/id for history. Never write a single global world message counter on each publish.
+
+Transact the durable message and outbox with an idempotency key and canonical digest; transaction conflict retries capped. Serve cursor-bound bounded history, partition by traffic; set typed expiry but check it independently of [DynamoDB TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html). Redis/Valkey is broker, short recovery and presence; not authorization authority or guaranteed persistence. Restore backups and replay pending outbox idempotently before readiness after data loss.
