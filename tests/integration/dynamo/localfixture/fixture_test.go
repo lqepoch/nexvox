@@ -1,0 +1,27 @@
+package localfixture
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestLocalEndpointGuards(t *testing.T) {
+	for _, port := range []string{"", "0", "0080", "-1", "65536", "localhost:8000", "127.0.0.1:8000", "443/path"} {
+		if _, _, err := Client(port); err == nil {
+			t.Fatal("invalid port accepted")
+		}
+	}
+	for _, endpoint := range []string{
+		"http://127.0.0.1:8001/", "http://localhost:8000/", "http://169.254.169.254/",
+		"https://127.0.0.1:8000/", "http://127.0.0.1:8000/path", "http://127.0.0.1:8000/?query",
+		"http://user@127.0.0.1:8000/",
+	} {
+		request, err := http.NewRequest(http.MethodPost, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (guardedTransport{host: "127.0.0.1:8000"}).RoundTrip(request); err == nil {
+			t.Fatal("unexpected endpoint accepted")
+		}
+	}
+}

@@ -12,13 +12,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
+	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
 func TestDynamoDBLocalOutboxLayouts(t *testing.T) {
 	if os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("opt-in: run tests/integration/dynamo/verify.sh with the pinned AWS archive")
 	}
-	client, closeTransport, err := localClient(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
+	client, closeTransport, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
 	assertError(t, err, nil)
 	t.Cleanup(closeTransport)
 	for _, tc := range []struct {
@@ -31,7 +32,7 @@ func TestDynamoDBLocalOutboxLayouts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			table := tableFor(t, ctx, client)
+			table := localfixture.Table(t, ctx, client)
 			read := func(pk, sk string) map[string]types.AttributeValue {
 				t.Helper()
 				out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
