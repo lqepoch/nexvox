@@ -147,6 +147,12 @@ func (s *service) SendMessage(ctx context.Context, req *pb.SendMessageRequest) (
 	receipt, err := s.send.SendMessage(ctx, SendCommand{
 		Actor: actor, Channel: key, IdempotencyKey: replayKey.String(), Body: req.GetBody(),
 	})
+	// Suppress the late response, not a possible commit. Only a later caller
+	// retry with the same logical request and key can recover that receipt.
+	// 隐藏迟到的响应，不撤销可能已提交的接收；调用方随后使用相同逻辑请求和键才可恢复回执。
+	if ctx.Err() != nil {
+		return nil, public(contract.Unavailable)
+	}
 	if err != nil {
 		return nil, safeError(err)
 	}
