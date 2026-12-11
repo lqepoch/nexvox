@@ -15,6 +15,8 @@ import (
 
 const (
 	cursorVersion    = 1
+	durableVersion   = 2
+	authorityBytes   = 12
 	cursorTokenMax   = 512
 	timeBytes        = 12
 	fixedCursorBytes = 1 + 3*timeBytes
@@ -24,6 +26,7 @@ const (
 type cursorState struct {
 	issued, expires time.Time
 	after           Anchor
+	authority       AuthorityBinding
 }
 
 type cursorCodec struct {
@@ -99,16 +102,26 @@ func (c *cursorCodec) seal(value cursorState, associated []byte) (string, bool) 
 			break
 		}
 	}
-	payload := []byte{cursorVersion}
+	version := byte(cursorVersion)
+	if value.authority.valid() {
+		version = durableVersion
+	} else if value.authority != (AuthorityBinding{}) {
+		return "", false
+	}
+	payload := []byte{version}
 	payload = putTime(payload, value.issued)
 	payload = putTime(payload, value.expires)
 	payload = putTime(payload, value.after.AcceptedAt)
+	if version == durableVersion {
+		payload = binary.BigEndian.AppendUint64(payload, value.authority.Revision)
+		payload = binary.BigEndian.AppendUint32(payload, value.authority.Epoch)
+	}
 	payload = append(payload, value.after.ID.String()...)
 	sealed := c.aead.Seal(nil, nil, payload, associated)
 	return base64.RawURLEncoding.EncodeToString(sealed), true
 }
 
-func (c *cursorCodec) open(token string, associated []byte, now time.Time, ttl time.Duration) (cursorState, bool) {
+func (c *cursorCodec) open(token string, associated []byte, now time.Time, ttl time.Duration, durable bool) (cursorState, bool) {
 	if len(token) == 0 || len(token) > cursorTokenMax {
 		return cursorState{}, false
 	}
@@ -125,17 +138,28 @@ func (c *cursorCodec) open(token string, associated []byte, now time.Time, ttl t
 		return cursorState{}, false
 	}
 	data, err := c.aead.Open(nil, nil, sealed, associated)
-	if err != nil || len(data) < fixedCursorBytes+1 || data[0] != cursorVersion {
+	version, prefix := byte(cursorVersion), fixedCursorBytes
+	if durable {
+		version, prefix = durableVersion, prefix+authorityBytes
+	}
+	if err != nil || len(data) < prefix+1 || data[0] != version {
 		return cursorState{}, false
 	}
 	issued, issuedOK := readTime(data[1:])
 	expires, expiryOK := readTime(data[1+timeBytes:])
 	at, anchorOK := readTime(data[1+2*timeBytes:])
-	id, idErr := message.ParseID(string(data[fixedCursorBytes:]))
+	var authority AuthorityBinding
+	if durable {
+		authority = AuthorityBinding{binary.BigEndian.Uint64(data[fixedCursorBytes:]), binary.BigEndian.Uint32(data[fixedCursorBytes+8:])}
+		if !authority.valid() {
+			return cursorState{}, false
+		}
+	}
+	id, idErr := message.ParseID(string(data[prefix:]))
 	if !issuedOK || !expiryOK || !anchorOK || idErr != nil ||
 		!expires.After(issued) || expires.Sub(issued) > ttl ||
 		now.Before(issued) || !now.Before(expires) || at.After(issued) {
 		return cursorState{}, false
 	}
-	return cursorState{issued: issued, expires: expires, after: Anchor{AcceptedAt: at, ID: id}}, true
+	return cursorState{issued: issued, expires: expires, after: Anchor{AcceptedAt: at, ID: id}, authority: authority}, true
 }
