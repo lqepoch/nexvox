@@ -9,18 +9,18 @@ import (
 
 // AccountBan identifies an explicit tenant-account admission rule.
 // AccountBan 标识明确的租户账户准入规则。
-type AccountBan uint8
+type AccountBan = session.AccountBan
 
 const (
 	// AccountAllowed is an explicit absence of a current ban.
 	// AccountAllowed 明确表示没有当前封禁。
-	AccountAllowed AccountBan = iota + 1
+	AccountAllowed = session.BanAbsent
 	// AccountBannedUntil denies admission strictly before the supplied expiry.
 	// AccountBannedUntil 在给定到期时刻之前拒绝准入。
-	AccountBannedUntil
+	AccountBannedUntil = session.BanTimed
 	// AccountBannedIndefinitely denies admission until authoritative lifting.
 	// AccountBannedIndefinitely 在权威解除前拒绝准入。
-	AccountBannedIndefinitely
+	AccountBannedIndefinitely = session.BanIndefinite
 )
 
 // AccountAdmission is one coherent authority observation for an exact account.
@@ -124,4 +124,34 @@ func (r *Registry) registrationDecisionLocked(g *group, f registrationFacts, now
 		return ErrInactive
 	}
 	return nil
+}
+
+// AccountBanSource provides a coherent typed account observation from the same
+// underlying owner as CurrentGeneration, without depending on this package.
+// AccountBanSource 提供与 CurrentGeneration 同一权威来源的一致类型化账户观测，
+// 不依赖本包。
+type AccountBanSource interface {
+	GenerationAuthority
+	CurrentAccountBan(context.Context, Principal) (session.AccountBanObservation, error)
+}
+
+type accountBanBridge struct{ AccountBanSource }
+
+func (b accountBanBridge) CurrentAdmission(ctx context.Context, p Principal) (AccountAdmission, error) {
+	v, err := b.CurrentAccountBan(ctx, p)
+	if err != nil {
+		return AccountAdmission{}, err
+	}
+	return AccountAdmission{Principal: Principal{tenant: v.Tenant, user: v.Subject}, Generation: v.Generation, BanRevision: v.Revision,
+		Ban: v.Rule, ExpiresAt: v.ExpiresAt, ObservedAt: v.ObservedAt}, nil
+}
+
+// NewWithAccountBanSource adapts a neutral trusted observation into the
+// dormant registration gate without opening any endpoints.
+// NewWithAccountBanSource 将中立可信观测适配到未挂载的注册关口，不打开端点。
+func NewWithAccountBanSource(source AccountBanSource, cfg Config, maxAge time.Duration) (*Registry, error) {
+	if source == nil {
+		return nil, ErrInvalid
+	}
+	return NewWithAccountBans(accountBanBridge{source}, cfg, maxAge)
 }

@@ -183,7 +183,7 @@ func TestSessionGenerationCancellationAndOverflowAreOpaque(t *testing.T) {
 	requireGeneration(t, gen, err, 0, context.DeadlineExceeded)
 	gen, err = store.CurrentGeneration(t.Context(), p)
 	requireGeneration(t, gen, err, 1, nil)
-	store.rows[key] = math.MaxUint64
+	store.rows[key] = sessionAuthorityRow{generation: math.MaxUint64}
 	gen, err = store.CompareAndAdvance(t.Context(), p, math.MaxUint64)
 	requireGeneration(t, gen, err, 0, ErrSessionGenerationExhausted)
 	if strings.Contains(err.Error(), p.User()) || strings.Contains(err.Error(), p.Tenant().String()) {

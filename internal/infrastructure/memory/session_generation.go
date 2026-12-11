@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"time"
 
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -42,6 +43,13 @@ type sessionAuthorityKey struct {
 	user   message.ID
 }
 
+type sessionAuthorityRow struct {
+	generation  session.Generation
+	banRevision uint64
+	ban         session.AccountBan
+	banExpires  time.Time
+}
+
 // SessionGenerationStore is a bounded, process-local authority with permanent in-memory tombstones.
 // SessionGenerationStore 是有界进程内权威，不会删除内存中的代次墓碑记录。
 // Its type parameter adapts the owning principal type without importing the application layer.
@@ -50,7 +58,7 @@ type SessionGenerationStore[P GenerationPrincipal] struct {
 	gate     chan struct{}
 	capacity int
 	freeSlot func() bool // optional, evaluated only while gate is held
-	rows     map[sessionAuthorityKey]session.Generation
+	rows     map[sessionAuthorityKey]sessionAuthorityRow
 }
 
 // NewSessionGenerationStore requires a hard limit; restart loses every local record.
@@ -60,7 +68,7 @@ func NewSessionGenerationStore[P GenerationPrincipal](maxKeys int) (*SessionGene
 		return nil, ErrInvalidSessionAuthority
 	}
 	return &SessionGenerationStore[P]{
-		gate: make(chan struct{}, 1), capacity: maxKeys, rows: make(map[sessionAuthorityKey]session.Generation),
+		gate: make(chan struct{}, 1), capacity: maxKeys, rows: make(map[sessionAuthorityKey]sessionAuthorityRow),
 	}, nil
 }
 
@@ -78,7 +86,7 @@ func (s *SessionGenerationStore[P]) Initialize(ctx context.Context, principal P)
 	}
 	defer s.unlockGeneration()
 	if current, ok := s.rows[key]; ok {
-		return current, nil
+		return current.generation, nil
 	}
 	if len(s.rows) >= s.capacity || (s.freeSlot != nil && !s.freeSlot()) {
 		return 0, ErrSessionGenerationFull
@@ -87,7 +95,7 @@ func (s *SessionGenerationStore[P]) Initialize(ctx context.Context, principal P)
 		return 0, err
 	}
 	const initial session.Generation = 1
-	s.rows[key] = initial
+	s.rows[key] = sessionAuthorityRow{generation: initial}
 	return initial, nil
 }
 
@@ -106,7 +114,7 @@ func (s *SessionGenerationStore[P]) CurrentGeneration(ctx context.Context, princ
 	if !ok {
 		return 0, ErrSessionGenerationMissing
 	}
-	return current, nil
+	return current.generation, nil
 }
 
 // CompareAndAdvance atomically advances an existing row by exactly one generation.
@@ -127,17 +135,43 @@ func (s *SessionGenerationStore[P]) CompareAndAdvance(ctx context.Context, princ
 	switch {
 	case !ok:
 		return 0, ErrSessionGenerationMissing
-	case current != expected:
+	case current.generation != expected:
 		return 0, ErrSessionGenerationConflict
-	case current == math.MaxUint64:
+	case current.generation == math.MaxUint64:
 		return 0, ErrSessionGenerationExhausted
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	current++
+	current.generation++
 	s.rows[key] = current
-	return current, nil
+	return current.generation, nil
+}
+
+// CurrentAccountBan copies current generation and explicitly provisioned ban
+// under the existing gate. Initialization alone does not provision a policy.
+// This dormant source does not write, expire, or lift bans.
+// CurrentAccountBan 在原有锁内读取当前代次和显式配置的封禁；账户初始化不配置策略。
+// 此未挂载来源不写入、不清除到期封禁，也不解除封禁。
+func (s *SessionGenerationStore[P]) CurrentAccountBan(ctx context.Context, principal P) (session.AccountBanObservation, error) {
+	key, err := generationKey(principal)
+	if err != nil {
+		return session.AccountBanObservation{}, err
+	}
+	if err := s.lockGeneration(ctx); err != nil {
+		return session.AccountBanObservation{}, err
+	}
+	defer s.unlockGeneration()
+	row, ok := s.rows[key]
+	if !ok || row.generation == 0 || row.banRevision == 0 || row.ban < session.BanAbsent || row.ban > session.BanIndefinite ||
+		(row.ban == session.BanTimed && row.banExpires.IsZero()) || (row.ban != session.BanTimed && !row.banExpires.IsZero()) {
+		return session.AccountBanObservation{}, ErrSessionGenerationMissing
+	}
+	if err := ctx.Err(); err != nil {
+		return session.AccountBanObservation{}, err
+	}
+	return session.AccountBanObservation{Tenant: key.tenant, Subject: key.user, Generation: row.generation, Revision: row.banRevision,
+		Rule: row.ban, ExpiresAt: row.banExpires.UTC(), ObservedAt: time.Now().UTC()}, nil
 }
 
 func generationKey[P GenerationPrincipal](p P) (sessionAuthorityKey, error) {

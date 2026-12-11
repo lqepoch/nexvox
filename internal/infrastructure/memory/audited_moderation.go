@@ -49,7 +49,7 @@ func NewAuditedModeration[P GenerationPrincipal](capacity int, cfg moderation.Au
 		moderation: &ModerationRepository{gate: gate, auditedOnly: true, capacity: capacity, rows: make(map[moderation.Pair]moderation.Snapshot)},
 		grants:     make(map[auditGrantKey]auditGrant), records: make(map[[32]byte]auditRecord), capacity: capacity,
 	}
-	owner.sessions = &SessionGenerationStore[P]{gate: gate, capacity: capacity, rows: make(map[sessionAuthorityKey]session.Generation),
+	owner.sessions = &SessionGenerationStore[P]{gate: gate, capacity: capacity, rows: make(map[sessionAuthorityKey]sessionAuthorityRow),
 		freeSlot: func() bool { return owner.usedLocked() < owner.capacity }}
 	service, err := moderation.NewAudited(localAuditCommitter[P]{owner}, cfg)
 	if err != nil {
@@ -94,7 +94,7 @@ func (a *AuditedModeration[P]) ChangeGrant(ctx context.Context, actor, peer mode
 		return 0, moderation.ErrUnavailable
 	}
 	defer a.moderation.unlock()
-	if a.sessions.rows[actorKey] == 0 || a.sessions.rows[peerKey] == 0 {
+	if a.sessions.rows[actorKey].generation == 0 || a.sessions.rows[peerKey].generation == 0 {
 		return 0, moderation.ErrAuditDenied
 	}
 	key := auditGrantKey{actor, peer, action}
@@ -141,7 +141,7 @@ func (c localAuditCommitter[P]) CommitAuthorized(ctx context.Context, p moderati
 	// One gate is shared with actual generation advancement and grant changes.
 	// 同一把锁也保护真实代次推进与授权变更。
 	grant := a.grants[auditGrantKey{b.Actor, b.Peer, p.Mutation().Change}]
-	if a.sessions.rows[actor] != session.Generation(b.Generation) || a.sessions.rows[peer] == 0 ||
+	if a.sessions.rows[actor].generation != session.Generation(b.Generation) || a.sessions.rows[peer].generation == 0 ||
 		!grant.allowed || grant.version != b.GrantRevision {
 		return 0, moderation.ErrAuditDenied
 	}
