@@ -48,6 +48,15 @@ func Start(ctx context.Context, config Config, policy centrifuge.Config) (*Serve
 	if err != nil {
 		return nil, errors.Join(err, listener.Close())
 	}
+	// Construction may finish after the owner canceled. Do not hand off the
+	// listener or advertise a successful start; roll back with a fresh budget.
+	// 构造可能在所有者取消后才结束；不交接监听器或报告启动成功，并用独立时限回滚。
+	if err := ctx.Err(); err != nil {
+		listenerErr := listener.Close()
+		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DrainTimeout)
+		defer cancel()
+		return nil, errors.Join(err, listenerErr, realtime.Shutdown(drain))
+	}
 	s := &Server{addr: listener.Addr().(*net.TCPAddr).AddrPort(), realtime: realtime, done: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.Handle("GET "+WebSocketPath, realtime)
