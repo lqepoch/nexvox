@@ -17,6 +17,15 @@ if (first.MessageId != replay.MessageId || !first.Milestones.SequenceEqual(new[]
 await Expect(() => client.SendMessageAsync(route, body + " mutated", key, deadline.Token), HttpStatusCode.Conflict, "conflict");
 await Expect(() => denied.SendMessageAsync(route, body, key, deadline.Token), HttpStatusCode.Forbidden, "permission_denied");
 await Expect(() => client.SendMessageAsync(route with { TenantId = "absent-tenant" }, body, key, deadline.Token), HttpStatusCode.NotFound, "not_found");
+var page = await client.ListMessagesAsync(route, 1, cancellationToken: deadline.Token);
+if (page.Messages.Single() != new HistoryMessage("history-newer", "newer 😀", "2026-12-11T12:00:01.000000007Z") ||
+    string.IsNullOrEmpty(page.NextPageToken))
+    throw new InvalidOperationException("Missing exact first history page.");
+var last = await client.ListMessagesAsync(route, 1, page.NextPageToken, deadline.Token);
+if (last.Messages.Single() != new HistoryMessage("history-older", "older 原文", "2026-12-11T12:00:00.000000007Z") ||
+    !string.IsNullOrEmpty(last.NextPageToken))
+    throw new InvalidOperationException("Missing exact terminal history page.");
+await Expect(() => denied.ListMessagesAsync(route, 1, page.NextPageToken, deadline.Token), HttpStatusCode.Forbidden, "permission_denied");
 Console.WriteLine(first.MessageId);
 
 static async Task Expect(Func<Task> action, HttpStatusCode code, string reason)

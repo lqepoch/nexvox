@@ -83,4 +83,4 @@ printf 'verify %s\n' "$same_id" >&3
 if ! wait "$host_pid"; then cat "$work/host.log" >&2; exit 1; fi
 host_pid=
 cat "$work/host.log"
-printf '%s\n' 'Node Fetch (TypeScript), .NET HttpClient (C#), and native libcurl (C++) agreed on replay and safe public errors against the actual Go host.'
+printf '%s\n' 'Node Fetch (TypeScript), .NET HttpClient (C#), and native libcurl (C++) agreed on replay, bounded history pagination, and safe public errors against the actual Go host.'
