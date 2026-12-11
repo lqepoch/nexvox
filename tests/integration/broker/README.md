@@ -19,3 +19,19 @@ Observed in 10 race-enabled local runs with Valkey 9.2.2, Centrifuge 0.40.1, Go 
 | Fresh WebSocket dial → authorized subscription response (after fanout resumed) | 2.27–48.43 ms |
 
 The existing-client observation uses bounded 125 ms spaced probes, so it includes probe cadence; it is not an outage SLO. Persistence, data recovery, durable outbox catch-up, TLS, managed broker failover, and RPO/RTO are **not** measured.
+
+## Bidirectional reattachment after cold restart
+
+The extended fixture keeps one authorized socket open on each application
+host, using distinct tenant-scoped channels. After process replacement each
+host must receive a uniquely marked probe **published from the opposite host**
+through its original WebSocket subscription. The directions have separate
+bounded retries; the test does not assume both broker connections reattach
+simultaneously. It still rejects publication during the outage and does not
+claim replay.
+
+In 8 race-enabled runs on the same local software versions, restart request
+to confirmed cross-node delivery was **267.54–402.38 ms forward** and
+**270.31–427.76 ms reverse**. The reverse probe starts after the forward
+probe succeeds, so these are ordered readiness observations with retry
+cadence, not independent latency measurements or a failover SLO.

@@ -51,12 +51,19 @@ func TestAppBrokerColdRestart(t *testing.T) {
 
 	a := fixturePeer(ctx, t, recv, aTenant)
 	b := fixturePeer(ctx, t, recv, bTenant)
+	reverse := fixturePeer(ctx, t, pub, aTenant)
 	a.subscribe(ctx, t, topicB, false, nil)
 	b.subscribe(ctx, t, topicA, false, nil)
+	reverse.subscribe(ctx, t, topicB, false, nil)
 	a.subscribe(ctx, t, topicA, true, nil)
 	b.subscribe(ctx, t, topicB, true, nil)
+	reverse.subscribe(ctx, t, topicA, true, nil)
 	sendFixturePublication(ctx, t, pub, keyA, "healthy:a")
 	a.expect(ctx, t, topicA, "healthy:a")
+	reverse.expect(ctx, t, topicA, "healthy:a")
+	sendFixturePublication(ctx, t, recv, keyA, "healthy:reverse")
+	reverse.expect(ctx, t, topicA, "healthy:reverse")
+	a.expect(ctx, t, topicA, "healthy:reverse")
 	sendFixturePublication(ctx, t, pub, keyB, "healthy:b")
 	b.expect(ctx, t, topicB, "healthy:b")
 
@@ -73,8 +80,16 @@ func TestAppBrokerColdRestart(t *testing.T) {
 	restartStart := time.Now()
 	_ = launchFixtureBroker(ctx, t, bin, address, password)
 	processReady := time.Since(restartStart)
-	resumed := awaitExistingSocket(ctx, t, pub, keyB, topicB, b)
+	resumed := awaitExistingSocket(ctx, t, pub, keyB, topicB, b, "probe:forward:")
 	resumeDelay := resumed.Sub(restartStart)
+	// Different topics prove both nodes re-established their inbound broker subscription
+	// without assuming they reconnect simultaneously or accepting a same-node shortcut.
+	// 使用不同主题证明两节点均恢复中间件订阅，不假定同步重连，也不接受同节点捷径。
+	reverseAt := awaitExistingSocket(ctx, t, recv, keyA, topicA, reverse, "probe:reverse:")
+	reverseDelay := reverseAt.Sub(restartStart)
+	if err := reverse.conn.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	reconnectStart := time.Now()
 	newA := fixturePeer(ctx, t, recv, aTenant)
@@ -89,17 +104,42 @@ func TestAppBrokerColdRestart(t *testing.T) {
 	sendFixturePublication(ctx, t, pub, keyA, "after:a")
 	newA.expect(ctx, t, topicA, "after:a")
 	sendFixturePublication(ctx, t, pub, keyB, "after:b")
-	b.expect(ctx, t, topicB, "after:b")
+	expectFixtureAfterForwardProbes(ctx, t, b, topicB, "after:b")
 	// The trailing A publication catches a foreign B payload after the first A reply.
 	// 尾部 A 消息用于检查第一次 A 回复后是否误收到 B 消息。
 	sendFixturePublication(ctx, t, pub, keyA, "after:a:end")
 	newA.expect(ctx, t, topicA, "after:a:end")
 
-	t.Logf("local Valkey cold restart: outage write rejection after stop began=%s, process ready after restart requested=%s, existing socket cross-node delivery resumed=%s, fresh socket authenticated and bound=%s; no replay; RPO not measured",
-		detected, processReady, resumeDelay, reconnected)
+	t.Logf("local Valkey cold restart: outage write rejection after stop began=%s, process ready after restart requested=%s, existing sockets cross-node forward/reverse delivery resumed=%s/%s, fresh socket authenticated and bound=%s; no replay; RPO not measured",
+		detected, processReady, resumeDelay, reverseDelay, reconnected)
 }
 
-func awaitExistingSocket(ctx context.Context, t *testing.T, pub *standalone.Server, key channel.WorldChannelKey, topic string, peer *appPeer) time.Time {
+func expectFixtureAfterForwardProbes(ctx context.Context, t *testing.T, peer *appPeer, topic, want string) {
+	t.Helper()
+	// A probe sent just before the reader reports success may still be queued.
+	// 读取端报告成功前刚发送的探测可能仍在排队。
+	for skipped := 0; skipped <= 48; skipped++ {
+		reply, err := peer.next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := dataOf(reply, topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data == want {
+			return
+		}
+		suffix, ok := strings.CutPrefix(data, "probe:forward:")
+		sequence, parseErr := strconv.Atoi(suffix)
+		if !ok || parseErr != nil || sequence < 1 || sequence > 48 {
+			t.Fatalf("unexpected data before post-restart marker: %q", data)
+		}
+	}
+	t.Fatal("post-restart marker did not arrive within the probe bound")
+}
+
+func awaitExistingSocket(ctx context.Context, t *testing.T, pub *standalone.Server, key channel.WorldChannelKey, topic string, peer *appPeer, prefix string) time.Time {
 	t.Helper()
 	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -114,7 +154,7 @@ func awaitExistingSocket(ctx context.Context, t *testing.T, pub *standalone.Serv
 		got, err := peer.next(probeCtx)
 		if err == nil {
 			value, readErr := dataOf(got, topic)
-			if readErr != nil || !strings.HasPrefix(value, "probe:") {
+			if readErr != nil || !strings.HasPrefix(value, prefix) {
 				err = fmt.Errorf("unexpected post-restart data %q: %v", value, readErr)
 			}
 		}
@@ -123,7 +163,7 @@ func awaitExistingSocket(ctx context.Context, t *testing.T, pub *standalone.Serv
 	ticker := time.NewTicker(125 * time.Millisecond)
 	defer ticker.Stop()
 	for probe := 1; ; probe++ {
-		data, _ := json.Marshal("probe:" + strconv.Itoa(probe))
+		data, _ := json.Marshal(prefix + strconv.Itoa(probe))
 		_ = pub.Publish(probeCtx, key, data)
 		select {
 		case observed := <-result:
