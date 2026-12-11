@@ -116,6 +116,9 @@ func TestMembershipDeltaFencesFreshLoopbackSubscriptions(t *testing.T) {
 			a := openParityPeer(ctx, t, endpoint, codec)
 			expectSessionConnect(ctx, t, a, "synthetic-a", nil)
 			expectSessionSubscribe(ctx, t, a, 2, topicA)
+			// A later reply fences native subscription setup before the first offsetless publication.
+			// 后续响应确认原生订阅设置完成，然后再发出首条无偏移消息。
+			a.expectDenied(ctx, t, &protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: topicB}})
 			before := []byte(`{"phase":"before-removal"}`)
 			if err := host.Publish(ctx, routeA, before); err != nil {
 				t.Fatal(err)
@@ -140,6 +143,7 @@ func TestMembershipDeltaFencesFreshLoopbackSubscriptions(t *testing.T) {
 			b := openParityPeer(ctx, t, endpoint, codec)
 			expectSessionConnect(ctx, t, b, "synthetic-b", nil)
 			expectSessionSubscribe(ctx, t, b, 2, topicB)
+			b.expectDenied(ctx, t, &protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: topicA}})
 			after := []byte(`{"phase":"other-tenant-after-removal"}`)
 			if err := host.Publish(ctx, routeB, after); err != nil {
 				t.Fatal(err)
