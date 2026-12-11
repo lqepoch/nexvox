@@ -1,0 +1,48 @@
+#include "nexvox/rest_client.hpp"
+
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace std::chrono_literals;
+using namespace nexvox::rest;
+
+template <typename F>
+void Expect(F call, long status, std::string_view reason) {
+    try { call(); }
+    catch (const ApiError& error) {
+        if (error.status() == status && error.reason() == reason && error.retry() == "no_retry") return;
+        throw;
+    }
+    throw std::runtime_error("Fixture did not return the expected public error.");
+}
+
+int main(int argc, char** argv) try {
+    if (argc != 2) throw std::runtime_error("Invalid fixture inputs.");
+    std::ifstream source(argv[1]);
+    std::string origin, allowed, denied;
+    if (!std::getline(source, origin) || !std::getline(source, allowed) || !std::getline(source, denied))
+        throw std::runtime_error("Invalid fixture inputs.");
+    const ChannelRoute scope{"tenant-a", "world-a", "chat"};
+    const std::string body = "interop 原文 😀";
+    constexpr auto key = "shared-replay-key";
+    const RestClient client(origin, [&](std::stop_token) { return allowed; }, 3s);
+    const RestClient restricted(origin, [&](std::stop_token) { return denied; }, 3s);
+    const auto first = client.SendMessage(scope, body, key);
+    const auto replay = client.SendMessage(scope, body, key);
+    if (first.message_id != replay.message_id || first.milestones != std::vector{Milestone::accepted} ||
+        first.milestones != replay.milestones) throw std::runtime_error("Replay changed receipt or lifecycle.");
+    Expect([&] { client.SendMessage(scope, body + " mutated", key); }, 409, "conflict");
+    Expect([&] { restricted.SendMessage(scope, body, key); }, 403, "permission_denied");
+    auto foreign = scope;
+    foreign.tenant_id = "absent-tenant";
+    Expect([&] { client.SendMessage(foreign, body, key); }, 404, "not_found");
+    std::cout << first.message_id << '\n';
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}
