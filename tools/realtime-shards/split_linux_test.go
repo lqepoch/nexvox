@@ -32,15 +32,17 @@ import (
 
 const childMode = "NEXVOX_LOCAL_SHARD_CHILD"
 const profileEnv = "NEXVOX_LOCAL_SHARD_PROFILE"
+const resourceEnv = "NEXVOX_LOCAL_SHARD_RESOURCE_EVIDENCE"
 
 type jobSpec struct {
-	Shard   int
-	Peers   int
-	Events  int
-	Token   string
-	Warmup  string
-	Own     []string
-	Foreign string
+	Shard     int
+	Peers     int
+	Events    int
+	Token     string
+	Warmup    string
+	Own       []string
+	Foreign   string
+	Resources bool
 }
 
 type report struct {
@@ -51,6 +53,7 @@ type report struct {
 	Delivered int
 	Failures  int
 	PerRoom   []int
+	Resources *processEvidence `json:",omitempty"`
 }
 
 type payload struct {
@@ -80,6 +83,10 @@ func TestSplitProcessLoopback(t *testing.T) {
 	}
 	// This is an explicit aggregate test budget, not an inferred host-wide FD limit.
 	// 这是显式的测试总量预算，不代表推断出的全机文件描述符上限。
+	wantResources := os.Getenv(resourceEnv)
+	if wantResources != "" && wantResources != "1" {
+		t.Fatal("invalid local resource evidence option")
+	}
 	request, err := parseProfile(os.Getenv(profileEnv))
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +103,7 @@ func TestSplitProcessLoopback(t *testing.T) {
 	authorized := make(map[channel.WorldChannelKey]struct{}, plan.workers*plan.rooms)
 	for i := range jobs {
 		keys[i] = make([]channel.WorldChannelKey, plan.rooms)
-		jobs[i] = jobSpec{Shard: i, Peers: plan.peers, Events: plan.events, Token: newShardToken(t), Warmup: newShardToken(t), Own: make([]string, plan.rooms)}
+		jobs[i] = jobSpec{Shard: i, Peers: plan.peers, Events: plan.events, Token: newShardToken(t), Warmup: newShardToken(t), Own: make([]string, plan.rooms), Resources: wantResources == "1"}
 		for room := range keys[i] {
 			key, topic := fixtureTopic(t, i, room)
 			keys[i][room], jobs[i].Own[room] = key, topic
@@ -164,6 +171,10 @@ func TestSplitProcessLoopback(t *testing.T) {
 	warmStarted := time.Now()
 	verifySplitWarmup(ctx, t, rt, workers, keys, jobs)
 	warmElapsed := time.Since(warmStarted)
+	var coordinatorBefore processSample
+	if wantResources == "1" {
+		coordinatorBefore = sampleOwnProcess()
+	}
 
 	run := time.Now()
 	slot := 0
@@ -201,6 +212,16 @@ func TestSplitProcessLoopback(t *testing.T) {
 		got += r.Delivered
 	}
 	elapsed := time.Since(run)
+	if wantResources == "1" {
+		reportResources(t, "coordinator", os.Getpid(), processEvidence{coordinatorBefore, sampleOwnProcess()}, plan.totalPeers+1)
+		for i, w := range workers {
+			r := readReport(t, w, "resources", i)
+			if r.Peers != plan.peers || r.Resources == nil {
+				t.Fatalf("missing resource evidence from worker %d", i)
+			}
+			reportResources(t, "worker", r.PID, *r.Resources, plan.peers)
+		}
+	}
 	for _, w := range workers {
 		if _, err := io.Copy(io.Discard, w.stream); err != nil {
 			t.Fatal(err)
@@ -339,6 +360,10 @@ func TestLocalShardWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	warmed := witnessSplitWarmup(ctx, t, peers, spec)
+	var before processSample
+	if spec.Resources {
+		before = sampleOwnProcess()
+	}
 	if err := output.Encode(report{Stage: "warmed", Shard: spec.Shard, PID: os.Getpid(), Peers: len(peers), PerRoom: warmed}); err != nil {
 		t.Fatal(err)
 	}
@@ -367,6 +392,12 @@ func TestLocalShardWorker(t *testing.T) {
 	}
 	if err := output.Encode(report{Stage: "done", Shard: spec.Shard, PID: os.Getpid(), Peers: len(peers), Delivered: got, Failures: failed, PerRoom: perRoom}); err != nil {
 		t.Fatal(err)
+	}
+	if spec.Resources {
+		evidence := processEvidence{before, sampleOwnProcess()}
+		if err := output.Encode(report{Stage: "resources", Shard: spec.Shard, PID: os.Getpid(), Peers: len(peers), Resources: &evidence}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
