@@ -52,35 +52,36 @@ type roomPlan struct {
 }
 
 type result struct {
-	Status                   string        `json:"status"`
-	Error                    string        `json:"error,omitempty"`
-	Scope                    string        `json:"scope"`
-	Platform                 string        `json:"platform"`
-	CPUs                     int           `json:"logical_cpus"`
-	Go                       string        `json:"go"`
-	Server                   string        `json:"centrifuge_server"`
-	SDK                      string        `json:"centrifuge_go_sdk"`
-	FDLimit                  uint64        `json:"open_file_soft_limit,omitempty"`
-	Requested                int           `json:"requested_connections"`
-	Established              int           `json:"established_subscriptions"`
-	Workers                  int           `json:"setup_workers"`
-	Rooms                    int           `json:"rooms"`
-	OfferedPerSecond         int           `json:"offered_publications_per_second"`
-	OfferedDurationSeconds   float64       `json:"offered_duration_seconds"`
-	SuccessfulPublishes      int           `json:"successful_publications"`
-	ExpectedDeliveries       int           `json:"expected_deliveries"`
-	ObservedDeliveries       int64         `json:"observed_unique_deliveries"`
-	PeersCompleted           int           `json:"peers_reconciled"`
-	Missing                  int64         `json:"missing_deliveries"`
-	Duplicate                int64         `json:"duplicates"`
-	Foreign                  int64         `json:"unexpected_deliveries"`
-	ClientErrors             int64         `json:"sdk_errors"`
-	SetupMS                  float64       `json:"setup_ms"`
-	DeliveryWindowMS         float64       `json:"delivery_window_ms"`
-	DeliveryPerSecond        float64       `json:"observed_deliveries_per_second,omitempty"`
-	ScheduledToCallbackMS    latencyReport `json:"scheduled_to_callback_ms"`
-	PublishStartToCallbackMS latencyReport `json:"publish_start_to_callback_ms"`
-	MaxSchedulingLagMS       float64       `json:"max_scheduling_lag_ms"`
+	Status                   string         `json:"status"`
+	Error                    string         `json:"error,omitempty"`
+	Scope                    string         `json:"scope"`
+	Platform                 string         `json:"platform"`
+	CPUs                     int            `json:"logical_cpus"`
+	Go                       string         `json:"go"`
+	Server                   string         `json:"centrifuge_server"`
+	SDK                      string         `json:"centrifuge_go_sdk"`
+	FDLimit                  uint64         `json:"open_file_soft_limit,omitempty"`
+	Requested                int            `json:"requested_connections"`
+	Established              int            `json:"established_subscriptions"`
+	Workers                  int            `json:"setup_workers"`
+	Rooms                    int            `json:"rooms"`
+	OfferedPerSecond         int            `json:"offered_publications_per_second"`
+	OfferedDurationSeconds   float64        `json:"offered_duration_seconds"`
+	SuccessfulPublishes      int            `json:"successful_publications"`
+	PublishCallMS            *publishTiming `json:"publish_call_ms,omitempty"`
+	ExpectedDeliveries       int            `json:"expected_deliveries"`
+	ObservedDeliveries       int64          `json:"observed_unique_deliveries"`
+	PeersCompleted           int            `json:"peers_reconciled"`
+	Missing                  int64          `json:"missing_deliveries"`
+	Duplicate                int64          `json:"duplicates"`
+	Foreign                  int64          `json:"unexpected_deliveries"`
+	ClientErrors             int64          `json:"sdk_errors"`
+	SetupMS                  float64        `json:"setup_ms"`
+	DeliveryWindowMS         float64        `json:"delivery_window_ms"`
+	DeliveryPerSecond        float64        `json:"observed_deliveries_per_second,omitempty"`
+	ScheduledToCallbackMS    latencyReport  `json:"scheduled_to_callback_ms"`
+	PublishStartToCallbackMS latencyReport  `json:"publish_start_to_callback_ms"`
+	MaxSchedulingLagMS       float64        `json:"max_scheduling_lag_ms"`
 }
 
 type latencyReport struct {
@@ -279,6 +280,8 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 
 	epoch := time.Now()
 	sequences := make([]int, len(rooms))
+	publishSamples := make([]time.Duration, 0, totalSends)
+	defer func() { res.PublishCallMS = summarizePublishTiming(publishSamples) }()
 	defer func() {
 		elapsed := time.Since(epoch)
 		res.DeliveryWindowMS = milliseconds(elapsed)
@@ -305,9 +308,11 @@ func measure(parent context.Context, cfg profile) (res result, retErr error) {
 		now := time.Now()
 		res.MaxSchedulingLagMS = max(res.MaxSchedulingLagMS, milliseconds(now.Sub(target)))
 		p := publication{Room: r, Sequence: sequences[r], Scheduled: target.Sub(clock).Nanoseconds(), Sent: now.Sub(clock).Nanoseconds()}
+		publishStarted := time.Now()
 		if err := publish(ctx, server, rooms[r].key, p); err != nil {
 			return res, err
 		}
+		publishSamples = append(publishSamples, time.Since(publishStarted))
 		sequences[r]++
 		res.SuccessfulPublishes++
 	}

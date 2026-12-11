@@ -10,6 +10,14 @@ go test -mod=readonly -race ./tools/realtime-load -count=5 -timeout=30s
 
 `-rate` sets total publications per second, not the rate per room. Publications go to rooms round-robin. Caps: 10,000 connections, 64 rooms and setup workers, 100 publications/s, a 1–10 s offered window, and 250,000 expected data deliveries. There is a 35 s setup budget and 5 s reconciliation budget; Ctrl-C cancels the run. Linux/macOS preflight requires at least two file descriptors per peer plus a 256-descriptor reserve; other platforms cap at 1,000 peers. It never changes system limits.
 
+The optional `publish_call_ms` summary (sample count, p50/p95/p99/max)
+times the successful local trusted publish calls, including payload encoding,
+separately from subscriber callback timing. It excludes terminal markers and
+failed calls, so its sample count tracks `successful_publications`, including
+partial failed runs when at least one call succeeded. This is not a REST
+acceptance, durable write or delivery acknowledgement latency. The app uses a
+live, in-memory broker for this scenario.
+
 ## Observed on Dot Cloud
 
 Linux 6.18.64 amd64, 9 logical CPUs visible, about 9.7 GiB system memory visible, 16,384 soft open-file limit; Go 1.27.5; Centrifuge server v0.40.1; SDK v0.13.0. Client and server shared one process and the loopback interface. One final non-race run per row with 32 setup workers, 8 rooms, JSON, in-memory broker and no TLS.
