@@ -42,14 +42,16 @@ func TestTransportProtocol(t *testing.T) {
 	t.Run("other tenant cannot use the same alias", func(t *testing.T) {
 		conn := openFixture(t, endpoint)
 		checkReply(t, conn, 1, "connect", map[string]any{"token": "team-b"}, true)
-		checkReply(t, conn, 2, "subscribe", map[string]any{"channel": allowedChannel}, false)
-		checkReply(t, conn, 3, "subscribe", map[string]any{"channel": "general"}, false)
 		bobTopic := "world:team-b:primary:general"
-		checkReply(t, conn, 4, "subscribe", map[string]any{"channel": bobTopic}, true)
+		checkReply(t, conn, 2, "subscribe", map[string]any{"channel": bobTopic}, true)
+		// The next reply fences native subscription setup before testing fanout.
+		// 下一条响应确认原生订阅设置已完成，再验证跨租户推送。
+		checkReply(t, conn, 3, "subscribe", map[string]any{"channel": allowedChannel}, false)
+		checkReply(t, conn, 4, "subscribe", map[string]any{"channel": "general"}, false)
 		alice := openFixture(t, endpoint)
 		checkReply(t, alice, 1, "connect", map[string]any{"token": "team-a"}, true)
-		checkReply(t, alice, 2, "subscribe", map[string]any{"channel": bobTopic}, false)
-		checkReply(t, alice, 3, "subscribe", map[string]any{"channel": allowedChannel}, true)
+		checkReply(t, alice, 2, "subscribe", map[string]any{"channel": allowedChannel}, true)
+		checkReply(t, alice, 3, "subscribe", map[string]any{"channel": bobTopic}, false)
 
 		if err := a.Publish(t.Context(), aliceKey, []byte(`{"team":"a"}`)); err != nil {
 			t.Fatal(err)
