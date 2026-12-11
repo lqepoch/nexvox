@@ -55,12 +55,17 @@ func (r *HistoryReader) ReadHistory(ctx context.Context, q history.ReadQuery) ([
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rows, err := r.selectRows(ctx, q)
+	records, err := r.repo.acceptedPrefix(ctx, q.Route.Tenant())
 	if err != nil {
 		return nil, err
 	}
-	// Only the selected immutable envelopes leave the lock; sort the owned slice separately.
-	// 只有选出的不可变信封离开锁；对本调用拥有的切片单独排序。
+	rows, err := selectAcceptedRows(ctx, q, records)
+	if err != nil {
+		return nil, err
+	}
+	// Sort only the bounded, caller-owned results; both selection and sorting
+	// run after the accepted-record prefix has been captured and unlocked.
+	// 只排序归调用方所有的有界结果；选择与排序均在捕获接收记录前缀并解锁后执行。
 	sort.Slice(rows, func(i, j int) bool { return newer(rows[i], rows[j]) })
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -86,14 +91,25 @@ func validHistoryTime(at time.Time) bool {
 	return !at.IsZero() && year >= 1 && year <= 9999
 }
 
-func (r *HistoryReader) selectRows(ctx context.Context, q history.ReadQuery) (oldestFirst, error) {
-	repo := r.repo
-	repo.mu.Lock()
-	defer repo.mu.Unlock()
+// acceptedPrefix captures the exact append-only tenant prefix under the lock.
+// Subsequent appends extend the list or replace its backing array; neither
+// changes an existing index. Scan only immutable Route and Envelope fields.
+// acceptedPrefix 在锁内捕获确切的仅追加租户前缀；之后的追加不会更改现有下标。
+// 释放锁后仅扫描不可变的 Route 和 Envelope 字段。
+func (r *Repository) acceptedPrefix(ctx context.Context, tenant channel.TenantID) ([]*record, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	records := repo.order[q.Route.Tenant()]
+	rows := r.order[tenant]
+	return rows[:len(rows):len(rows)], nil
+}
+
+func selectAcceptedRows(ctx context.Context, q history.ReadQuery, records []*record) (oldestFirst, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	picked := make(oldestFirst, 0, min(q.Limit, len(records)))
 	// The existing tenant index bounds the scan without inspecting other tenants.
 	// 使用现有租户索引限制扫描范围，不读取其他租户。

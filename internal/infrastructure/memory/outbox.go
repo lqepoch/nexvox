@@ -124,6 +124,9 @@ type idemKey struct {
 }
 
 type record struct {
+	// Route and Envelope are immutable after publishing this record into order.
+	// Leases may update only the disjoint State and Attempts fields of entry.
+	// 记录加入 order 后，Route 与 Envelope 保持不可变；租约只能修改独立的 State 与 Attempts 字段。
 	entry     Entry
 	digest    [sha256.Size]byte
 	owner     string
@@ -141,7 +144,10 @@ type Repository struct {
 	lastNow   time.Time
 	byID      map[recordKey]*record
 	byRequest map[idemKey]*record
-	order     map[channel.TenantID][]*record
+	// History may retain a prefix of each slice after unlocking. Append only;
+	// never replace, compact or reuse an index already published to a reader.
+	// 历史读取解锁后可保留切片前缀；仅允许追加，不得替换、压缩或重用已发布的下标。
+	order map[channel.TenantID][]*record
 }
 
 // NewRepository creates a bounded, empty in-memory adapter.
