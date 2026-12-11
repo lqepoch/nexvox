@@ -9,6 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	upstream "github.com/centrifugal/centrifuge"
@@ -37,24 +39,40 @@ type Authenticate func(ctx context.Context, token string) (Subject, error)
 // AuthorizeSubscribe 按当前服务端策略校验该身份能否订阅指定规范频道键。
 type AuthorizeSubscribe func(ctx context.Context, subject Subject, key channel.WorldChannelKey) error
 
-// Config contains trusted policy hooks. A nil subscription hook denies all subscriptions.
-// Config 包含可信策略回调。未设置订阅回调时拒绝所有订阅。
+// BrokerAttachment installs a broker before the node starts and returns its release function.
+// BrokerAttachment 在节点启动前安装消息中间件，并返回其资源释放函数。
+// Attachment must not change auth handlers or start the node.
+// 绑定函数不得更改身份验证处理器或启动节点。
+type BrokerAttachment func(*upstream.Node) (release func(), err error)
+
+// Config contains trusted policy hooks and optional process-owned broker wiring.
+// Config 包含可信策略回调及可选的进程自主管理的中间件绑定。
+// Nil Subscribe authorization denies all subscriptions; nil AttachBroker uses the in-memory broker.
+// 未设置订阅授权时拒绝所有订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
 	Authenticate       Authenticate
 	AuthorizeSubscribe AuthorizeSubscribe
+	AttachBroker       BrokerAttachment
 }
 
-// Adapter owns an in-memory Centrifuge node and exposes only the authorized transport.
-// Adapter 管理内存版 Centrifuge 节点，仅暴露经过授权的传输入口。
+// Adapter owns the Centrifuge node and any attached broker resources.
+// Adapter 管理 Centrifuge 节点及已绑定的中间件资源。
 type Adapter struct {
-	node    *upstream.Node
-	handler http.Handler
+	node     *upstream.Node
+	handler  http.Handler
+	release  func()
+	draining atomic.Bool
+	stopOnce sync.Once
+	done     chan struct{}
+	stopErr  error
 }
+
+var errDraining = errors.New("centrifuge: transport shutting down")
 
 type subjectKey struct{}
 
-// New starts the local transport proof. The caller must shut it down when finished.
-// New 启动本地传输验证。调用方使用完毕后必须关闭它。
+// New starts an authorized transport with its selected broker or returns a startup error.
+// New 使用所选中间件启动受授权保护的传输；启动失败时返回错误。
 func New(cfg Config) (*Adapter, error) {
 	if cfg.Authenticate == nil {
 		return nil, errors.New("centrifuge: authentication callback is required")
@@ -66,6 +84,19 @@ func New(cfg Config) (*Adapter, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	var release func()
+	if cfg.AttachBroker != nil {
+		release, err = cfg.AttachBroker(node)
+		if err != nil {
+			if release != nil {
+				release()
+			}
+			return nil, err
+		}
+		if release == nil {
+			return nil, errors.New("centrifuge: attached broker did not provide a release function")
+		}
 	}
 	node.OnConnecting(func(ctx context.Context, event upstream.ConnectEvent) (upstream.ConnectReply, error) {
 		if event.Token == "" {
@@ -107,10 +138,18 @@ func New(cfg Config) (*Adapter, error) {
 		})
 	})
 	if err := node.Run(); err != nil {
-		return nil, err
+		ctx, cancel := context.WithTimeout(context.Background(), policyTimeout)
+		defer cancel()
+		stopErr := node.Shutdown(ctx)
+		if release != nil {
+			release()
+		}
+		return nil, errors.Join(err, stopErr)
 	}
 	return &Adapter{
-		node: node,
+		node:    node,
+		release: release,
+		done:    make(chan struct{}),
 		handler: upstream.NewWebsocketHandler(node, upstream.WebsocketConfig{
 			MessageSizeLimit: maxMessageSize,
 		}),
@@ -120,6 +159,10 @@ func New(cfg Config) (*Adapter, error) {
 // ServeHTTP handles the WebSocket upgrade with the upstream same-origin check.
 // ServeHTTP 使用上游同源检查处理 WebSocket 升级。
 func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if a.draining.Load() {
+		http.Error(w, "realtime shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	a.handler.ServeHTTP(w, r)
 }
 
@@ -128,6 +171,9 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (a *Adapter) Publish(ctx context.Context, key channel.WorldChannelKey, payload []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if a.draining.Load() {
+		return errDraining
 	}
 	topic, topicErr := WorldTopic(key)
 	if topicErr != nil || len(payload) > maxMessageSize || !json.Valid(payload) {
@@ -140,7 +186,22 @@ func (a *Adapter) Publish(ctx context.Context, key channel.WorldChannelKey, payl
 // Shutdown stops the node and closes its connections.
 // Shutdown 停止节点并关闭其连接。
 func (a *Adapter) Shutdown(ctx context.Context) error {
-	return a.node.Shutdown(ctx)
+	a.stopOnce.Do(func() {
+		a.draining.Store(true)
+		go func() {
+			defer close(a.done)
+			if a.release != nil {
+				defer a.release()
+			}
+			a.stopErr = a.node.Shutdown(ctx)
+		}()
+	})
+	select {
+	case <-a.done:
+		return a.stopErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func validSubject(subject Subject, now time.Time) bool {
