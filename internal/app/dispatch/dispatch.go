@@ -127,7 +127,8 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (Stats, error) {
 			break
 		}
 		c := batch[0]
-		if !c.Entry.Route.Valid() || c.Entry.Route.Tenant() != d.config.Tenant ||
+		if !c.MatchesPublication(d.config.Tenant, d.config.WorkerID) ||
+			!c.Entry.Route.Valid() || c.Entry.Route.Tenant() != d.config.Tenant ||
 			c.Entry.State != memory.Leased || c.Entry.Attempts <= 0 ||
 			c.ExpiresAt.IsZero() {
 			return stats, errors.Join(problems, ErrClaim)

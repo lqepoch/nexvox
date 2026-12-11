@@ -92,6 +92,22 @@ type Claim struct {
 	key       recordKey
 	owner     string
 	attempt   int
+	snapshot  Entry
+	expiry    time.Time
+}
+
+// MatchesPublication checks that the copy of the publication snapshot still
+// matches its issuing lease and expected owner, including the exact expiry
+// representation used for deadlines. A genuine claim for the same tenant and
+// worker may belong to another job or earlier lease generation. This check is
+// not proof of current liveness; settlement checks the repository independently.
+// Acknowledgment confirms publication, not delivery to any peer.
+// MatchesPublication 检查发布快照副本是否匹配签发租约、预期所有者和计算时限用的确切到期值。
+// 同一租户和工作进程的真实认领仍可属于其他任务或较旧租约代次；此检查不证明当前有效，
+// 结算由仓库独立校验。确认代表发布而非对等端送达。
+func (c Claim) MatchesPublication(tenant channel.TenantID, owner string) bool {
+	return c.repo != nil && tenant == c.key.tenant && owner == c.owner &&
+		c.Entry == c.snapshot && !c.expiry.IsZero() && c.ExpiresAt == c.expiry
 }
 
 type recordKey struct {
@@ -239,6 +255,7 @@ func (r *Repository) ClaimDue(ctx context.Context, tenant channel.TenantID, owne
 		rec.expiresAt = now.Add(lease)
 		claims = append(claims, Claim{
 			Entry: rec.entry, ExpiresAt: rec.expiresAt, repo: r,
+			snapshot: rec.entry, expiry: rec.expiresAt,
 			key: recordKey{tenant: tenant, id: rec.entry.Envelope.ID()}, owner: owner, attempt: rec.entry.Attempts,
 		})
 		if len(claims) == limit {
