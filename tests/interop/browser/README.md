@@ -1,0 +1,40 @@
+# Browser REST interoperability: awaiting a sandbox-capable runner
+
+**Result on the tested Linux environment:** browser startup was blocked before any test page or NexVox fixture was loaded. No browser, deployed CORS, identity-provider, or engine verification is claimed. The existing Node Fetch proof remains a distinct non-browser test.
+
+**本次 Linux 环境结果：** 浏览器在加载任何测试页面或 NexVox 测试输入前即无法启动。不宣称浏览器、部署后的 CORS、身份提供商或引擎验证通过。现有 Node Fetch 验证仍属于独立的非浏览器测试。
+
+## Reproduction and provenance
+
+The preinstalled `/usr/bin/chromium` wrapper reported that its browser binary was absent. Independently, the Debian security archive's signed InRelease was verified against the installed trixie-security archive keyring, the amd64 Packages index was checked against that signed Release, and both extracted packages were checked against their index SHA-256 values:
+
+| Artifact | Version | SHA-256 |
+|---|---|---|
+| chromium amd64 | 156.0.8078.149-1~deb13u1 | `1d901a16f457fd451e817d84a806f67e74575c13b59a9ada23fe9040fac32399` |
+| chromium-common amd64 | 156.0.8078.149-1~deb13u1 | `e2fc6da8ca5ca6687f22335ab1033a345b8ca5e9035c51f35b7ba5c4e97110e3` |
+
+The extracted binary reported `Chromium 156.0.8078.149`. The reproduction uses an empty private profile, never a signed-in desktop session:
+
+```sh
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+timeout 15 "$CHROMIUM" --headless --user-data-dir="$work/profile" \
+  --no-first-run --disable-background-networking --disable-component-update \
+  --disable-sync --no-proxy-server --host-resolver-rules='MAP * ~NOTFOUND' \
+  --dump-dom 'about:blank'
+```
+
+It exited with status 134. The browser logged `chrome/browser/process_singleton_posix.cc:297`: `socket() failed: Operation not permitted (1)`. A separate socket check in the same environment got `EPERM` for `AF_UNIX` stream sockets while `AF_INET` streams were available. A supplemental private network-namespace setup could not open a netlink socket. These were environment barriers; no sandbox disabling, process-model changes, or fallback to a signed-in browser was attempted.
+
+命令以状态 134 退出；Chromium 初始化进程单例使用的套接字被拒绝。同环境的单独检查中，`AF_UNIX` 流套接字得到 `EPERM`，而 `AF_INET` 可用。另一次私有网络命名空间初始化也无法打开 netlink 套接字。未关闭浏览器沙盒、改变进程模型或改用已登录的浏览器。
+
+References: [Debian Chromium package](https://packages.debian.org/en/stable/chromium), [Debian archive authentication](https://manpages.debian.org/trixie/apt/apt-secure.8.en.html), [Chromium POSIX process singleton](https://chromium.googlesource.com/chromium/src/+/main/chrome/browser/process_singleton_posix.cc).
+
+## Pending browser acceptance
+
+- Require a pinned browser and verify startup under its normal sandbox with a disposable profile. Stop if this is not possible. No external navigation, proxy forwarding outside literal loopback, or existing browser profile.
+- Build the actual `sdk/typescript` browser module and the actual `cmd/nexvox-local` binary. Start the app on an ephemeral literal loopback port using an owner-only synthetic fixture. Serve the page and module from a second literal loopback listener; allow same-origin access to the exact send route only. Avoid introducing a public CORS policy or storing/printing the bearer in the browser result.
+- From real browser JavaScript, submit the same body and idempotency key twice and assert the same immutable ID with only witnessed acceptance. Check a changed-body replay conflicts if supported by the fixture and that an already-aborted send never crosses the proxy. Record browser/compiler/app revisions and distinguish the result from Node Fetch, browser login, or a deployed endpoint.
+
+后续应在正常沙盒中用一次性配置启动固定版本浏览器，实际构建浏览器 SDK 和本地服务，通过仅在字面回环可访问的同源测试端点校验相同请求重放、已证实接收及取消。在验证完成前不得把 Node Fetch 当作浏览器结果，也不得宣称部署或 CORS 已验证。

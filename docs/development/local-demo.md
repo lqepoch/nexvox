@@ -1,0 +1,117 @@
+# Run the local NexVox demo
+
+This is the disposable development command, not a production host. It listens on literal loopback only, uses one explicitly allowed synthetic actor and channel, and loses its accepted message and outbox state when the process exits. Use Linux or macOS, the Go version in `go.mod`, Bash, and Python 3 for the fixture/probe. Do not expose this host through a tunnel, proxy, or port forward.
+
+这是一次性的本地开发命令，不是生产主机。它只监听字面回环地址，仅允许一个明确授权的模拟主体和频道，退出时丢失内存中的接收及发件箱状态。使用 Linux 或 macOS、`go.mod` 指定的 Go 版本、Bash 和 Python 3。不要通过隧道、代理或端口转发公开此主机。
+
+## Start, send, replay, stop
+
+From the repository root, paste this Bash block. It builds the actual executable, lets the OS select the port, checks the same-key replay against that running process, sends SIGTERM, and removes only its scratch directory. The synthetic bearer stays in a mode-0600 file and the probe process; it is never printed or put in a command argument. The default bind is `127.0.0.1:0`; to exercise IPv6, run the same block with `NEXVOX_DEMO_BIND='[::1]:0'` exported.
+
+在仓库根目录运行下方代码。它构建真实可执行文件、由系统分配端口、对运行中的进程核验同键重放，最后发送 SIGTERM 并仅清理自己的临时目录。模拟 Bearer 只保留在权限为 0600 的文件及探测进程中，不会输出或进入命令参数。
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  work=$(mktemp -d)
+  pid=
+  cleanup() {
+    if [[ -n "$pid" ]]; then
+      kill -TERM "$pid" 2>/dev/null || true
+      wait "$pid" || true
+    fi
+    rm -rf "$work"
+  }
+  trap cleanup EXIT
+
+  go build -o "$work/nexvox-local" ./cmd/nexvox-local
+  python3 - "$work/fixture.json" <<'PY'
+import json, os, secrets, sys
+
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fixture:
+    json.dump({
+        "syntheticBearer": "nexvox-local-test-" + secrets.token_urlsafe(32),
+        "tenant": "demo-tenant", "world": "demo-world", "channel": "demo-chat",
+        "actor": "demo-user", "allowSend": True, "allowSubscribe": True,
+    }, fixture)
+PY
+
+  "$work/nexvox-local" --fixture "$work/fixture.json" \
+    --bind "${NEXVOX_DEMO_BIND:-127.0.0.1:0}" >"$work/origin" 2>"$work/host.err" &
+  pid=$!
+  for _ in {1..100}; do
+    [[ -s "$work/origin" ]] && break
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || true
+      pid=
+      cat "$work/host.err" >&2
+      exit 1
+    fi
+    sleep 0.05
+  done
+  [[ -s "$work/origin" ]] || { printf '%s\n' 'Local host did not become ready.' >&2; exit 1; }
+
+  python3 - "$work/fixture.json" "$work/origin" <<'PY'
+import json, pathlib, sys
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+fixture = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+origin = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+target = urlsplit(origin)
+if (target.scheme != "http" or target.hostname not in {"127.0.0.1", "::1"}
+        or not target.port or target.path or target.query or target.fragment
+        or target.username is not None or target.password is not None):
+    raise SystemExit("Refusing a nonliteral loopback origin.")
+
+opener = build_opener(ProxyHandler({}), NoRedirect())
+path = "/v1/tenants/demo-tenant/worlds/demo-world/channels/demo-chat/messages"
+body = json.dumps({"body": "NexVox 本地验证"}, ensure_ascii=False).encode("utf-8")
+headers = {
+    "Authorization": "Bearer " + fixture["syntheticBearer"],
+    "Idempotency-Key": "local-demo-replay",
+    "Content-Type": "application/json",
+}
+
+def submit():
+    with opener.open(Request(origin + path, data=body, headers=headers, method="POST"), timeout=3) as response:
+        reply = json.loads(response.read(65537))
+        if response.status != 202 or not reply.get("messageId") or reply.get("milestones") != ["DELIVERY_MILESTONE_ACCEPTED"]:
+            raise SystemExit("Local host did not return an accepted-only receipt.")
+        return reply["messageId"]
+
+try:
+    first = submit()
+    replay = submit()
+except (URLError, TimeoutError, ValueError):
+    raise SystemExit("Local REST probe failed.") from None
+if replay != first:
+    raise SystemExit("Same-key replay changed the message ID.")
+print(f"{origin}: accepted and replayed {first}")
+PY
+
+  kill -TERM "$pid"
+  status=0
+  wait "$pid" || status=$?
+  pid=
+  [[ "$status" -eq 0 ]]
+  printf '%s\n' 'Local host stopped.'
+)
+```
+
+Do not post the fixture or its bearer to chat, an issue, or a shell command. The accepted-only receipt is not a durability, broker-publication, or delivery acknowledgment.
+
+请勿把测试文件或 Bearer 贴到聊天、Issue 或命令中。接收回执不代表持久化、消息代理发布或送达。
+
+## What is verified and what is separate
+
+- **On this command:** REST POST and Centrifuge WebSocket at `/connection/websocket`. The demo topic is `world:demo-tenant:demo-world:demo-chat`. The executable smoke uses the actual binary, verifies REST replay and a matching WebSocket publication, rejects nonliteral binds, proxy headers, and out-of-scope requests, and exercises signal shutdown. Run `go test -race -v ./cmd/nexvox-local`; a runner without IPv6 loopback cannot prove IPv6. For a manual IPv6 REST check use the same recipe above and verify its printed origin starts with `http://[::1]:`. The exact recipe was exercised on Linux with Go 1.27.5 over both literal loopback families.
+- **Not served by this command:** REST history, gRPC, admin APIs, live identity, durable stores, and hosted network or CORS behavior. The repository has separate [history composition tests](../../internal/app/historyroute/historyroute_test.go) and [gRPC application interop](../../tests/interop/grpc/README.md).
+- **Separate client evidence:** the [three-SDK interop](../../tests/interop/rest/README.md) exercises Node Fetch/TypeScript, .NET HttpClient/C#, and native C++ against a real local Go host. That does not constitute actual browser execution, deployed CORS, Unity, or Unreal verification.
