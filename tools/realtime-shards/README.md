@@ -22,3 +22,36 @@ Non-race runs, Linux/amd64 (9 logical CPUs and about 9.7 GiB memory visible); Go
 | 1,000 (4 × 250) | 16 | 128 / 4 s at 32/s | 8,000 / 8,000 | 375.09 ms | 3.983 s | 2,008.39 | 1,044 / 282 / 2,172 |
 
 These historical runs predate the separate witnessed-warmup phase. Both runs reconciled every socket with no missing, duplicate, foreign, or timeout outcomes. Counts exclude terminal markers. Reconciliation time is the coordinator's monotonic duration from first scheduled publication to the last worker result, not per-delivery latency. The 1,000-client row validates that connection count only for this paced synthetic local profile. L2/10,000, sustained duration, independent machines, TLS, Valkey, large hot-room traffic, and production capacity were not measured.
+
+## Opt-in per-process calibration observations
+
+```sh
+NEXVOX_LOCAL_SHARD_RESOURCE_EVIDENCE=1 NEXVOX_LOCAL_SHARD_PROFILE=2,16,3,4,24 \
+  go test -mod=readonly -v ./tools/realtime-shards -run '^TestSplitProcessLoopback$' -count=1 -timeout=35s
+```
+
+Each owned worker samples itself before its `warmed` report and again
+after its own `done` report, emitting the second snapshot in a separate
+PID-checked resource report. The coordinator samples before its measured
+clock and freezes its own aggregate elapsed time after collecting all
+`done` reports, **before** its second sample or resource-report collection.
+An early worker's post-`done` sampling can still contend with another worker
+or the coordinator inside aggregate reconciliation. The snapshots bracket
+individual process work, not a synchronized host interval. This opt-in
+calibration is not an overhead-free timing comparison with ordinary runs.
+
+CPU values are user/system process-time deltas in microseconds (not quota
+or host load). Current RSS and process-lifetime peak RSS are in KiB; peak
+includes startup and is not reset for the timed phase. Current RSS comes
+from `/proc/self/status` and lifetime peak from Linux `getrusage`; different
+accounting and sampling instants mean they need not order or match. FD
+counts exclude the observation descriptor and are neither peaks nor
+simultaneous across processes. Only the pre-measurement sample must include
+the live-peer lower bound; workers may exit and connections may close before
+the final sample, so a lower final FD count is valid. Missing or inconsistent snapshots fail the
+opt-in evidence run instead of fabricating a zero result. Ordinary runs
+do not sample resources.
+
+This does not change the peer, room, publication, duration or FD caps. It
+does not establish cgroup headroom, isolated generator saturation, memory
+attribution across shared pages, or L2 capacity.
