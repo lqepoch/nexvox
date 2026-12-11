@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/centrifugal/centrifuge v0.40.1
+	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/gorilla/websocket v1.5.3
 )
 
