@@ -42,20 +42,33 @@ func TestLocalValkeyTwoNodes(t *testing.T) {
 
 	a := startNode(t, cfg)
 	b := startNode(t, cfg)
-	peer, _ := subscribeThroughWebSocket(t, b, nil)
+	if _, err := a.Publish(channelsTopic, []byte(`{"number":0}`), centrifuge.WithHistory(2, time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	peer, connected := subscribeThroughWebSocket(t, b, nil)
+	initial, ok := connected.Connect.Subs[channelsTopic]
+	if !ok || !initial.Recoverable || initial.WasRecovering || initial.Epoch == "" || len(initial.Publications) != 0 {
+		t.Fatalf("initial live subscription did not provide a retained-stream cursor: %+v", initial)
+	}
 	stats, err := a.PresenceStats(channelsTopic)
 	if err != nil || stats.NumClients != 1 || stats.NumUsers != 1 {
 		t.Fatalf("cross-node presence: %+v; %v", stats, err)
 	}
 
+	var firstSeen, lastSeen uint64
 	for i := 1; i <= 3; i++ {
 		payload := fmt.Appendf(nil, `{"number":%d}`, i)
 		if _, err := a.Publish(channelsTopic, payload, centrifuge.WithHistory(2, time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 		push := readBrokerRelay(t, peer)
-		if push.Push == nil || push.Push.Channel != channelsTopic || string(push.Push.Pub.Data) != string(payload) {
-			t.Fatalf("wrong cross-node delivery: %+v, expected %s", push.Push, payload)
+		if push.Push == nil || push.Push.Channel != channelsTopic || string(push.Push.Pub.Data) != string(payload) ||
+			push.Push.Pub.Offset != initial.Offset+uint64(i) {
+			t.Fatalf("wrong cross-node delivery or offset: %+v, expected %s", push.Push, payload)
+		}
+		lastSeen = push.Push.Pub.Offset
+		if i == 1 {
+			firstSeen = lastSeen
 		}
 	}
 
@@ -65,7 +78,7 @@ func TestLocalValkeyTwoNodes(t *testing.T) {
 	}
 	if string(history.Publications[0].Data) != `{"number":2}` ||
 		string(history.Publications[1].Data) != `{"number":3}` ||
-		history.Publications[0].Offset+1 != history.Publications[1].Offset || history.Epoch == "" {
+		history.Publications[0].Offset+1 != history.Publications[1].Offset || history.Epoch != initial.Epoch || history.Offset != lastSeen {
 		t.Fatalf("history payloads or stream position not preserved: %+v", history)
 	}
 
@@ -75,11 +88,48 @@ func TestLocalValkeyTwoNodes(t *testing.T) {
 	if _, err := a.Publish(channelsTopic, []byte(`{"number":4}`), centrifuge.WithHistory(2, time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	_, recovered := subscribeThroughWebSocket(t, b, map[string]any{"recover": true, "epoch": history.Epoch, "offset": history.Offset})
+	// Move the client from B to A using exactly what the old client saw, not a
+	// fresh broker-history position. The broker process and stream are unchanged.
+	// 客户端携带旧连接实收游标从 B 切换到 A，不用重新查询的中间件位置；中间件进程与流保持不变。
+	handed, recovered := subscribeThroughWebSocket(t, a, map[string]any{"recover": true, "epoch": initial.Epoch, "offset": lastSeen})
 	sub := recovered.Connect.Subs[channelsTopic]
-	if !sub.Recovered || len(sub.Publications) != 1 || string(sub.Publications[0].Data) != `{"number":4}` ||
-		sub.Publications[0].Offset != history.Offset+1 || sub.Epoch != history.Epoch {
-		t.Fatalf("wrong recovery after reconnect: %+v", sub)
+	// A recovered result echoes the input offset; replayed publications carry
+	// the next offsets. Live delivery must then continue after the replay.
+	// 恢复结果回传传入的偏移；后续偏移由重放条目给出，实时投递须接在重放之后。
+	if !sub.WasRecovering || !sub.Recovered || len(sub.Publications) != 1 || string(sub.Publications[0].Data) != `{"number":4}` ||
+		sub.Publications[0].Offset != lastSeen+1 || sub.Offset != lastSeen || sub.Epoch != initial.Epoch {
+		t.Fatalf("wrong retained replay after handoff: %+v", sub)
+	}
+	if _, err := b.Publish(channelsTopic, []byte(`{"number":5}`), centrifuge.WithHistory(2, time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	live := readBrokerRelay(t, handed)
+	if live.Push == nil || live.Push.Channel != channelsTopic || string(live.Push.Pub.Data) != `{"number":5}` ||
+		live.Push.Pub.Offset != lastSeen+2 {
+		t.Fatalf("wrong live continuation after handoff: %+v", live)
+	}
+	if err := handed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// With only the last two rows retained, the older cursor crosses a gap.
+	// 同一流只保留末两条，早期游标跨越断档，不能声称完整恢复。
+	gappedPeer, missed := subscribeThroughWebSocket(t, b, map[string]any{"recover": true, "epoch": initial.Epoch, "offset": firstSeen})
+	gap := missed.Connect.Subs[channelsTopic]
+	if !gap.Recoverable || !gap.WasRecovering || gap.Recovered || len(gap.Publications) != 0 || gap.Epoch != initial.Epoch ||
+		gap.Offset != lastSeen+2 {
+		t.Fatalf("gapped cursor was not explicitly unrecovered: %+v", gap)
+	}
+	// The first push after the failed replay must be the next live event, not
+	// any delayed publication from the retained prefix.
+	// 恢复失败后的首条推送必须是下一条实时消息，而不是延迟的保留历史消息。
+	if _, err := a.Publish(channelsTopic, []byte(`{"number":6}`), centrifuge.WithHistory(2, time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	firstAfterGap := readBrokerRelay(t, gappedPeer)
+	if firstAfterGap.Push == nil || firstAfterGap.Push.Channel != channelsTopic ||
+		firstAfterGap.Push.Pub.Offset != gap.Offset+1 || string(firstAfterGap.Push.Pub.Data) != `{"number":6}` {
+		t.Fatalf("wrong first live continuation after explicit replay gap: %+v", firstAfterGap)
 	}
 
 	stop()
@@ -89,7 +139,7 @@ func TestLocalValkeyTwoNodes(t *testing.T) {
 	if _, err := b.History(channelsTopic); err == nil {
 		t.Fatal("history returned success during broker outage")
 	}
-	t.Log("actual Valkey: two-node WebSocket fanout, cross-node presence, bounded history, reconnect recovery and fail-closed local outage")
+	t.Log("actual Valkey: two-node WebSocket fanout, cross-node presence, bounded history, retained-cursor node handoff and live continuation, explicit retention-gap refusal, and fail-closed local outage")
 }
 
 func startSyntheticValkey(t *testing.T, binary string) (string, func(centrifuge.RedisAuthCredentialsContext) (centrifuge.RedisAuthCredentials, error), func()) {
@@ -216,9 +266,12 @@ func startNode(t *testing.T, cfg Config) *centrifuge.Node {
 type relayReply struct {
 	Connect struct {
 		Subs map[string]struct {
-			Recovered    bool
-			Epoch        string
-			Publications []struct {
+			Recoverable   bool
+			WasRecovering bool `json:"was_recovering"`
+			Recovered     bool
+			Offset        uint64
+			Epoch         string
+			Publications  []struct {
 				Offset uint64
 				Data   json.RawMessage
 			}
@@ -228,7 +281,10 @@ type relayReply struct {
 	Error json.RawMessage `json:"error"`
 	Push  *struct {
 		Channel string `json:"channel"`
-		Pub     struct{ Data json.RawMessage }
+		Pub     struct {
+			Data   json.RawMessage
+			Offset uint64
+		}
 	} `json:"push"`
 }
 
