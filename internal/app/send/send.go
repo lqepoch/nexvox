@@ -79,6 +79,9 @@ type Config struct {
 	Timeout time.Duration
 	Now     func() time.Time
 	NewID   func(context.Context) (message.ID, error)
+	// CheckContent is an optional trusted rejection policy, evaluated even on retries.
+	// CheckContent 是可选的可信拒绝策略，重试仍会执行校验。
+	CheckContent func(context.Context, string) error
 }
 
 // Result carries only acceptance evidence and the original ID and timestamp.
@@ -164,6 +167,20 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 		// Upstream details may contain credential or authority data.
 		// 上游错误细节可能包含凭证或权限数据。
 		return Result{}, ErrDenied
+	}
+
+	if s.config.CheckContent != nil {
+		contentErr := s.config.CheckContent(ctx, cmd.Body)
+		deadline, _ := ctx.Deadline()
+		if err := ctx.Err(); err != nil {
+			return Result{}, errors.Join(ErrUnavailable, err)
+		}
+		if !time.Now().Before(deadline) {
+			return Result{}, ErrUnavailable
+		}
+		if contentErr != nil {
+			return Result{}, ErrDenied
+		}
 	}
 
 	receipt, appendErr := s.append.Append(ctx, cmd.Route, actor.Subject, cmd.IdempotencyKey, envelope)

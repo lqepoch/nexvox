@@ -334,3 +334,42 @@ func TestConcurrentSameKeyAndDifferentActorScopes(t *testing.T) {
 		t.Fatalf("claim entries = %d, %v", len(jobs), err)
 	}
 }
+
+func TestContentDeniedBeforeAppenderOnEveryRetry(t *testing.T) {
+	route := route(t, "tenant", "topic")
+	actor := send.VerifiedActor{Tenant: route.Tenant(), Subject: "player"}
+	cmd := send.Command{Route: route, IdempotencyKey: "same-key", Body: "deny"}
+	cfg := config()
+	checks, writes, grants := 0, 0, 0
+	cfg.CheckContent = func(_ context.Context, body string) error {
+		checks++
+		if body == "deny" {
+			return errors.New("private policy detail")
+		}
+		return nil
+	}
+	_, store := mem(t, 2)
+	service := app(t, checkFunc(func(context.Context, send.VerifiedActor, channel.WorldChannelKey) error {
+		grants++
+		return nil
+	}), appendFunc(func(ctx context.Context, k channel.WorldChannelKey, actor, key string, e message.Envelope) (send.CommitReceipt, error) {
+		writes++
+		return store.Append(ctx, k, actor, key, e)
+	}), cfg)
+	ctx := t.Context()
+	if got, err := service.Send(ctx, actor, cmd); got != (send.Result{}) || err != send.ErrDenied || writes != 0 {
+		t.Fatalf("rejected first send touched acceptance: %v", err)
+	}
+	allowed := cmd
+	allowed.Body = "allowed"
+	first, err := service.Send(ctx, actor, allowed)
+	if err != nil || !first.Delivery.Has(message.Accepted) {
+		t.Fatalf("rejection reserved key: %v", err)
+	}
+	if got, err := service.Send(ctx, actor, cmd); got != (send.Result{}) || err != send.ErrDenied || writes != 1 {
+		t.Fatalf("rejected retry read acceptance: %v", err)
+	}
+	if got, err := service.Send(ctx, actor, allowed); got != first || err != nil || writes != 2 || checks != 4 || grants != 4 {
+		t.Fatalf("exact allowed replay lost original receipt or bypassed current checks: %v", err)
+	}
+}

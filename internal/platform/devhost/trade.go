@@ -14,6 +14,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/trade"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
 
 type tradeFixtureJSON struct {
@@ -73,7 +74,11 @@ func (f fixture) configureTrade(cfg *localchat.Config) {
 			if strings.TrimSpace(body) == "" {
 				return trade.ErrDenied
 			}
-			return nil
+			err := f.contentFilter.check(ctx, body)
+			if errors.Is(err, authorization.ErrDenied) {
+				return trade.ErrDenied
+			}
+			return err
 		},
 	}
 	if h := f.trade.history; h != nil {
