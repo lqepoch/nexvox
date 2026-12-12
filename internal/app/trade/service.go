@@ -58,11 +58,14 @@ type Publisher interface {
 // Config intentionally bounds this first service to one approved world and player.
 // Config 有意将第一版服务限制在一个已批准的世界与玩家内。
 type Config struct {
-	Scope                 channel.ChannelScope
-	PlayerSubject         string
-	ManagerSubject        string
-	AllowBroadcast        bool
-	AllowSubscribe        bool
+	Scope          channel.ChannelScope
+	PlayerSubject  string
+	ManagerSubject string
+	AllowBroadcast bool
+	AllowSubscribe bool
+	// AllowHistory independently enables current authorization for short Trade history.
+	// AllowHistory 独立启用短期交易频道历史的当前授权。
+	AllowHistory          bool
 	MaxDefinitions        int
 	PublicationsPerWindow int
 	Window                time.Duration
@@ -82,6 +85,7 @@ type action uint8
 const (
 	subscribe action = iota + 1
 	broadcast
+	history
 )
 
 // Service owns local definition state and an independent Trade quota, not an outbox.
@@ -219,6 +223,10 @@ func (s *Service) authorizeLocked(op context.Context, actor Player, key channel.
 		}
 	case broadcast:
 		if !s.cfg.AllowBroadcast {
+			return channel.ChannelDefinition{}, ErrDenied
+		}
+	case history:
+		if !s.cfg.AllowHistory {
 			return channel.ChannelDefinition{}, ErrDenied
 		}
 	default:

@@ -39,6 +39,14 @@ type Identity struct {
 	ExpiresAt time.Time
 }
 
+// TradeHistoryConfig is optional exact-route volatile retention, not recovery.
+// TradeHistoryConfig 是可选的确切路由易失保留配置，不是恢复。
+type TradeHistoryConfig struct {
+	Route channel.RoutingKey
+	Size  int
+	TTL   time.Duration
+}
+
 // Config requires a trusted identity verifier and policy for this proof tenant.
 // Provide a loopback listener and HTTP timeouts in the enclosing server.
 // Config 要求为验证租户提供可信的身份验证器和策略。外部宿主需负责回环监听与 HTTP 超时。
@@ -49,6 +57,7 @@ type Config struct {
 	Send                       send.Config
 	Dispatch                   dispatch.Config
 	Trade                      *trade.Config
+	TradeHistory               *TradeHistoryConfig
 	WorldDirect                *worldbroadcast.Config
 	AuthorizeAllianceSubscribe centrifuge.AuthorizeTypedSubscribe
 	AuthorizeGuildSubscribe    centrifuge.AuthorizeTypedSubscribe
@@ -75,7 +84,8 @@ type Chat struct {
 // credential or persistence provider is selected implicitly.
 // New 构造本地接收与发布路径，不隐式选择生产凭证或持久化服务。
 func New(cfg Config) (*Chat, error) {
-	if cfg.Verify == nil || cfg.Check == nil || cfg.Dispatch.Tenant.String() == "" {
+	if cfg.Verify == nil || cfg.Check == nil || cfg.Dispatch.Tenant.String() == "" ||
+		cfg.TradeHistory != nil && cfg.Trade == nil {
 		return nil, ErrConfig
 	}
 	repo, err := memory.NewRepository(cfg.Memory)
@@ -117,6 +127,28 @@ func New(cfg Config) (*Chat, error) {
 				return authorization.ErrDenied
 			}
 			return tradeService.AuthorizeSubscribe(ctx, trade.Player{Scope: tradeConfig.Scope, Subject: subject.UserID, ExpiresAt: subject.ExpiresAt}, key)
+		}
+		if (cfg.TradeHistory != nil) != tradeConfig.AllowHistory {
+			return nil, ErrConfig
+		}
+		if h := cfg.TradeHistory; h != nil {
+			if h.Route.Scope() != tradeConfig.Scope {
+				return nil, ErrConfig
+			}
+			realtimeConfig.TradeHistory = &centrifuge.TradeHistoryConfig{
+				Route: h.Route, Size: h.Size, TTL: h.TTL,
+				Authorize: func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) (func(context.Context) error, error) {
+					if tradeService == nil || subject.TenantID != tradeConfig.Scope.Tenant().String() {
+						return nil, authorization.ErrDenied
+					}
+					player := trade.Player{Scope: tradeConfig.Scope, Subject: subject.UserID, ExpiresAt: subject.ExpiresAt}
+					permit, err := tradeService.AuthorizeHistory(ctx, player, key)
+					if err != nil {
+						return nil, err
+					}
+					return func(ctx context.Context) error { return tradeService.RecheckHistory(ctx, player, key, permit) }, nil
+				},
+			}
 		}
 	}
 	rt, err := centrifuge.New(realtimeConfig)

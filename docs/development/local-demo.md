@@ -271,3 +271,22 @@ any permissions between them.
 Removing membership rejects new subscriptions to that group. It does
 not disconnect existing subscriptions and does not enable Party or Raid
 publishing, history, recovery, presence or production mode.
+
+### Optional short Trade history
+
+The existing opt-in Trade fixture can add
+`"history":{"maxMessages":2,"ttlSeconds":10}`, with 1–32 messages and a
+1–60 second TTL. A fixture with history must explicitly enable both send
+and subscribe. Without `history`, no Trade history is retained and the
+native History command remains denied.
+
+Only the exact configured and currently active Trade channel has short
+history. Use the official JSON or Protobuf client to read at most the
+configured number of latest messages. Limit 0 returns position only.
+Cursor and reverse requests are denied. The runtime checks current player
+and active channel revision both before reading the bounded local broker
+and before returning a result. Archive denies new history reads without
+returning position or content. It cannot recall a response that has
+already passed the final check. No prior World messages, recovery,
+asynchronous archive, durable persistence, external broker, or managed
+traffic is included.
