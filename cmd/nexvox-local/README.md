@@ -21,10 +21,20 @@ PY
 go run ./cmd/nexvox-local --fixture "$fixture" --bind 127.0.0.1:0
 ```
 
-The command prints only the selected origin. Use the fixture bearer from your local client for POST `/v1/tenants/test-tenant/worlds/test-world/channels/test-chat/messages` with an `Idempotency-Key` and JSON `body`; the WebSocket is at `/connection/websocket`, topic `world:test-tenant:test-world:test-chat`. For IPv6 use the exact bind `'[::1]:0'`. A fixed literal port is optional. The process accepts only matching Host headers and no forwarding headers. It does not print or delete your fixture. Remove it yourself after stopping the process.
+The command prints only the selected origin on stdout. Use the fixture bearer from your local client for POST `/v1/tenants/test-tenant/worlds/test-world/channels/test-chat/messages` with an `Idempotency-Key` and JSON `body`; the WebSocket is at `/connection/websocket`, topic `world:test-tenant:test-world:test-chat`. For IPv6 use the exact bind `'[::1]:0'`. A fixed literal port is optional. The process accepts only matching Host headers and no forwarding headers. It does not print or delete your fixture. Remove it yourself after stopping the process.
 
-命令仅输出实际监听地址。使用本地客户端读取模拟 Bearer；向上述路径 POST 时提供 `Idempotency-Key` 和 JSON `body`。WebSocket 地址及主题如上。IPv6 必须使用准确的 `'[::1]:0'`，也可指定固定字面端口。服务只接受与监听地址相符的 Host，不接收转发标头。命令不会打印或删除测试文件，停止后由调用方自行清理。
+命令只在标准输出中打印实际监听地址。使用本地客户端读取模拟 Bearer；向上述路径 POST 时提供 `Idempotency-Key` 和 JSON `body`。WebSocket 地址及主题如上。IPv6 必须使用准确的 `'[::1]:0'`，也可指定固定字面端口。服务只接受与监听地址相符的 Host，不接收转发标头。命令不会打印或删除测试文件，停止后由调用方自行清理。
 
 Ctrl-C or SIGTERM stops admission, bounded dispatch, and active sockets. The local process is not a durability mechanism; queued records may be lost on exit. `go test ./cmd/nexvox-local` builds and starts the actual executable for a real loopback send, replay, WebSocket and signal smoke test. Platforms without verified owner-only regular-file checks fail closed.
 
 Ctrl-C 或 SIGTERM 停止准入、有界调度及活动套接字。此本地进程不提供持久化，退出时可能丢弃待发送记录。`go test ./cmd/nexvox-local` 构建并启动实际二进制，执行真实回环发送、重放、WebSocket 及信号冒烟测试。无法核验仅属主可访问常规文件的平台一律拒绝运行。
+
+The optional `NEXVOX_LOG_LEVEL` selects `Off`, `Low`, `Medium`, `High`, or
+`Full` (ASCII case-insensitive, default `Low` when unset). Invalid values,
+including an explicitly empty value, fail before binding without echoing the
+value. Diagnostic JSON goes to stderr, never to the stdout origin handshake.
+`Off` suppresses diagnostic records, not fixed CLI error messages or metrics.
+The local host emits a small set of lifecycle records only; even `Full` never
+prints credentials, payloads, identities, addresses, or raw errors. The
+bounded best-effort queue can drop records, and shutdown stops waiting for
+diagnostics after a separate short deadline.
