@@ -102,7 +102,7 @@ var _ httpapi.Historian = restPort{}
 var _ grpcapi.Historian = grpcPort{}
 
 func (p restPort) ListMessages(ctx context.Context, query httpapi.HistoryQuery) (httpapi.HistoryPage, error) {
-	page, reason := p.app.list(ctx, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken)
+	page, reason := p.app.list(ctx, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken, history.Filter{From: query.From, Through: query.Through})
 	switch reason {
 	case "":
 		return httpapi.HistoryPage{Messages: page.Messages, NextPageToken: page.NextCursor}, nil
@@ -118,7 +118,7 @@ func (p restPort) ListMessages(ctx context.Context, query httpapi.HistoryQuery) 
 }
 
 func (p grpcPort) ListMessages(ctx context.Context, query grpcapi.HistoryQuery) (grpcapi.HistoryPage, error) {
-	page, reason := p.app.list(ctx, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken)
+	page, reason := p.app.list(ctx, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken, history.Filter{})
 	if reason != "" {
 		return grpcapi.HistoryPage{}, grpcapi.Failure(reason)
 	}
@@ -128,8 +128,8 @@ func (p grpcPort) ListMessages(ctx context.Context, query grpcapi.HistoryQuery) 
 // list owns one application outcome after transport admission, not a wire-delivery result.
 // list 只记录协议准入后的一个应用结果，不表示协议层已送达。
 func (a *Adapters) list(ctx context.Context, tenant channel.TenantID, subject string,
-	route channel.WorldChannelKey, size uint32, cursor string) (history.Page, contract.Reason) {
-	page, reason := a.listResult(ctx, tenant, subject, route, size, cursor)
+	route channel.WorldChannelKey, size uint32, cursor string, filter history.Filter) (history.Page, contract.Reason) {
+	page, reason := a.listResult(ctx, tenant, subject, route, size, cursor, filter)
 	if a != nil && a.diagnostics != nil {
 		a.diagnostics.TryLog(historyDiagnostic(reason))
 	}
@@ -137,12 +137,12 @@ func (a *Adapters) list(ctx context.Context, tenant channel.TenantID, subject st
 }
 
 func (a *Adapters) listResult(ctx context.Context, tenant channel.TenantID, subject string,
-	route channel.WorldChannelKey, size uint32, cursor string) (history.Page, contract.Reason) {
+	route channel.WorldChannelKey, size uint32, cursor string, filter history.Filter) (history.Page, contract.Reason) {
 	if a == nil || a.service == nil {
 		return history.Page{}, contract.Unavailable
 	}
 	page, err := a.service.List(ctx, history.Actor{Tenant: tenant, Subject: subject},
-		history.Query{Route: route, PageSize: size, Cursor: cursor})
+		history.Query{Route: route, PageSize: size, Cursor: cursor, Filter: filter})
 	switch {
 	case err == nil:
 		return page, ""

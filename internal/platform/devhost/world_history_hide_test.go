@@ -102,6 +102,46 @@ func testActualLocalSettledWorldHistoryHide(t *testing.T, commit bool) {
 	if json.Unmarshal([]byte(first), &page) != nil || page.Next == "" || len(page.Messages) != 1 || page.Messages[0].ID != c {
 		t.Fatal("no exact prehide continuation")
 	}
+	full := check(http.MethodGet, restPath, viewer, "", http.StatusOK)
+	var all localWorldHistoryPage
+	if json.Unmarshal([]byte(full), &all) != nil || len(all.Messages) != 3 ||
+		all.Messages[0].ID != c || all.Messages[1].ID != b || all.Messages[2].ID != a ||
+		!all.Messages[2].At.Before(all.Messages[1].At) || !all.Messages[1].At.Before(all.Messages[0].At) {
+		t.Fatal("unexpected default ordering before window")
+	}
+	at := func(i int) string { return url.QueryEscape(all.Messages[i].At.UTC().Format(time.RFC3339Nano)) }
+	window := restPath + "?pageSize=1&from=" + at(1) + "&through=" + at(0)
+	var firstWindow localWorldHistoryPage
+	if raw := check(http.MethodGet, window, viewer, "", http.StatusOK); json.Unmarshal([]byte(raw), &firstWindow) != nil ||
+		len(firstWindow.Messages) != 1 || firstWindow.Messages[0].ID != c || firstWindow.Messages[0].Body != "newer content" || firstWindow.Next == "" {
+		t.Fatal("filtered first page did not include exact upper cutoff")
+	}
+	windowCursor := "&pageToken=" + url.QueryEscape(firstWindow.Next)
+	var secondWindow localWorldHistoryPage
+	if raw := check(http.MethodGet, window+windowCursor, viewer, "", http.StatusOK); json.Unmarshal([]byte(raw), &secondWindow) != nil ||
+		len(secondWindow.Messages) != 1 || secondWindow.Messages[0].ID != b || secondWindow.Messages[0].Body != hidden || secondWindow.Next != "" {
+		t.Fatal("filtered second page did not include exact lower cutoff or leaked older row")
+	}
+	check(http.MethodGet, window+windowCursor, author, "", http.StatusUnauthorized)
+	check(http.MethodGet, strings.Replace(window, "test-world", "foreign", 1)+windowCursor, viewer, "", http.StatusNotFound)
+	for _, changed := range []string{
+		restPath + "?pageSize=1&from=" + at(2) + "&through=" + at(0),
+		restPath + "?pageSize=1&from=" + at(1) + "&through=" + at(1),
+		restPath + "?pageSize=1&from=" + at(1),
+		restPath + "?pageSize=1",
+		restPath + "?pageSize=1&from=" + at(0) + "&through=" + at(1),
+	} {
+		check(http.MethodGet, changed+windowCursor, viewer, "", http.StatusBadRequest)
+	}
+	for _, malformed := range []string{"from=", "from=" + at(1) + "&from=" + at(0), "through=2026-01-01T01:00:00%2B01:00"} {
+		check(http.MethodGet, restPath+"?"+malformed, viewer, "", http.StatusBadRequest)
+	}
+	if raw := check(http.MethodGet, restPath+"?from=9999-12-31T23:59:59Z", viewer, "", http.StatusOK); raw != `{"messages":[]}` {
+		t.Fatal("future-only window was not empty")
+	}
+	if raw := check(http.MethodGet, restPath+"?through=9999-12-31T23:59:59Z", viewer, "", http.StatusOK); raw != full {
+		t.Fatal("future upper bound did not preserve current accepted rows")
+	}
 	check(http.MethodPut, mark, viewer, `{"messageId":"`+b+`"}`, http.StatusOK)
 	cmd := `{"messageId":"` + b + `","expectedRevision":0}`
 	check(http.MethodPut, hidePath, viewer, cmd, http.StatusUnauthorized)
@@ -139,6 +179,9 @@ func testActualLocalSettledWorldHistoryHide(t *testing.T, commit bool) {
 	page = localWorldHistoryPage{}
 	if strings.Contains(next, hidden) || json.Unmarshal([]byte(next), &page) != nil || page.Next != "" || len(page.Messages) != 1 || page.Messages[0].ID != a {
 		t.Fatal("preexisting cursor revealed hidden content")
+	}
+	if raw := check(http.MethodGet, window+windowCursor, viewer, "", http.StatusOK); raw != `{"messages":[]}` {
+		t.Fatal("filtered pre-hide cursor leaked the hidden row or escaped its original window")
 	}
 	if code, got := testPost(t, client, origin, restPath, author, "hide-b", hidden, false, false); code != http.StatusAccepted || got.ID != b {
 		t.Fatal("hide changed original legacy acceptance")
