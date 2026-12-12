@@ -20,3 +20,7 @@ Go 宿主按 SDK 路由核对，确保每个客户端只调用一次策略。
 Run `./verify.sh` with project Go, Node/TypeScript, .NET 10 SDK, C++20, pkg-config/libcurl, nlohmann/json 3.12.0, and the SDK sources in the checkout. Set `GO`, `NODE`, `TSC_JS`, `DOTNET`, `CXX`, or `NLOHMANN_INCLUDE` for local tool paths. This verifies TypeScript through Node Fetch, not a browser. It does not verify durable history, gRPC, production authentication, CORS, Unity, or Unreal. The fixture has no cloud access.
 
 在工作区包含相关 SDK 源码后，使用项目 Go、Node/TypeScript、.NET 10 SDK、C++20、pkg-config/libcurl 及 nlohmann/json 3.12.0 执行 `./verify.sh`。可通过 `GO`、`NODE`、`TSC_JS`、`DOTNET`、`CXX` 或 `NLOHMANN_INCLUDE` 指定本地工具。TypeScript 使用 Node Fetch 测试，不代表浏览器实测；不验证持久化历史记录、gRPC、生产鉴权、CORS、Unity 或 Unreal，也不会访问云端。
+
+The stock client processes must emit exactly the same one-line synthetic `interop-NNNN` receipt marker (printed by the fixture) on stdout and nothing on stderr, including during the expected error cases. Captured client streams are withheld on failure. This checks the unconfigured SDKs under this fixture, not arbitrary host instrumentation or future opt-in diagnostics.
+
+默认客户端进程的 stdout 只能输出由测试程序打印的一行相同合成回执标记 `interop-NNNN`，stderr 必须为空，预期错误场景也一样。失败时不回显捕获的客户端输出。此检查不涵盖宿主自定义诊断或未来显式启用的日志。
