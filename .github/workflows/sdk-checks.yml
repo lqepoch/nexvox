@@ -105,12 +105,20 @@ jobs:
           curl --version
           python3 --version
 
-          # Pin upstream's single header; the SDK script verifies the same digest before compilation.
-          # 固定上游单头文件；SDK 脚本在编译前复核相同摘要。
+          # Pin upstream's single header; CMake verifies the same digest before compilation.
+          # 固定上游单头文件；CMake 在编译前复核相同摘要。
           # https://github.com/nlohmann/json/releases/tag/v3.12.0
           curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 180 \
             https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp -o "$work/include/nlohmann/json.hpp"
           printf '%s  %s\n' aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63 "$work/include/nlohmann/json.hpp" | sha256sum --strict --check
-          env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
-            CXX=/usr/bin/c++ NLOHMANN_INCLUDE="$work/include" \
-            /bin/sh sdk/cpp/verify.sh
+          cmake_bin="$(type -P cmake)"
+          ctest_bin="$(type -P ctest)"
+          "$cmake_bin" --version
+          cpp_offline() {
+            env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" "$@"
+          }
+          cpp_offline "$cmake_bin" -S sdk/cpp -B "$work/build" \
+            -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=/usr/bin/c++ \
+            -DNEXVOX_NLOHMANN_INCLUDE="$work/include"
+          cpp_offline "$cmake_bin" --build "$work/build" --config Release --parallel 2
+          cpp_offline "$ctest_bin" --test-dir "$work/build" --build-config Release --output-on-failure --no-tests=error

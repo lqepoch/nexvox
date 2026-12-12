@@ -1,6 +1,15 @@
-"""Synthetic localhost peer for native REST binding tests."""
+"""Synthetic localhost peer for native REST binding tests.
+
+用于原生 REST 绑定测试的模拟本地回环对端。
+"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Thread
 import time
 from urllib.parse import urlsplit
 
@@ -93,6 +102,37 @@ class Peer(BaseHTTPRequestHandler):
             self.reply(400, {"reason": "invalid_request", "retry": "no_retry"})
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
-    print(f"http://127.0.0.1:{server.server_port}", flush=True)
-    server.serve_forever()
+def run_smoke(executable, timeout=15):
+    if not executable.is_absolute() or not executable.is_file():
+        raise ValueError("supply the absolute native smoke executable")
+    Peer.outage_requests = 0
+    with tempfile.TemporaryDirectory(prefix="nexvox-cpp-fixture-") as scratch:
+        # Use only owned credentials and paths. Retain Windows host essentials, not its PATH.
+        # 仅使用本地夹具的凭据和路径。保留 Windows 必需的系统信息，而非 PATH。
+        env = {name: scratch for name in ("HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP")}
+        if os.name == "nt" and os.environ.get("SystemRoot"):
+            env["SystemRoot"] = os.environ["SystemRoot"]
+        with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            worker.start()
+            try:
+                child = subprocess.run(
+                    [str(executable), origin], cwd=scratch, env=env,
+                    check=False, shell=False, timeout=timeout,
+                )
+                return child.returncode
+            finally:
+                server.shutdown()
+                worker.join(timeout=1)
+                if worker.is_alive():
+                    raise RuntimeError("fixture worker did not shut down")
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) != 2:
+            raise ValueError("supply the absolute native smoke executable")
+        sys.exit(run_smoke(Path(sys.argv[1])))
+    except (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError):
+        sys.exit("native loopback fixture did not complete")
