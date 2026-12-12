@@ -32,6 +32,12 @@ var (
 	ErrUnavailable = errors.New("send acceptance unavailable")
 )
 
+// RateLimited carries the bounded remaining wait for a new otherwise admissible append.
+// RateLimited 携带本可接收的新请求须等待的有界剩余时间。
+type RateLimited struct{ RetryAfter time.Duration }
+
+func (RateLimited) Error() string { return "send acceptance rate limited" }
+
 // VerifiedActor is supplied by trusted server authentication, never by a
 // request DTO. Subject is the canonical account identity in this tenant, not
 // an unchecked user-supplied value or an unqualified raw issuer subject.
@@ -187,7 +193,10 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 	if err := ctx.Err(); err != nil {
 		return Result{}, errors.Join(ErrUnavailable, err)
 	}
+	var limited RateLimited
 	switch {
+	case errors.As(appendErr, &limited) && limited.RetryAfter > 0 && limited.RetryAfter <= time.Minute:
+		return Result{}, limited
 	case errors.Is(appendErr, ErrConflict):
 		return Result{}, ErrConflict
 	case appendErr != nil:

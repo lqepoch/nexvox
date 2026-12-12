@@ -183,7 +183,7 @@ func TestExhaustionAndValidation(t *testing.T) {
 	a := route(t, "a", "w", "c")
 	first := envelope(t, "m1", "one", *now)
 	second := envelope(t, "m2", "two", *now)
-	for _, cfg := range []Config{{}, {1, 1, nil}, {maxRecords + 1, 1, time.Now}, {1, maxAttempts + 1, time.Now}} {
+	for _, cfg := range []Config{{}, {MaxRecords: 1, MaxAttempts: 1}, {MaxRecords: maxRecords + 1, MaxAttempts: 1, Now: time.Now}, {MaxRecords: 1, MaxAttempts: maxAttempts + 1, Now: time.Now}} {
 		_, err := NewRepository(cfg)
 		wantError(t, err, ErrInvalid)
 	}

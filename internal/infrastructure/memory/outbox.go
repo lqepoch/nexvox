@@ -43,9 +43,10 @@ const (
 // must not re-enter Repository methods.
 // Config 限制内存适配器容量并提供时钟。Now 必须快速返回，不得重入 Repository。
 type Config struct {
-	MaxRecords  int
-	MaxAttempts int
-	Now         func() time.Time
+	MaxRecords      int
+	MaxAttempts     int
+	Now             func() time.Time
+	AcceptanceQuota *AcceptanceQuota
 }
 
 // State is the outbox publication state, not a delivery receipt.
@@ -139,11 +140,13 @@ type record struct {
 // Repository 在同一把锁内提交消息、幂等记录和发件箱。
 // 它存于内存中，不保证进程退出后的持久性。
 type Repository struct {
-	mu        sync.Mutex
-	cfg       Config
-	lastNow   time.Time
-	byID      map[recordKey]*record
-	byRequest map[idemKey]*record
+	mu                    sync.Mutex
+	cfg                   Config
+	lastNow               time.Time
+	quotaSeen, quotaStart time.Time
+	quotaUsed             int
+	byID                  map[recordKey]*record
+	byRequest             map[idemKey]*record
 	// History may retain a prefix of each slice after unlocking. Append only;
 	// never replace, compact or reuse an index already published to a reader.
 	// 历史读取解锁后可保留切片前缀；仅允许追加，不得替换、压缩或重用已发布的下标。
@@ -156,6 +159,13 @@ func NewRepository(cfg Config) (*Repository, error) {
 	if cfg.MaxRecords <= 0 || cfg.MaxRecords > maxRecords ||
 		cfg.MaxAttempts <= 0 || cfg.MaxAttempts > maxAttempts || cfg.Now == nil {
 		return nil, ErrInvalid
+	}
+	if q := cfg.AcceptanceQuota; q != nil {
+		if !q.valid() {
+			return nil, ErrInvalid
+		}
+		immutable := *q
+		cfg.AcceptanceQuota = &immutable
 	}
 	return &Repository{
 		cfg: cfg, byID: make(map[recordKey]*record), byRequest: make(map[idemKey]*record),
@@ -194,6 +204,9 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 	}
 	if len(r.byID) >= r.cfg.MaxRecords {
 		return AppendResult{}, ErrFull
+	}
+	if err := r.chargeAcceptance(ctx, route, actor); err != nil {
+		return AppendResult{}, err
 	}
 	rec := &record{entry: Entry{Route: route, Envelope: envelope, State: Pending}, digest: digest}
 	r.byID[id] = rec

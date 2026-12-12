@@ -24,7 +24,10 @@ func NewSendAppender(repo *Repository) (send.Appender, error) {
 
 func (a sendAppender) Append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (send.CommitReceipt, error) {
 	receipt, err := a.repo.Append(ctx, route, actor, idempotencyKey, envelope)
+	var limited acceptanceLimited
 	switch {
+	case errors.As(err, &limited):
+		return send.CommitReceipt{}, send.RateLimited{RetryAfter: limited.remaining}
 	case errors.Is(err, ErrConflict):
 		return send.CommitReceipt{}, send.ErrConflict
 	case err != nil:
