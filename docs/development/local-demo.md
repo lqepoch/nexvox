@@ -488,3 +488,19 @@ do not qualify. Neither a pagination cursor nor idempotency key is accepted.
 
 This opt-in local bookmark resets on restart. It is not a read or delivery
 receipt, unread count, or cross-device state.
+
+### Optional dedicated World history reader
+
+With both World history and bookmark enabled and a publishing player
+configured, set `"worldHistoryViewer": {"bearer":"…","actor":"…"}` to
+replace the publishing player's history/bookmark access with one independently
+authenticated reader. Its owner-only synthetic bearer and actor must be
+distinct from all other roles. This credential never admits sends, realtime,
+settings, moderation, Trade or System operations.
+
+Only this dedicated profile also mounts GET `/messages/bookmark/summary`.
+It returns `newAcceptedSinceBookmark` (maximum 32) and `hasMore`, with
+`Cache-Control: private, no-store`. The count orders accepted legacy World
+records after the saved position, never consults bodies or broker state, and
+scans at most the 256-record process-local acceptance owner. It resets on
+restart. This is not proof of unread, read, delivery, or durable state.

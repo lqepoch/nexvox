@@ -1,6 +1,7 @@
 package localchat
 
 import (
+	"context"
 	"crypto/rand"
 	"net/http"
 	"time"
@@ -15,38 +16,51 @@ import (
 // WorldHistoryConfig explicitly admits one shared route's volatile accepted records.
 // WorldHistoryConfig 明确允许访问一条共享路由的易失接收记录。
 type WorldHistoryConfig struct {
-	Route     channel.WorldChannelKey
-	Authorize history.Authorizer
-	Bookmark  *memory.WorldBookmarkGrant
+	Route        channel.WorldChannelKey
+	Authorize    history.Authorizer
+	Bookmark     *memory.WorldBookmarkGrant
+	ViewerVerify func(context.Context, string) (Identity, error)
 }
 
-func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (http.Handler, http.Handler, error) {
+func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (http.Handler, http.Handler, http.Handler, error) {
 	profile := cfg.WorldHistory
 	if profile == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	if !profile.Route.Valid() || profile.Route.Tenant() != cfg.Dispatch.Tenant || (profile.Authorize == nil) == (profile.Bookmark == nil) {
-		return nil, nil, ErrConfig
+		return nil, nil, nil, ErrConfig
+	}
+	if profile.ViewerVerify != nil {
+		if profile.Bookmark == nil || cfg.Memory.MaxRecords > memory.WorldBookmarkSummaryMaxRows {
+			return nil, nil, nil, ErrConfig
+		}
+		verify = verifier{verify: profile.ViewerVerify, tenant: cfg.Dispatch.Tenant}
 	}
 	authority := profile.Authorize
-	var bookmark http.Handler
+	var bookmark, summary http.Handler
 	if grant := profile.Bookmark; grant != nil {
 		if grant.Route != profile.Route {
-			return nil, nil, ErrConfig
+			return nil, nil, nil, ErrConfig
 		}
 		owner, err := repo.NewWorldBookmark(*grant)
 		if err != nil {
-			return nil, nil, ErrConfig
+			return nil, nil, nil, ErrConfig
 		}
 		bookmark, err = httpapi.NewWorldBookmarkHandler(verify, owner, profile.Route, cfg.Send.Timeout, cfg.Diagnostics)
 		if err != nil {
-			return nil, nil, ErrConfig
+			return nil, nil, nil, ErrConfig
+		}
+		if profile.ViewerVerify != nil {
+			summary, err = httpapi.NewWorldBookmarkSummaryHandler(verify, owner.Summary, profile.Route, cfg.Send.Timeout, cfg.Diagnostics)
+			if err != nil {
+				return nil, nil, nil, ErrConfig
+			}
 		}
 		authority = owner
 	}
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
-		return nil, nil, ErrConfig
+		return nil, nil, nil, ErrConfig
 	}
 	const defaultPage, maxPage = 20, 32
 	adapters, err := historyroute.New(repo, authority, historyroute.Config{
@@ -56,15 +70,15 @@ func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (ht
 		Diagnostics: cfg.Diagnostics,
 	})
 	if err != nil {
-		return nil, nil, ErrConfig
+		return nil, nil, nil, ErrConfig
 	}
 	handler, err := httpapi.NewHistoryHandler(verify, adapters.REST(), httpapi.HistoryConfig{
 		DefaultPageSize: defaultPage, MaxPageSize: maxPage, Timeout: cfg.Send.Timeout, OnlyRoute: profile.Route,
 	})
 	if err != nil {
-		return nil, nil, ErrConfig
+		return nil, nil, nil, ErrConfig
 	}
-	return handler, bookmark, nil
+	return handler, bookmark, summary, nil
 }
 
 // WorldHistoryHandler is present only for explicitly enabled local shared history.
@@ -83,4 +97,13 @@ func (c *Chat) WorldBookmarkHandler() http.Handler {
 		return nil
 	}
 	return c.localOnly(c.worldBookmark, true)
+}
+
+// WorldBookmarkSummaryHandler is present only for a dedicated read-only viewer.
+// WorldBookmarkSummaryHandler 只为专用只读查看者提供。
+func (c *Chat) WorldBookmarkSummaryHandler() http.Handler {
+	if c == nil || c.worldBookmarkSummary == nil {
+		return nil
+	}
+	return c.localOnly(c.worldBookmarkSummary, true)
 }

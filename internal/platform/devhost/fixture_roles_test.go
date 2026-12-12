@@ -55,10 +55,11 @@ func allFixtureRoleFields(f *fixtureJSON) []fixtureRoleFields {
 
 func TestFixtureRolesRejectEveryPairOfBearerAndActorCollisions(t *testing.T) {
 	fixture := fixtureWithAllRoles(t)
+	fixture.WorldHistoryViewer = &worldHistoryViewerJSON{Bearer: fixtureWithAllRoles(t).Bearer, Actor: "history-viewer"}
 	if err := validateFixtureRoles(fixture); err != nil {
 		t.Fatalf("independent roles and shared character rejected: %v", err)
 	}
-	fields := allFixtureRoleFields(&fixture)
+	fields := append(allFixtureRoleFields(&fixture), fixtureRoleFields{"history-viewer", &fixture.WorldHistoryViewer.Bearer, &fixture.WorldHistoryViewer.Actor})
 	pairs := 0
 	for i, left := range fields {
 		for _, right := range fields[i+1:] {
@@ -81,7 +82,7 @@ func TestFixtureRolesRejectEveryPairOfBearerAndActorCollisions(t *testing.T) {
 			}
 		}
 	}
-	if pairs != 55 {
+	if pairs != 66 {
 		t.Fatalf("unexpected role pair count: %d", pairs)
 	}
 }

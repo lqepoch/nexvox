@@ -79,8 +79,9 @@ type fixtureJSON struct {
 	LegacyQuota    jsontext.Value             `json:"legacyWorldAcceptance,omitempty"`
 	MaxTextBytes   jsontext.Value             `json:"maxTextBytes,omitempty"`
 
-	AllowWorldHistory  bool `json:"allowWorldHistory,omitempty"`
-	AllowWorldBookmark bool `json:"allowWorldBookmark,omitempty"`
+	AllowWorldHistory  bool                    `json:"allowWorldHistory,omitempty"`
+	AllowWorldBookmark bool                    `json:"allowWorldBookmark,omitempty"`
+	WorldHistoryViewer *worldHistoryViewerJSON `json:"worldHistoryViewer,omitempty"`
 }
 
 type legacyQuotaFixtureJSON struct {
@@ -95,6 +96,7 @@ type fixture struct {
 	canSend, canSubscribe bool
 	allowWorldHistory     bool
 	allowWorldBookmark    bool
+	worldHistoryViewer    *worldHistoryViewer
 	trade                 *tradeFixture
 	alliance              *allianceFixture
 	guild                 *guildFixture
@@ -194,6 +196,10 @@ func loadFixture(path string) (fixture, error) {
 	if parsed.AllowWorldBookmark && !parsed.AllowWorldHistory {
 		return fixture{}, errFixture
 	}
+	viewer, err := loadWorldHistoryViewer(parsed, tenant)
+	if err != nil {
+		return fixture{}, err
+	}
 	scope, err := channel.NewWorldChannelKey(tenant, world, topic)
 	if err != nil {
 		return fixture{}, errFixture
@@ -276,6 +282,7 @@ func loadFixture(path string) (fixture, error) {
 
 		allowWorldHistory:  parsed.AllowWorldHistory,
 		allowWorldBookmark: parsed.AllowWorldBookmark,
+		worldHistoryViewer: viewer,
 	}, nil
 }
 
@@ -422,6 +429,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if bookmark := chat.WorldBookmarkHandler(); bookmark != nil {
 		mux.Handle(httpapi.WorldBookmarkPath, commandAdmission(&phase, bookmark))
+	}
+	if summary := chat.WorldBookmarkSummaryHandler(); summary != nil {
+		mux.Handle(httpapi.WorldBookmarkSummaryPath, commandAdmission(&phase, summary))
 	}
 	mux.Handle("GET "+socketPath, socketAdmission(&phase, chat.WebSocketHandler()))
 	if cfg.trade != nil {

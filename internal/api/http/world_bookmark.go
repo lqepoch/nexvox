@@ -15,6 +15,10 @@ import (
 // WorldBookmarkPath 仅公开已认证本地玩家自己的私有位置。
 const WorldBookmarkPath = ListMessagesPath + "/bookmark"
 
+// WorldBookmarkSummaryPath is a separate opt-in route for bounded accepted metadata counts.
+// WorldBookmarkSummaryPath 是用于有界接收元数据计数的独立可选路由。
+const WorldBookmarkSummaryPath = WorldBookmarkPath + "/summary"
+
 // WorldBookmarker checks the current verified actor and exact route under its owner.
 // WorldBookmarker 在所有者权限边界内校验当前已认证主体及确切路由。
 type WorldBookmarker interface {
@@ -30,10 +34,29 @@ type bookmarkView struct {
 // NewWorldBookmarkHandler mounts an exact local view; an advance is not a read receipt.
 // NewWorldBookmarkHandler 挂载确切本地视图，推进位置不构成已读回执。
 func NewWorldBookmarkHandler(auth Authenticator, owner WorldBookmarker, route channel.WorldChannelKey, timeout time.Duration, log SendDiagnostics) (http.Handler, error) {
-	if auth == nil || owner == nil || !route.Valid() || timeout <= 0 {
+	return newWorldBookmarkHandler(auth, owner, nil, route, timeout, log)
+}
+
+type bookmarkSummary func(context.Context, history.Actor, channel.WorldChannelKey) (uint32, bool, error)
+
+// NewWorldBookmarkSummaryHandler exposes only a bounded accepted-since-position count.
+// NewWorldBookmarkSummaryHandler 只公开保存位置之后的有界接收计数。
+func NewWorldBookmarkSummaryHandler(auth Authenticator, summary func(context.Context, history.Actor, channel.WorldChannelKey) (uint32, bool, error),
+	route channel.WorldChannelKey, timeout time.Duration, log SendDiagnostics) (http.Handler, error) {
+	if summary == nil {
+		return nil, ErrUnavailable
+	}
+	return newWorldBookmarkHandler(auth, nil, summary, route, timeout, log)
+}
+
+func newWorldBookmarkHandler(auth Authenticator, owner WorldBookmarker, summary bookmarkSummary, route channel.WorldChannelKey, timeout time.Duration, log SendDiagnostics) (http.Handler, error) {
+	if auth == nil || (owner == nil) == (summary == nil) || !route.Valid() || timeout <= 0 {
 		return nil, ErrUnavailable
 	}
 	path := "/v1/tenants/" + route.Tenant().String() + "/worlds/" + route.World().String() + "/channels/" + route.Channel().String() + "/messages/bookmark"
+	if summary != nil {
+		path += "/summary"
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		fail := func(err error) { recordSendResponse(log, writeFailure(w, err)) }
@@ -63,6 +86,33 @@ func NewWorldBookmarkHandler(auth Authenticator, owner WorldBookmarker, route ch
 			return
 		}
 		principal := history.Actor{Tenant: actor.Tenant, Subject: actor.Subject}
+		if summary != nil {
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				writeJSON(w, http.StatusMethodNotAllowed, publicError{"invalid_request", "no_retry"})
+				recordSendResponse(log, http.StatusMethodNotAllowed)
+				return
+			}
+			if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+				fail(ErrInvalidRequest)
+				return
+			}
+			count, more, err := summary(op, principal, route)
+			if !locationDeadline(op) {
+				fail(ErrUnavailable)
+				return
+			}
+			if err != nil {
+				fail(bookmarkFailure(err))
+				return
+			}
+			writeJSON(w, http.StatusOK, struct {
+				Count   uint32 `json:"newAcceptedSinceBookmark"`
+				HasMore bool   `json:"hasMore"`
+			}{count, more})
+			recordSendResponse(log, http.StatusOK)
+			return
+		}
 		var current history.Anchor
 		switch r.Method {
 		case http.MethodGet:
@@ -96,11 +146,7 @@ func NewWorldBookmarkHandler(auth Authenticator, owner WorldBookmarker, route ch
 			return
 		}
 		if err != nil {
-			if errors.Is(err, history.ErrNotFound) {
-				fail(ErrNotFound)
-			} else {
-				fail(ErrUnavailable)
-			}
+			fail(bookmarkFailure(err))
 			return
 		}
 		var view *bookmarkView
@@ -112,4 +158,11 @@ func NewWorldBookmarkHandler(auth Authenticator, owner WorldBookmarker, route ch
 		}{view})
 		recordSendResponse(log, http.StatusOK)
 	}), nil
+}
+
+func bookmarkFailure(err error) error {
+	if errors.Is(err, history.ErrNotFound) {
+		return ErrNotFound
+	}
+	return ErrUnavailable
 }
