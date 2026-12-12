@@ -29,14 +29,15 @@ type localAuditCommitter[P GenerationPrincipal] struct{ owner *AuditedModeration
 // AuditedModeration 用同一把锁管理真实本地代次、策略状态、审计及命令回执。
 // 本组件未挂载；重启后所有状态丢失。
 type AuditedModeration[P GenerationPrincipal] struct {
-	sessions   *SessionGenerationStore[P]
-	moderation *ModerationRepository
-	service    *moderation.AuditedService
-	grants     map[auditGrantKey]auditGrant
-	records    map[[32]byte]auditRecord
-	capacity   int
-	timeout    time.Duration
-	ownBlocks  *localBlockProfile
+	sessions    *SessionGenerationStore[P]
+	moderation  *ModerationRepository
+	service     *moderation.AuditedService
+	grants      map[auditGrantKey]auditGrant
+	records     map[[32]byte]auditRecord
+	capacity    int
+	timeout     time.Duration
+	ownBlocks   *localBlockProfile
+	privatePair *privatePairState
 }
 
 // NewAuditedModeration sets one shared cap across authority, grant tombstones,
@@ -115,7 +116,11 @@ func (a *AuditedModeration[P]) ChangeGrant(ctx context.Context, actor, peer mode
 }
 
 func (a *AuditedModeration[P]) usedLocked() int {
-	return len(a.sessions.rows) + len(a.grants) + len(a.moderation.rows) + 2*len(a.records)
+	used := len(a.sessions.rows) + len(a.grants) + len(a.moderation.rows) + 2*len(a.records)
+	if a.privatePair != nil {
+		used += privatePairSlots
+	}
+	return used
 }
 
 func moderationAccountKey(p moderation.Principal) (sessionAuthorityKey, error) {
