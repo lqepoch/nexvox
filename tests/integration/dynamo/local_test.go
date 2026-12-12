@@ -104,7 +104,7 @@ func assertAppendDiagnosticFrames(t *testing.T, output []byte) {
 
 func TestDynamoDBLocalTransactionAndLeases(t *testing.T) {
 	if os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
-		t.Skip("opt-in: run tests/integration/dynamo/verify.sh with the pinned AWS archive")
+		t.Skip("opt-in: run go run ./tools/local-test dynamodb with the pinned AWS archive")
 	}
 	client, closeTransport, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
 	assertError(t, err, nil)
