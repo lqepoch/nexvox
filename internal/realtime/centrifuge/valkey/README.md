@@ -25,3 +25,10 @@ missing client identity and plaintext are rejected. This is an owned fixture,
 not hard egress isolation, failover, production activation or capacity proof.
 
 可选的 TLS 集群测试使用已校验的 Valkey 9.2.2 本地二进制、三个仅回环的主节点和临时双向 TLS。它验证实际分片路由和双节点投递，不代表生产部署、故障转移或容量验收。
+
+The same opt-in executable also exercises a planned role handoff with a fourth
+owned TLS node. After witnessing replication readiness, the fixture requests an
+ordinary coordinated handoff and waits for every peer to report the new slot
+owner and an intact slot map. Fresh NexVox nodes and WebSocket subscriptions
+then prove new routing on moved and unchanged ranges. No abrupt failure, old
+client recovery, in-flight survival or capacity guarantee is asserted.
