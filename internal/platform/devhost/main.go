@@ -374,7 +374,7 @@ func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
 	}
 }
 
-func run(ctx context.Context, args []string, output io.Writer, diagnostics *logging.Pump) error {
+func run(ctx context.Context, args []string, output io.Writer, diagnostics *logging.Pump, listen func(context.Context, string, string) (net.Listener, error)) error {
 	options, err := input(args)
 	if err != nil {
 		return err
@@ -390,20 +390,6 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		return err
 	}
 
-	network := "tcp4"
-	if bind.Addr().Is6() {
-		network = "tcp6"
-	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, network, bind.String())
-	if err != nil {
-		return errRuntime
-	}
-	defer listener.Close()
-	if tlsConfig != nil {
-		// Wrap only the one owned listener; HTTPS cannot fall back to HTTP.
-		// 仅包装唯一自有的监听器；HTTPS 不得回退到 HTTP。
-		listener = tls.NewListener(listener, tlsConfig)
-	}
 	expiresAt := time.Now().Add(30 * time.Minute)
 	chatSettings := chatConfig(cfg, expiresAt)
 	cfg.configureTrade(&chatSettings)
@@ -445,19 +431,15 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if err != nil {
 		return errRuntime
 	}
-	var phase lifecycle.Lifecycle
-	var metrics observability.Recorder
-	probes, err := localops.NewWithDiagnostics(listener, &phase, &metrics, diagnostics)
-	if err != nil || ctx.Err() != nil {
-		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-		defer cancel()
-		_ = chat.Close(shutdown)
-		if ctx.Err() != nil {
-			return nil
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+			defer cancel()
+			_ = chat.Close(shutdown)
 		}
-		return errRuntime
-	}
-	address := listener.Addr().String()
+	}()
+	var phase lifecycle.Lifecycle
 	mux := http.NewServeMux()
 	mux.Handle("POST "+httpapi.SendMessagePath, commandAdmission(&phase, chat.SendHandler()))
 	if handler := chat.WorldHistoryHandler(); handler != nil {
@@ -480,9 +462,6 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if cfg.trade != nil {
 		tradeHTTP, err := cfg.newTradeHTTP(chat, expiresAt, chatSettings.Send.Timeout, chatSettings.Diagnostics)
 		if err != nil {
-			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-			defer cancel()
-			_ = chat.Close(shutdown)
 			return errRuntime
 		}
 		for _, path := range []string{httpapi.TradeBroadcastPath, httpapi.TradeCreatePath, httpapi.TradeArchivePath} {
@@ -492,9 +471,6 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if cfg.worldDirectQuota > 0 {
 		handler, err := cfg.newWorldDirectHTTP(chat, expiresAt, chatSettings)
 		if err != nil {
-			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-			defer cancel()
-			_ = chat.Close(shutdown)
 			return errRuntime
 		}
 		mux.Handle("POST "+httpapi.WorldBroadcastPath, commandAdmission(&phase, handler))
@@ -502,16 +478,10 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if cfg.system != nil {
 		edge := systemHTTP{fixture: cfg.system, expires: expiresAt, owner: chat.System()}
 		if edge.owner == nil {
-			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-			defer cancel()
-			_ = chat.Close(shutdown)
 			return errRuntime
 		}
 		handler, err := httpapi.NewSystemAnnouncementHandler(edge, edge, chatSettings.Send.Timeout, chatSettings.Diagnostics)
 		if err != nil {
-			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-			defer cancel()
-			_ = chat.Close(shutdown)
 			return errRuntime
 		}
 		mux.Handle("POST "+httpapi.SystemAnnouncementPath, commandAdmission(&phase, handler))
@@ -545,6 +515,35 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if allianceHTTP != nil {
 		mux.Handle("POST "+httpapi.AllianceMembershipPath, commandAdmission(&phase, allianceHTTP))
 	}
+	// Build all address-independent owners and routes before binding the socket.
+	// 在绑定套接字之前组装所有不依赖监听地址的所有者和路由。
+	network := "tcp4"
+	if bind.Addr().Is6() {
+		network = "tcp6"
+	}
+	listener, err := listen(ctx, network, bind.String())
+	if err != nil {
+		return errRuntime
+	}
+	defer func() {
+		if !handedOff {
+			_ = listener.Close()
+		}
+	}()
+	if tlsConfig != nil {
+		// Wrap only the one owned listener; HTTPS cannot fall back to HTTP.
+		// 仅包装唯一自有的监听器；HTTPS 不得回退到 HTTP。
+		listener = tls.NewListener(listener, tlsConfig)
+	}
+	var metrics observability.Recorder
+	probes, err := localops.NewWithDiagnostics(listener, &phase, &metrics, diagnostics)
+	if err != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return errRuntime
+	}
+	address := listener.Addr().String()
 	for _, path := range []string{localops.LivePath, localops.ReadyPath, localops.MetricsPath} {
 		mux.Handle(path, probes)
 	}
@@ -564,11 +563,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	host, err := transporthost.Start(server, listener, chat.Close)
 	if err != nil {
 		phase.BeginDrain()
-		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-		defer cancel()
-		_ = chat.Close(shutdown)
 		return errRuntime
 	}
+	handedOff = true
 	go func() { polled <- poll(pollCtx, chat, &metrics) }()
 	var failed bool
 	var pollEnded bool
