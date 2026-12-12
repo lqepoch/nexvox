@@ -61,3 +61,8 @@ Diagnostics may use an explicitly owned stderr or a dedicated collector, not mac
 - **Independent signals:** Use low-cardinality counters/histograms and payload-free sampled traces; credentials and identity/message identifiers are not labels. Distinguish accepted, persisted, published, delivered and read by actual witness. Track connections, coarse auth denials, queue pressure, backlog age, recovery misses, invalidation age and adapter failures. Monitor socket reachability and authorized end-to-end message delivery separately; report latency distributions, not just means.
 
 开发、CI 和生产默认 Low。上线前用有界合成流量核查切换、隐私、丢弃、退出和审计；测试结果仅代表实测环境，不能替代生产容量或托管采集验收。
+
+## Regression checks
+
+- `go test ./tests/architecture/loggingguard` checks common direct console and logging bypasses in local runtime Go source. It is not a dataflow analysis and does not verify third-party SDK logging.
+- `go test -run '^$' -bench '^BenchmarkPumpOffer$' -benchmem -cpu 1,4 -count 5 ./internal/observability/logging` measures synthetic producer-side offer cost for Low-filtered and Full-overflow paths. Report the Go version, hardware, concurrency and repeated range. It does not measure successful sink writes, service throughput or concurrent client capacity.
