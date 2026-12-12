@@ -79,6 +79,7 @@ type Chat struct {
 	sendHandler          http.Handler
 	worldHistory         http.Handler
 	worldHistoryHide     http.Handler
+	worldHistoryEdit     http.Handler
 	worldBookmark        http.Handler
 	worldBookmarkSummary http.Handler
 	realtime             *centrifuge.Adapter
@@ -125,6 +126,11 @@ func New(cfg Config) (*Chat, error) {
 	if err != nil {
 		return nil, err
 	}
+	worldHistoryEdit, err := buildWorldHistoryEdit(repo, verify, cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	var tradeService *trade.Service
 	var systemService *systemannouncement.Service
 	realtimeConfig := centrifuge.Config{
@@ -228,7 +234,7 @@ func New(cfg Config) (*Chat, error) {
 		defer cancel()
 		return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
 	}
-	chat := &Chat{sendHandler: handler, worldHistory: worldHistory, worldHistoryHide: worldHistoryHide, worldBookmark: worldBookmark, worldBookmarkSummary: worldBookmarkSummary, realtime: rt, dispatcher: d, trade: tradeService, worldDirect: worldDirect, system: systemService}
+	chat := &Chat{sendHandler: handler, worldHistory: worldHistory, worldHistoryHide: worldHistoryHide, worldHistoryEdit: worldHistoryEdit, worldBookmark: worldBookmark, worldBookmarkSummary: worldBookmarkSummary, realtime: rt, dispatcher: d, trade: tradeService, worldDirect: worldDirect, system: systemService}
 	chat.life.MarkReady()
 	return chat, nil
 }

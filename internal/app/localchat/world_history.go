@@ -21,6 +21,7 @@ type WorldHistoryConfig struct {
 	Bookmark     *memory.WorldBookmarkGrant
 	ViewerVerify func(context.Context, string) (Identity, error)
 	Hide         *memory.WorldHistoryHideGrant
+	Edit         *memory.WorldBookmarkGrant
 }
 
 func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (http.Handler, http.Handler, http.Handler, error) {

@@ -33,7 +33,9 @@ func testActualLocalSettledWorldHistoryHide(t *testing.T, commit bool) {
 	}
 	doc := fixtureWithAllRoles(t)
 	doc.Tenant, doc.World, doc.Channel = "test-tenant", "test-world", "test-chat"
-	doc.AllowWorldHistory, doc.AllowWorldBookmark, doc.AllowWorldHistoryHide = true, true, true
+	doc.AllowWorldHistory, doc.AllowWorldBookmark, doc.AllowWorldHistoryHide, doc.AllowWorldHistoryEdit = true, true, true, true
+	doc.SensitiveTerms = []byte(`["denied-edit"]`)
+	doc.MaxTextBytes = []byte(`48`)
 	if commit {
 		doc.WorldBookmarkOrder = []byte(`"commit"`)
 	}
@@ -80,6 +82,9 @@ func testActualLocalSettledWorldHistoryHide(t *testing.T, commit bool) {
 			t.Fatal("execute local hide request", err)
 		}
 		defer res.Body.Close()
+		if strings.Contains(path, "/history-edit") && res.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatal("edit projection omitted no-store")
+		}
 		bytes, err := io.ReadAll(io.LimitReader(res.Body, 4096))
 		if err != nil {
 			t.Fatal("read exact bounded response", err)
@@ -96,6 +101,63 @@ func testActualLocalSettledWorldHistoryHide(t *testing.T, commit bool) {
 			t.Fatal("hide failure disclosed body")
 		}
 		return got
+	}
+	const editPath = restPath + "/history-edit"
+	editQuery := editPath + "?messageId=" + url.QueryEscape(b)
+	editCmd := func(rev int, body string) string {
+		raw, err := json.Marshal(map[string]any{"messageId": b, "expectedRevision": rev, "body": body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	check(http.MethodGet, editQuery, author, "", http.StatusUnauthorized)
+	check(http.MethodPut, editPath, viewer, editCmd(0, "independent"), http.StatusUnauthorized)
+	check(http.MethodPut, strings.Replace(editPath, "test-world", "foreign", 1), author, editCmd(0, "independent"), http.StatusNotFound)
+	check(http.MethodGet, editQuery+"&messageId="+b, viewer, "", http.StatusBadRequest)
+	check(http.MethodGet, editPath+"?messageId=unknown", viewer, "", http.StatusNotFound)
+	settle := time.Now().Add(3 * time.Second)
+	for {
+		status, raw := request(http.MethodGet, editQuery, viewer, "")
+		if status == http.StatusOK {
+			if raw != `{"revision":0,"body":null}` {
+				t.Fatal("untouched edit leaked original")
+			}
+			break
+		}
+		if status != http.StatusNotFound || !time.Now().Before(settle) {
+			t.Fatalf("untouched settled lookup status %d", status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	check(http.MethodPut, editPath, author, editCmd(0, "denied-edit"), http.StatusForbidden)
+	check(http.MethodPut, editPath, author, editCmd(0, strings.Repeat("界", 17)), http.StatusForbidden)
+	for range 2 {
+		if raw := check(http.MethodPut, editPath, author, editCmd(0, "first correction"), http.StatusOK); raw != `{"revision":1}` {
+			t.Fatal("correction receipt changed")
+		}
+	}
+	check(http.MethodPut, editPath, author, editCmd(0, "changed retry"), http.StatusConflict)
+	if raw := check(http.MethodPut, editPath, author, editCmd(1, "second correction"), http.StatusOK); raw != `{"revision":2}` {
+		t.Fatal("second revision not committed")
+	}
+	check(http.MethodPut, editPath, author, editCmd(0, "first correction"), http.StatusConflict)
+	if raw := check(http.MethodGet, editQuery, viewer, "", http.StatusOK); raw != `{"revision":2,"body":"second correction"}` {
+		t.Fatal("reader's current revision missing")
+	}
+	operator := doc.WorldMute.OperatorBearer
+	mute := `{"targetId":"` + doc.Actor + `","durationSeconds":45,"expectedRevision":0}`
+	if status, _ := privacyRequest(t, origin, http.MethodPost, exactWorldMutePath, operator, "edit-mute", mute); status != http.StatusOK {
+		t.Fatalf("test mute failed: %d", status)
+	}
+	check(http.MethodPut, editPath, author, editCmd(2, "blocked by mute"), http.StatusForbidden)
+	if raw := check(http.MethodGet, editQuery, viewer, "", http.StatusOK); raw != `{"revision":2,"body":"second correction"}` {
+		t.Fatal("mute changed reader permission or caused a write")
+	}
+	unmute := `{"targetId":"` + doc.Actor + `","expectedRevision":1}`
+	unmutePath := strings.TrimSuffix(exactWorldMutePath, "mute") + "unmute"
+	if status, _ := privacyRequest(t, origin, http.MethodPost, unmutePath, operator, "edit-unmute", unmute); status != http.StatusOK {
+		t.Fatalf("test unmute failed: %d", status)
 	}
 	first := check(http.MethodGet, restPath+"?pageSize=1", viewer, "", http.StatusOK)
 	var page localWorldHistoryPage
@@ -168,6 +230,8 @@ func testActualLocalSettledWorldHistoryHide(t *testing.T, commit bool) {
 	if got := check(http.MethodPut, hidePath, author, cmd, http.StatusOK); got != `{"revision":1}` {
 		t.Fatal("exact hide repeat lost revision")
 	}
+	check(http.MethodGet, editQuery, viewer, "", http.StatusNotFound)
+	check(http.MethodPut, editPath, author, editCmd(1, "second correction"), http.StatusNotFound)
 	check(http.MethodPut, mark, viewer, `{"messageId":"`+b+`"}`, http.StatusNotFound)
 	if got := check(http.MethodPut, mark, viewer, `{"messageId":"`+a+`"}`, http.StatusOK); got != `{"bookmark":null}` {
 		t.Fatal("hidden existing bookmark rewound or was disclosed")
