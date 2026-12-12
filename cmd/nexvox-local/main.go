@@ -226,7 +226,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	var phase lifecycle.Lifecycle
 	var metrics observability.Recorder
-	probes, err := localops.New(listener, &phase, &metrics)
+	probes, err := localops.NewWithDiagnostics(listener, &phase, &metrics, diagnostics)
 	if err != nil || ctx.Err() != nil {
 		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
 		defer cancel()

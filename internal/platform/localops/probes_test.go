@@ -134,7 +134,7 @@ func TestMetricsOverActualTCPUseOnlyFixedSchema(t *testing.T) {
 	head := call(t, s, http.MethodHead, MetricsPath, nil)
 	if get.code != 200 || get.head.Get("Content-Type") != observability.ContentType ||
 		len(get.body) > maxMetricsBytes || !strings.HasSuffix(get.body, "\n") ||
-		strings.Contains(get.body, notMetric) || head.code != 200 || head.body != "" ||
+		strings.Contains(get.body, notMetric) || strings.Contains(get.body, "nexvox_diagnostic_") || head.code != 200 || head.body != "" ||
 		head.head.Get("Content-Length") != strconv.Itoa(len(get.body)) {
 		t.Fatalf("unbounded or untyped metrics response: status=%d bytes=%d", get.code, len(get.body))
 	}

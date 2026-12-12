@@ -58,6 +58,18 @@ A panic specifically inside the diagnostic writer's Write call is counted as a f
 
 诊断目的地的 Write 自身触发 panic 时，仅统计固定的输出故障，不回显或重试；后续排队日志仍可处理。已经写出的部分数据无法撤回，阻塞写入无法强行结束；业务层 panic 不在捕获范围内。
 
+The existing private loopback `/metrics` endpoint in `nexvox-local` exposes
+three fixed diagnostic counter families from the same pump. Filtering by
+verbosity is intentional (`nexvox_diagnostic_filtered_total`). Events discarded
+before a sink write attempt use fixed reasons (`nexvox_diagnostic_discards_total`:
+`overflow`, `closed`, `invalid`, `shutdown`). Unsuccessful write attempts use
+`nexvox_diagnostic_sink_failures_total`; a short or panicking writer may have
+emitted partial bytes. The counters are process-local snapshots, not a single
+atomic view across series. There is no final scrape guarantee after the listener
+stops and no new listener, readiness dependency or log setting.
+
+本地私有 `/metrics` 从同一个日志泵读取固定计数，分别表示按档位主动过滤、尝试写入前丢弃和写入失败。写入失败可能已经产生部分输出。不同计数不会作为一个原子快照，监听关闭后不保证还能读取最终结果。
+
 ## Rollout and evidence
 
 - **Development and CI:** Use Low by default; temporarily raise one local process for bounded synthetic debugging. Test nested level matrix and concurrent switching, line size and ASCII schema, no sensitive data under errors, invalid startup without echo, and unchanged machine stdout/probe responses.
