@@ -11,3 +11,17 @@ NEXVOX_VALKEY_SERVER=/absolute/path/to/valkey-server go test -mod=readonly -race
 ```
 
 The optional test launches its own authenticated standalone process with synthetic credentials and persistence disabled at an ephemeral loopback address, starts two Centrifuge nodes, and verifies fanout, shared presence, bounded history, reconnect recovery, and explicit errors after stopping the broker. It does not prove TLS interoperability, managed IAM, Valkey Cluster slots/sharded Pub/Sub, primary failover, large-scale behavior, or integration with the shared application composition root.
+
+## Owned TLS cluster evidence
+
+The opt-in `NEXVOX_VALKEY_TLS_CLUSTER_SERVER` must point to the exact
+`valkey-server` member of the already pinned Valkey 9.2.2 archive.
+The fixture verifies the executable digest before starting three private
+literal-IPv4 loopback primaries; it uses its own short-lived mTLS identity.
+It checks that all slots are covered by the three known primaries, and that
+two NexVox application nodes deliver qualified WebSocket publications across
+three independently witnessed primary-owned shard routes. Untrusted roots,
+missing client identity and plaintext are rejected. This is an owned fixture,
+not hard egress isolation, failover, production activation or capacity proof.
+
+可选的 TLS 集群测试使用已校验的 Valkey 9.2.2 本地二进制、三个仅回环的主节点和临时双向 TLS。它验证实际分片路由和双节点投递，不代表生产部署、故障转移或容量验收。
