@@ -366,3 +366,37 @@ func TestDispatchContextCurrentUsesEffectivePublishDeadline(t *testing.T) {
 		t.Fatal("with an open parent the requested deadline governs")
 	}
 }
+
+// deadlineWithoutSignal holds its deadline while modeling a timer not yet signalled.
+// deadlineWithoutSignal 模拟截止时间已到但计时器尚未发出取消信号。
+type deadlineWithoutSignal struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c deadlineWithoutSignal) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestRunOnceDoesNotClaimAfterUnsignalledEffectiveDeadline(t *testing.T) {
+	store, _, cfg, _ := fixture(t, 1, 2)
+	var claims int
+	f := fakeOutbox{
+		Repository: store,
+		claim: func(context.Context, channel.TenantID, string, int, time.Duration) ([]memory.Claim, error) {
+			claims++
+			return nil, nil
+		},
+	}
+	d := mustNew(t, f, publishFunc(func(context.Context, channel.WorldChannelKey, []byte) error {
+		t.Error("empty outbox must not publish")
+		return nil
+	}), cfg)
+	expired := deadlineWithoutSignal{Context: t.Context(), deadline: time.Now().Add(-time.Second)}
+	stats, err := d.RunOnce(expired)
+	if !errors.Is(err, ErrClaim) || stats != (Stats{}) || claims != 0 {
+		t.Fatalf("expired request reached claim: calls=%d, stats=%+v, err=%v", claims, stats, err)
+	}
+	stats, err = d.RunOnce(t.Context())
+	if err != nil || stats != (Stats{}) || claims != 1 {
+		t.Fatalf("current request did not claim once: calls=%d, stats=%+v, err=%v", claims, stats, err)
+	}
+}

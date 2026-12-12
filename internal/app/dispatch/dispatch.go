@@ -107,10 +107,14 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (Stats, error) {
 			return stats, errors.Join(problems, err)
 		}
 		claimCtx, cancel := context.WithTimeout(ctx, d.config.PublishTimeout)
+		if !dispatchContextCurrent(claimCtx, time.Now()) {
+			cancel()
+			return stats, errors.Join(problems, ErrClaim, ctx.Err())
+		}
 		batch, err := d.outbox.ClaimDue(claimCtx, d.config.Tenant, d.config.WorkerID, 1, d.config.Lease)
-		claimErr := claimCtx.Err()
+		claimCurrent := dispatchContextCurrent(claimCtx, time.Now())
 		cancel()
-		if err != nil || claimErr != nil || len(batch) > 1 {
+		if err != nil || !claimCurrent || len(batch) > 1 {
 			return stats, errors.Join(problems, ErrClaim, ctx.Err())
 		}
 		if len(batch) == 0 {
