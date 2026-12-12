@@ -23,11 +23,11 @@ type systemFixtureJSON struct {
 }
 
 type systemFixture struct {
-	digest    [sha256.Size]byte
-	writer    string
-	allowView bool
-	quota     int
-	route     channel.RoutingKey
+	digest     [sha256.Size]byte
+	writer     string
+	allowView  bool
+	quota      int
+	definition channel.ChannelDefinition
 }
 
 func loadSystemFixture(doc fixtureJSON, world channel.WorldChannelKey) (*systemFixture, error) {
@@ -39,10 +39,11 @@ func loadSystemFixture(doc fixtureJSON, world channel.WorldChannelKey) (*systemF
 	_, parseErr := message.ParseID(x.WriterID)
 	scope, scoped := channel.NewWorldScope(world.Tenant(), world.World())
 	route, routed := channel.NewRoutingKey(channel.KindSystem, scope, world.Channel())
-	if !valid || parseErr != nil || !scoped || !routed || x.Quota < 1 || x.Quota > 1000 {
+	definition, defined := channel.NewChannelDefinition(route, 1, channel.ChannelActive)
+	if !valid || parseErr != nil || !scoped || !routed || !defined || x.Quota < 1 || x.Quota > 1000 {
 		return nil, errFixture
 	}
-	return &systemFixture{digest, x.WriterID, x.AllowView, x.Quota, route}, nil
+	return &systemFixture{digest, x.WriterID, x.AllowView, x.Quota, definition}, nil
 }
 
 func (f fixture) configureSystem(cfg *localchat.Config) {
@@ -55,7 +56,7 @@ func (f fixture) configureSystem(cfg *localchat.Config) {
 		viewer = f.actor.Subject
 	}
 	cfg.System = &systemannouncement.Config{
-		Route: s.route, SenderID: s.writer, ViewerAccount: viewer,
+		Definition: s.definition, SenderID: s.writer, ViewerAccount: viewer,
 		PublicationsPerWindow: s.quota, Window: time.Minute, Timeout: cfg.Send.Timeout,
 		Now: cfg.Send.Now, NewID: cfg.Send.NewID,
 		CheckContent: func(ctx context.Context, _ systemannouncement.Writer, _ channel.RoutingKey, body string) error {
@@ -83,11 +84,11 @@ func (h systemHTTP) Authenticate(ctx context.Context, raw string) (httpapi.Actor
 		subtle.ConstantTimeCompare(digest[:], h.fixture.digest[:]) != 1 {
 		return httpapi.Actor{}, httpapi.ErrUnauthenticated
 	}
-	return httpapi.Actor{Tenant: h.fixture.route.Scope().Tenant(), Subject: h.fixture.writer}, nil
+	return httpapi.Actor{Tenant: h.fixture.definition.Key().Scope().Tenant(), Subject: h.fixture.writer}, nil
 }
 
 func (h systemHTTP) AnnounceSystem(ctx context.Context, a httpapi.Actor, route channel.RoutingKey, body string) (message.ID, time.Duration, error) {
-	if route != h.fixture.route || a.Tenant != route.Scope().Tenant() {
+	if route != h.fixture.definition.Key() || a.Tenant != route.Scope().Tenant() {
 		return message.ID{}, 0, httpapi.ErrNotFound
 	}
 	id, err := h.owner.Announce(ctx, systemannouncement.Writer{Scope: route.Scope(), SenderID: a.Subject, ExpiresAt: h.expires}, route, body)

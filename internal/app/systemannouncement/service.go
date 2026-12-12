@@ -49,7 +49,7 @@ type Publisher interface {
 // Config binds one independent service identity and one explicit viewer to an exact route.
 // Config 将独立的服务身份和显式的观看者绑定到确切路由。
 type Config struct {
-	Route                 channel.RoutingKey
+	Definition            channel.ChannelDefinition
 	SenderID              string
 	ViewerAccount         string
 	PublicationsPerWindow int
@@ -69,10 +69,23 @@ type Service struct {
 	used             int
 }
 
+// ConfiguredRoute returns only the valid active System route selected at bootstrap.
+// It does not grant subscription or publication.
+// ConfiguredRoute 仅返回启动时选定、有效且活跃的系统路由；不授予订阅或发布权限。
+func (cfg Config) ConfiguredRoute() (channel.RoutingKey, bool) {
+	key := cfg.Definition.Key()
+	if !key.Valid() || key.Kind() != channel.KindSystem || cfg.Definition.Revision() == 0 ||
+		cfg.Definition.Lifecycle() != channel.ChannelActive {
+		return channel.RoutingKey{}, false
+	}
+	return key, true
+}
+
 // New constructs an exact local authority without starting background work.
 // New 构建确切的本地权限边界，不启动后台任务。
 func New(cfg Config, publisher Publisher) (*Service, error) {
-	if !cfg.Route.Valid() || cfg.Route.Kind() != channel.KindSystem || !validID(cfg.SenderID) ||
+	_, defined := cfg.ConfiguredRoute()
+	if !defined || !validID(cfg.SenderID) ||
 		(cfg.ViewerAccount != "" && !validID(cfg.ViewerAccount)) || cfg.SenderID == cfg.ViewerAccount || cfg.PublicationsPerWindow <= 0 ||
 		cfg.PublicationsPerWindow > 1000 || cfg.Window < time.Millisecond || cfg.Window > time.Hour ||
 		cfg.Timeout <= 0 || cfg.Timeout > 5*time.Second || cfg.Now == nil || cfg.NewID == nil ||
@@ -111,7 +124,7 @@ func (s *Service) admit(ctx context.Context, actor Writer, route channel.Routing
 	if err != nil || now.Before(encodedAt) {
 		return time.Time{}, ErrUnavailable
 	}
-	if route != s.cfg.Route || actor.Scope != route.Scope() || actor.SenderID != s.cfg.SenderID || !actor.ExpiresAt.After(now) {
+	if route != s.cfg.Definition.Key() || actor.Scope != route.Scope() || actor.SenderID != s.cfg.SenderID || !actor.ExpiresAt.After(now) {
 		return time.Time{}, ErrDenied
 	}
 	if !encodedAt.IsZero() {
@@ -140,7 +153,7 @@ func (s *Service) AuthorizeSubscribe(ctx context.Context, viewer Viewer, route c
 	if err != nil {
 		return err
 	}
-	if route != s.cfg.Route || viewer.Scope != route.Scope() || s.cfg.ViewerAccount == "" || viewer.Account != s.cfg.ViewerAccount || !viewer.ExpiresAt.After(now) {
+	if route != s.cfg.Definition.Key() || viewer.Scope != route.Scope() || s.cfg.ViewerAccount == "" || viewer.Account != s.cfg.ViewerAccount || !viewer.ExpiresAt.After(now) {
 		return ErrDenied
 	}
 	return nil
