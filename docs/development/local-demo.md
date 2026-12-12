@@ -148,3 +148,29 @@ Trade quota and subject authorization are separate from the legacy World
 path. Archive stops fresh authorization, not work already admitted or a
 socket already subscribed. This fixture does not exercise production
 governance, shared definition storage, DynamoDB, Valkey or managed credentials.
+
+### Optional Alliance membership admission
+
+An owner-only fixture can also configure one initially empty Alliance group
+through its `alliance` object: `writerBearer` (a distinct synthetic credential),
+`serverId`, positive `writerEpoch`, `groupId`, and the player's trusted
+`characterId`. The configured player must also have `allowSubscribe`. The
+World/Trade/Alliance routes can share a display alias without sharing authority.
+The writer is never derived from a player token or the Trade manager.
+
+The game writer posts to
+`/v1/tenants/{tenantId}/worlds/{worldId}/alliance-channels/{channelId}/membership`
+with `commandId`, `definitionRevision` (1 for this fixture),
+`expectedMembershipRevision` (initially 0), and an array of
+`{characterId,present}` changes. Writer identity, group and epoch do not come
+from the request body. Matching replay returns the original revision; changed
+payload or stale revision is rejected. New player subscriptions use
+`v1:al:<tenant>:<world>:<channel>` and read the current scoped membership.
+Removal denies fresh subscriptions; it does not recall an existing socket.
+The fixture has bounded current membership and command history; reaching a
+capacity limit with a valid current mutation stops fresh Alliance admission
+rather than losing a receipt or silently ignoring removal.
+
+This is a single-process local authority only. No Alliance publish, history,
+presence or recovery path is enabled, and no production identity or shared
+membership store is implied.

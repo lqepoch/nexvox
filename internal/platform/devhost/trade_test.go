@@ -55,13 +55,13 @@ func TestActualNexVoxTradeClassA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build formal command: %v\n%s", err, output)
 	}
-	disabled, stopDisabled := liveTradeCommand(t, binary, file)
+	disabled, stopDisabled := liveLocalCommand(t, binary, file)
 	if status, _, _ := tradePost(t, disabled, tradeBase+"/broadcasts", player, `{"body":"not configured"}`, false); status != http.StatusNotFound {
 		t.Fatalf("Trade was mounted without an explicit fixture: %d", status)
 	}
 	stopDisabled()
 
-	origin, stop := liveTradeCommand(t, binary, enabled)
+	origin, stop := liveLocalCommand(t, binary, enabled)
 	defer stop()
 	world := tradeDial(t, origin, player)
 	fresh := tradeDial(t, origin, player)
@@ -151,7 +151,7 @@ func tradePost(t *testing.T, origin, path, token, body string, keyed bool) (int,
 	return resp.StatusCode, out, resp.Header
 }
 
-func liveTradeCommand(t *testing.T, executable, file string) (string, func()) {
+func liveLocalCommand(t *testing.T, executable, file string) (string, func()) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), executable, "--mode", "local", "--fixture", file)
 	ready := &stdoutCapture{ready: make(chan string, 1)}

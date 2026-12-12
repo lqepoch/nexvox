@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"net/http"
 	"strings"
@@ -35,16 +34,15 @@ func loadTradeFixture(doc fixtureJSON, world channel.WorldChannelKey) (*tradeFix
 	if in == nil {
 		return nil, nil
 	}
-	suffix, prefixed := strings.CutPrefix(in.ManagerBearer, syntheticTag)
-	decoded, tokenErr := base64.RawURLEncoding.Strict().DecodeString(suffix)
+	digest, valid := localCredentialDigest(in.ManagerBearer)
 	_, actorErr := message.ParseID(in.ManagerActor)
 	scope, scoped := channel.NewWorldScope(world.Tenant(), world.World())
 	key, keyed := channel.NewRoutingKey(channel.KindTrade, scope, world.Channel())
-	if !prefixed || len(suffix) != 43 || tokenErr != nil || len(decoded) != 32 || strings.ContainsAny(suffix, "\r\n") ||
+	if !valid ||
 		in.ManagerBearer == doc.Bearer || actorErr != nil || in.ManagerActor == doc.Actor || !scoped || !keyed || in.Quota < 1 || in.Quota > 1000 {
 		return nil, errFixture
 	}
-	return &tradeFixture{sha256.Sum256([]byte(in.ManagerBearer)), in.ManagerActor, key, in.Quota}, nil
+	return &tradeFixture{digest, in.ManagerActor, key, in.Quota}, nil
 }
 
 func (f fixture) configureTrade(cfg *localchat.Config) {
