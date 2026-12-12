@@ -186,6 +186,57 @@ func TestCanceledAppendIsUnconfirmed(t *testing.T) {
 	}
 }
 
+func TestSendWithholdsResultAfterAuthorityExpiresOrRegresses(t *testing.T) {
+	initial := time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC)
+	expires := initial.Add(time.Second)
+	for _, tc := range []struct {
+		name      string
+		finished  time.Time
+		appendErr error
+		wantErr   error
+	}{
+		{"timely receipt", expires.Add(-time.Nanosecond), nil, nil},
+		{"timely conflict", expires.Add(-time.Nanosecond), ErrConflict, ErrConflict},
+		{"receipt at expiry", expires, nil, ErrUnconfirmed},
+		{"conflict at expiry", expires, ErrConflict, ErrUnconfirmed},
+		{"receipt after expiry", expires.Add(time.Nanosecond), nil, ErrUnconfirmed},
+		{"clock regressed", initial.Add(-time.Nanosecond), nil, ErrUnconfirmed},
+		{"clock unavailable", time.Time{}, ErrConflict, ErrUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := initial
+			req := request(t, "tenant", "alice", "bob")
+			fence, msg := id(t, "fence"), id(t, "accepted")
+			var committed Receipt
+			calls := 0
+			svc, err := New(policy(func(_ context.Context, scope Scope) (Grant, error) {
+				return Grant{scope, true, initial, expires, fence}, nil
+			}), appendFunc(func(_ context.Context, record Record) (Receipt, error) {
+				calls++
+				if tc.appendErr == nil {
+					committed = Receipt{record.Key, record.ContentHash, msg}
+				}
+				now = tc.finished
+				return committed, tc.appendErr
+			}), func() time.Time { return now }, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := svc.Send(context.Background(), req)
+			want := Receipt{}
+			if tc.wantErr == nil {
+				want = committed
+			}
+			if err != tc.wantErr || got != want || calls != 1 {
+				t.Fatalf("sent receipt=%t, error=%v, append calls=%d", got != (Receipt{}), err, calls)
+			}
+			if tc.appendErr == nil && committed.ID != msg {
+				t.Fatal("fixture did not preserve the committed receipt")
+			}
+		})
+	}
+}
+
 func FuzzDigestFraming(f *testing.F) {
 	f.Add("ab", "c")
 	f.Add("", "中国")
