@@ -57,6 +57,10 @@ type protectedWireReadCounts struct {
 	invalidRequest atomic.Bool
 	withholdWrite  atomic.Bool
 	holdOwnerRead  atomic.Bool
+	holdSealed     atomic.Bool
+	sealedHeld     chan struct{}
+	sealedRelease  chan struct{}
+	sealedExit     chan struct{}
 	ownerRead      chan struct{}
 	ownerCanceled  chan error
 	confirmedWrite atomic.Bool
@@ -135,6 +139,13 @@ func (b *protectedWireReadCounts) TransactGetItems(ctx context.Context, input *d
 		}
 	}
 	out, err := b.protectedWriteBarrier.TransactGetItems(ctx, input, opts...)
+	if err == nil && out != nil && len(opts) != 0 && b.holdSealed.CompareAndSwap(true, false) {
+		// Hold the completed official read without honoring cancellation, under test control.
+		// 由测试控制暂缓已完成的官方读取，故意不响应取消。
+		close(b.sealedHeld)
+		<-b.sealedRelease
+		close(b.sealedExit)
+	}
 	if err == nil && out != nil && b.delayNext.CompareAndSwap(true, false) {
 		// The owned real read completed, but this response arrives after the
 		// authorization budget. No canceled response may become a grant.
@@ -155,14 +166,24 @@ func TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions(t *testing.T) {
 	}
 	for _, codec := range codecs {
 		t.Run(codec.name, func(t *testing.T) {
-			testProtectedWorldWire(t, codec)
+			testProtectedWorldWire(t, codec, false)
 		})
 	}
+	t.Run("centrifuge-json-drain-timeout", func(t *testing.T) {
+		testProtectedWorldWire(t, codecs[0], true)
+	})
 }
 
-func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
+func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeout bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	holdSealed := codec.kind == websocket.TextMessage
+	drain, testBudget := 2*time.Second, 8*time.Second
+	if expectDrainTimeout {
+		drain = 500 * time.Millisecond
+	} else if holdSealed {
+		drain, testBudget = 13*time.Second, 19*time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), testBudget)
 	defer cancel()
 	client, closeTransport, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
 	if err != nil {
@@ -223,7 +244,10 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 		},
 	}
 	wireReads := &protectedWireReadCounts{protectedWriteBarrier: barrier,
-		ownerRead: make(chan struct{}), ownerCanceled: make(chan error, 1)}
+		ownerRead: make(chan struct{}), ownerCanceled: make(chan error, 1),
+		sealedHeld: make(chan struct{}), sealedRelease: make(chan struct{}), sealedExit: make(chan struct{})}
+	releaseSealed := sync.OnceFunc(func() { close(wireReads.sealedRelease) })
+	defer releaseSealed()
 	authority, err := NewSessionAuthority(table, wireReads)
 	if err != nil {
 		t.Fatal(err)
@@ -269,14 +293,14 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 			return nil
 		},
 		Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
-		Write: 3 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
+		Write: 3 * time.Second, Idle: 3 * time.Second, Drain: drain,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		stopHost()
-		if err := host.Wait(); err != nil {
+		if err := host.Wait(); err != nil && !(expectDrainTimeout && errors.Is(err, context.DeadlineExceeded)) {
 			t.Error(err)
 		}
 	})
@@ -472,6 +496,22 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 	if err != nil || verified == nil || getString(verified.Item, "schema") != issuedSchema {
 		t.Fatal("late response did not retain the exact committed owned session row")
 	}
+	if holdSealed {
+		wireReads.holdSealed.Store(true)
+		route, err := adapter.WorldTopic(next)
+		if err != nil {
+			t.Fatal("encode protected shutdown route")
+		}
+		body, err := codec.encoder.Encode(&protocol.Command{Id: 8, Subscribe: &protocol.SubscribeRequest{Channel: route}})
+		if err != nil || conn.WriteMessage(codec.kind, body) != nil {
+			t.Fatal("submit protected shutdown revalidation")
+		}
+		select {
+		case <-wireReads.sealedHeld:
+		case <-time.After(time.Second):
+			t.Fatal("did not hold the official sealed revalidation result")
+		}
+	}
 	wireReads.holdOwnerRead.Store(true)
 	go func() {
 		select {
@@ -500,7 +540,53 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 	if readErr == nil || errors.As(readErr, &timeout) && timeout.Timeout() {
 		t.Fatal("upgraded connection did not close during bounded shutdown")
 	}
-	if err := host.Wait(); err != nil {
+	if expectDrainTimeout {
+		if err := host.Wait(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("held provider did not produce bounded drain error: %v", err)
+		}
+		select {
+		case <-wireReads.sealedExit:
+			t.Fatal("timeout was mistaken for confirmed provider exit")
+		default:
+		}
+		releaseSealed()
+		select {
+		case <-wireReads.sealedExit:
+		case <-ctx.Done():
+			t.Fatal("official provider did not exit after controlled release")
+		}
+		return
+	}
+	if holdSealed {
+		raw := conn.UnderlyingConn()
+		if err := raw.SetReadDeadline(time.Now().Add(7 * time.Second)); err != nil {
+			t.Fatal("set physical transport close deadline")
+		}
+		var scratch [1]byte
+		if n, err := raw.Read(scratch[:]); n != 0 || err == nil || errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatal("upstream WebSocket transport did not close before provider release")
+		}
+		waited := make(chan error, 1)
+		go func() { waited <- host.Wait() }()
+		select {
+		case <-wireReads.sealedExit:
+			t.Fatal("protected revalidation escaped its test owner")
+		case err := <-waited:
+			t.Fatalf("host Wait returned with sealed revalidation still held after transport close: %v", err)
+		// After observed socket closure, exceed pinned Centrifuge's independent
+		// five-second subscribe cleanup wait without exceeding the fixture drain.
+		// 在确认套接字关闭后，等待超过锁定版本 Centrifuge 独立的五秒订阅清理时限，
+		// 但不超过测试夹具的排空时限。
+		case <-time.After(6 * time.Second):
+		}
+		releaseSealed()
+		if err := <-waited; err != nil {
+			t.Fatal("shared protected runtime did not drain after sealed revalidation release", err)
+		}
+		if policyCalls.Load() != 1 {
+			t.Fatal("late sealed revalidation reached policy after draining")
+		}
+	} else if err := host.Wait(); err != nil {
 		t.Fatal("shared protected runtime did not drain", err)
 	}
 

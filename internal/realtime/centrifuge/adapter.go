@@ -66,6 +66,9 @@ type DiagnosticRecorder interface {
 // It cannot be combined with legacy credentials or typed route policies.
 // 不能与旧凭据或类型化路由策略混用。
 type ProtectedWorldConfig struct {
+	// Admit leases the serving owner through protected synchronous authorization.
+	// Admit 为受保护的同步授权持有服务所有者租约。
+	Admit func() (owner context.Context, complete func(), accepted bool)
 	// Bind must verify the supplied bearer, never reuse another connection's reference.
 	// Bind 必须校验输入凭据，绝不复用另一连接的引用。
 	Bind      func(context.Context, string) (identity.SessionReference, error)
@@ -146,7 +149,7 @@ func New(cfg Config) (*Adapter, error) {
 	var protected ProtectedWorldConfig
 	if cfg.ProtectedWorld != nil {
 		protected = *cfg.ProtectedWorld
-		if protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
+		if protected.Admit == nil || protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
 			cfg.AuthorizeSubscribe != nil || hasTypedSubscribe(&cfg) || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
@@ -179,11 +182,21 @@ func New(cfg Config) (*Adapter, error) {
 			recordAdmission(cfg.Diagnostics, false)
 			return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
 		}
+		var owner context.Context
+		if protected.Bind != nil {
+			var complete func()
+			owner, complete = protected.acquire()
+			if owner == nil {
+				recordAdmission(cfg.Diagnostics, false)
+				return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
+			}
+			defer complete()
+		}
 		verifyCtx, cancel := context.WithTimeout(ctx, policyTimeout)
 		defer cancel()
 		connected, err := authenticateConnection(verifyCtx, cfg.Authenticate, protected, event.Token)
 		subject := connected.subject
-		if err != nil || verifyCtx.Err() != nil || !validSubject(subject, time.Now()) {
+		if err != nil || owner != nil && owner.Err() != nil || verifyCtx.Err() != nil || !validSubject(subject, time.Now()) {
 			recordAdmission(cfg.Diagnostics, false)
 			return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
 		}
@@ -218,12 +231,21 @@ func New(cfg Config) (*Adapter, error) {
 			policyCtx, cancel := context.WithTimeout(client.Context(), policyTimeout)
 			defer cancel()
 			var err error
+			var owner context.Context
 			if protected.Bind != nil {
-				err = authorizeProtectedWorld(policyCtx, protected, connected.reference, event)
+				var complete func()
+				owner, complete = protected.acquire()
+				if owner == nil {
+					recordAdmission(cfg.Diagnostics, false)
+					reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
+					return
+				}
+				defer complete()
+				err = authorizeProtectedWorld(policyCtx, owner, protected, connected.reference, event)
 			} else {
 				err = authorizeStream(policyCtx, cfg, subject, event)
 			}
-			if err != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
+			if err != nil || owner != nil && owner.Err() != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
 				recordAdmission(cfg.Diagnostics, false)
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
 				return
@@ -318,6 +340,18 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.handler.ServeHTTP(w, r)
 }
 
+func (protected ProtectedWorldConfig) acquire() (context.Context, func()) {
+	owner, complete, accepted := protected.Admit()
+	if !accepted || complete == nil {
+		return nil, nil
+	}
+	if owner == nil || owner.Err() != nil {
+		complete()
+		return nil, nil
+	}
+	return owner, complete
+}
+
 func authenticateConnection(ctx context.Context, legacy Authenticate, protected ProtectedWorldConfig, raw string) (connectionSubject, error) {
 	if protected.Bind == nil {
 		subject, err := legacy(ctx, raw)
@@ -333,7 +367,7 @@ func authenticateConnection(ctx context.Context, legacy Authenticate, protected 
 		UserID: active.Actor.Character.String(), ExpiresAt: active.ExpiresAt}}, nil
 }
 
-func authorizeProtectedWorld(ctx context.Context, protected ProtectedWorldConfig, ref identity.SessionReference, e upstream.SubscribeEvent) error {
+func authorizeProtectedWorld(ctx, owner context.Context, protected ProtectedWorldConfig, ref identity.SessionReference, e upstream.SubscribeEvent) error {
 	if e.Type != upstream.SubscriptionTypeStream || e.Positioned || e.Recoverable || e.JoinLeave {
 		return upstream.ErrorPermissionDenied
 	}
@@ -343,7 +377,7 @@ func authorizeProtectedWorld(ctx context.Context, protected ProtectedWorldConfig
 		return upstream.ErrorPermissionDenied
 	}
 	active, err := ref.Revalidate(ctx)
-	if err != nil || protected.Authorize(ctx, active.Actor, key) != nil {
+	if err != nil || owner.Err() != nil || protected.Authorize(ctx, active.Actor, key) != nil {
 		return upstream.ErrorPermissionDenied
 	}
 	deadline, bounded := ctx.Deadline()

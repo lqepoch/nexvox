@@ -388,14 +388,49 @@ func checkPush(t *testing.T, conn *fixtureConn, topic, data string) {
 	}
 }
 
+func TestProtectedAdmissionRejectsIncompleteOrCanceledOwner(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name        string
+		owner       context.Context
+		release     bool
+		accepted    bool
+		wantRelease int
+	}{
+		{"closed", t.Context(), false, false, 0},
+		{"no release", t.Context(), false, true, 0},
+		{"no owner", nil, true, true, 1},
+		{"canceled owner", canceled, true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			releases := 0
+			var complete func()
+			if tc.release {
+				complete = func() { releases++ }
+			}
+			cfg := ProtectedWorldConfig{Admit: func() (context.Context, func(), bool) {
+				return tc.owner, complete, tc.accepted
+			}}
+			owner, release := cfg.acquire()
+			if owner != nil || release != nil || releases != tc.wantRelease {
+				t.Fatal("malformed protected admission did not fail closed")
+			}
+		})
+	}
+}
+
 func TestProtectedWorldHasNoLegacyOrUnsealedFallback(t *testing.T) {
 	bind := func(context.Context, string) (identity.SessionReference, error) {
 		return identity.SessionReference{}, nil
 	}
 	policy := func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error { return nil }
-	guard := &ProtectedWorldConfig{Bind: bind, Authorize: policy}
+	guard := &ProtectedWorldConfig{Bind: bind, Authorize: policy, Admit: func() (context.Context, func(), bool) {
+		return context.Background(), func() {}, true
+	}}
 	for _, cfg := range []Config{
 		{ProtectedWorld: &ProtectedWorldConfig{Bind: bind}},
+		{ProtectedWorld: &ProtectedWorldConfig{Bind: bind, Authorize: policy}},
 		{ProtectedWorld: &ProtectedWorldConfig{Authorize: policy}},
 		{ProtectedWorld: guard, Authenticate: trustedFixture},
 		{ProtectedWorld: guard, AttachBroker: func(*upstream.Node) (func(), error) { return func() {}, nil }},
