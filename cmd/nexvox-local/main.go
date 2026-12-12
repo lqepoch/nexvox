@@ -32,6 +32,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
 	"github.com/lqepoch/nexvox/internal/observability"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 	"github.com/lqepoch/nexvox/internal/platform/localops"
 	"github.com/lqepoch/nexvox/internal/service/authorization"
@@ -72,10 +73,9 @@ type fixture struct {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx, os.Args[1:], os.Stdout)
+	err := runCommand(ctx, os.Args[1:], os.Stdout, os.Stderr, os.LookupEnv)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -197,7 +197,7 @@ func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
 	}
 }
 
-func run(ctx context.Context, args []string, output io.Writer) error {
+func run(ctx context.Context, args []string, output io.Writer, diagnostics *logging.Pump) error {
 	bind, fixturePath, err := input(args)
 	if err != nil {
 		return err
@@ -259,6 +259,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if _, err := fmt.Fprintln(output, "http://"+address); err != nil {
 		failed = true
 	} else {
+		diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})
 		select {
 		case <-ctx.Done():
 		case err := <-served:
@@ -271,6 +272,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	}
 	phaseDone := phase.BeginDrain()
 	stopPoll()
+	diagnostics.TryLog(logging.Event{Module: logging.Operations, Code: logging.StateTransition})
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
 	defer cancel()
 	// Stop accepting HTTP and drain the application in parallel under one deadline.
@@ -311,6 +313,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if failed {
 		return errRuntime
 	}
+	diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStopped})
 	return nil
 }
 

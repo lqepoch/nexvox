@@ -1,3 +1,48 @@
 # Observability and operating signals
 
-Use low-cardinality Prometheus counters/histograms, OTel message path spans sampled without payload, structured logs and CloudWatch exporting where approved. Track connections, auth denial by coarse reason, accepted/persisted/published/delivered/read separately, queue pressure, outbox backlog age, reconnect/recovery misses, invalidation age and adapter failures. Trace by opaque correlation and avoid identity/token/message labels. Define separate synthetic probes for socket reachability and end-to-end authorized message delivery. Report latency distributions, not only averages.
+Diagnostics explain how the process is working; metrics measure fixed outcomes; audit proves specified privileged actions. Their controls, failure policies, and retention are separate. This document defines the integration contract; the presence of a logger package or a local test is not evidence that all modules or a production collector are wired.
+
+诊断日志解释运行状态，指标统计固定结果，审计证明指定特权操作。三者的控制、故障策略和保留周期独立。本文定义接入契约；日志包存在或本地测试通过，不代表所有模块或生产采集器已接入。
+
+## One diagnostic setting per process
+
+Use one process-owned logger, shared by all components. The only verbosity levels are **Off**, **Low** (default), **Medium**, **High**, and **Full**. Each level adds to the previous level; event severity is a separate fixed classification, not a second verbosity filter.
+
+| Level | Additional eligible diagnostics |
+| --- | --- |
+| Off | None, including lifecycle diagnostics. |
+| Low | Essential startup, shutdown and dependency health. |
+| Medium | Coarse request declines and work outcomes. |
+| High | Retry decisions, state transitions and policy outcomes. |
+| Full | All registered boundary diagnostics, including safe step observations. |
+
+Full does not waive sampling, capacity limits or redaction. “Across the codebase” means coverage at meaningful boundaries: startup/readiness/drain, identity/session/admission, membership and channel policy, REST/gRPC/WebSocket, message and moderation workflows, storage/outbox, broker and recovery. It does not mean every code line, frame, heartbeat, user, recipient, retry or payload. Prefer a single owning layer per event; do not record the same failure once at each layer.
+
+The shared logger's atomic `SetLevel` affects future calls using that instance. An event already admitted or a write already started may complete; it is not retroactive erasure or synchronization across processes. No per-module setting, public control endpoint or remote override is part of this contract. The local CLI `cmd/nexvox-local` reads `NEXVOX_LOG_LEVEL` at startup: absent means Low; an explicitly invalid value fails before serving, with a fixed English error and no input echo. Diagnostics go to stderr; the successful stdout handshake stays one protocol line. This is startup configuration only, not hot reload or proof of wiring in other runtimes. Invalid runtime updates leave the previous level unchanged.
+
+每个进程共享一个原子级别；改动只影响后续调用，不能撤回已准入的日志，也不会跨进程同步。本地命令启动时读取 `NEXVOX_LOG_LEVEL`，未配置默认 Low，无效值拒绝启动且不回显；诊断输出走 stderr，启动握手仍只占 stdout 一行。其他运行入口尚不由此证明已接入。Full 指注册边界的最大覆盖范围，仍受采样、容量及脱敏约束。
+
+## Records and privacy
+
+Emit one structured JSON object per line. Keys and symbolic values are fixed English ASCII; translate explanatory documentation or comments, not emitted records. Use the typed registry (`time`, `component`, `severity`, `event`, and optional `reason`), with a UTC timestamp and a coarse registered reason in place of any raw error. The core bounds each line at 256 bytes including its newline. Never attach arbitrary data/maps, unreviewed dependency log entries, raw errors or stack traces, URLs/query strings/headers, IPs, credentials, tokens/cookies, user/tenant/channel identifiers, cursors, or message bodies. This applies even in Full, for fixture data, and on failure paths.
+
+Diagnostics may use an explicitly owned stderr or a dedicated collector, not machine stdout. Preserve the local host endpoint stdout, harness JSON reports, split-worker JSON stage protocol and the existing private probe response formats. Do not copy command output or redirect a probe into logs. Escaping alone is not redaction: prefer fields that cannot represent confidential values.
+
+运行记录采用固定英文 ASCII JSON 字段和值，不记录原始错误、凭据、身份标识或内容。诊断输出与工具的机器可读 stdout、子进程控制协议以及探针响应隔离。
+
+## Bounded delivery and operating behavior
+
+- **Producer:** On realtime or request paths, offer a typed event to a bounded, nonblocking queue owned by the process. No sink write, flush, spawn-per-event or serialization on the producer. The core pump currently has one bounded queue with typed counters; it does not reserve priority capacity. Keep limits on records and bytes; reserved priority admission is a separate production qualification item. Filter/summarize hot repetitive outcomes. Never log once per fanout recipient to count deliveries.
+- **Worker:** A single owned drain loop serializes writes. The existing synchronous `Emit` primitive belongs in the worker, not business handlers. Sink failure, short write or overflow must not change authorization, dispatch or API results; count loss, never recursively log it, and do not retry each event. A short write may leave an incomplete line: collectors must not interpret it as a complete event. Expose bounded-cardinality counters for queue pressure, drop and sink outcomes independent of that sink.
+- **Startup and stop:** Validate settings and sink wiring before admission. After successful startup, a diagnostic sink outage degrades diagnostics, not business readiness by itself. On graceful stop, stop accepting new diagnostic work and drain only within a configured deadline, counting abandoned records without claiming they reached the sink. An arbitrary blocking `io.Writer` gives no cancellation guarantee; use a deadline-aware or cancel-safe adapter for a bounded shutdown claim. Do not use an unbounded background goroutine to simulate a write timeout.
+- **Audit:** Off has no effect on audit, metrics, or health. A mutation that requires audit must commit its approved audit envelope with authority state and replay receipt, or fail without a partial mutation. Audit storage is access-controlled and governed by separate policy, not copied into diagnostic output. A collector error after commit does not roll back state; replay by immutable event identity without creating duplicate audit facts.
+
+请求和实时回调不等待日志输出。队列满或输出故障时统计损失，不能更改业务判断，也不能伪造送达。任意阻塞写入不保证可取消。必需审计则必须与状态和重放回执原子提交，不受 Off 影响。
+
+## Rollout and evidence
+
+- **Development and CI:** Use Low by default; temporarily raise one local process for bounded synthetic debugging. Test nested level matrix and concurrent switching, line size and ASCII schema, no sensitive data under errors, invalid startup without echo, and unchanged machine stdout/probe responses.
+- **Production qualification:** Keep Low initially; increase detail only within measured cost/privacy and load budgets. Before claiming readiness, test saturation and stalled sinks over owned synthetic connections, confirm independent communication progress, exact loss accounting and bounded cancellation, and verify audit replay and metrics under Off. Capture actual mode/versions/topology and sink failure conditions; a passing CI test is not capacity or managed-collector evidence. Enable external exporters such as CloudWatch only when approved.
+- **Independent signals:** Use low-cardinality counters/histograms and payload-free sampled traces; credentials and identity/message identifiers are not labels. Distinguish accepted, persisted, published, delivered and read by actual witness. Track connections, coarse auth denials, queue pressure, backlog age, recovery misses, invalidation age and adapter failures. Monitor socket reachability and authorized end-to-end message delivery separately; report latency distributions, not just means.
+
+开发、CI 和生产默认 Low。上线前用有界合成流量核查切换、隐私、丢弃、退出和审计；测试结果仅代表实测环境，不能替代生产容量或托管采集验收。
