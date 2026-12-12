@@ -50,18 +50,22 @@ func bookmarkTimely(ctx context.Context) bool {
 }
 
 func (b *WorldBookmark) authorizedLocked(ctx context.Context, actor history.Actor, route channel.WorldChannelKey) (time.Time, error) {
+	return b.repo.historyGrantNowLocked(ctx, b.grant, actor, route)
+}
+
+func (r *Repository) historyGrantNowLocked(ctx context.Context, grant WorldBookmarkGrant, actor history.Actor, route channel.WorldChannelKey) (time.Time, error) {
 	if !bookmarkTimely(ctx) {
 		return time.Time{}, history.ErrUnavailable
 	}
-	if b.grant.Actor != actor || b.grant.Route != route {
+	if grant.Actor != actor || grant.Route != route {
 		return time.Time{}, history.ErrNotFound
 	}
-	now := b.repo.cfg.Now().UTC()
-	if now.IsZero() || now.Before(b.repo.lastNow) || !bookmarkTimely(ctx) {
+	now := r.cfg.Now().UTC()
+	if now.IsZero() || now.Before(r.lastNow) || !bookmarkTimely(ctx) {
 		return time.Time{}, history.ErrUnavailable
 	}
-	b.repo.lastNow = now
-	if !now.Before(b.grant.Expires) {
+	r.lastNow = now
+	if !now.Before(grant.Expires) {
 		return time.Time{}, history.ErrNotFound
 	}
 	return now, nil
@@ -104,7 +108,7 @@ func (b *WorldBookmark) bookmark(ctx context.Context, actor history.Actor, route
 	next := b.anchor
 	if advance {
 		row := b.repo.byID[recordKey{tenant: route.Tenant(), id: id}]
-		if row == nil || row.entry.Route != route || row.entry.Envelope.ID() != id {
+		if row == nil || row.hidden || row.entry.Route != route || row.entry.Envelope.ID() != id {
 			return history.Anchor{}, history.ErrNotFound
 		}
 		stamp := row.entry.Envelope.AcceptedAt()
@@ -120,6 +124,12 @@ func (b *WorldBookmark) bookmark(ctx context.Context, actor history.Actor, route
 	}
 	if advance {
 		b.anchor = next
+	}
+	if next.ID != (message.ID{}) {
+		row := b.repo.byID[recordKey{tenant: route.Tenant(), id: next.ID}]
+		if row == nil || row.hidden {
+			return history.Anchor{}, nil
+		}
 	}
 	return next, nil
 }

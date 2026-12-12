@@ -129,6 +129,8 @@ type record struct {
 	// Leases may update only the disjoint State and Attempts fields of entry.
 	// 记录加入 order 后，Route 与 Envelope 保持不可变；租约只能修改独立的 State 与 Attempts 字段。
 	entry     Entry
+	author    string // Immutable verified append principal. 不可变的已验证追加主体。
+	hidden    bool   // Access only while Repository.mu is held. 仅持有仓储锁时访问。
 	digest    [sha256.Size]byte
 	owner     string
 	due       time.Time
@@ -150,8 +152,9 @@ type Repository struct {
 	// History may retain a prefix of each slice after unlocking. Append only;
 	// never replace, compact or reuse an index already published to a reader.
 	// 历史读取解锁后可保留切片前缀；仅允许追加，不得替换、压缩或重用已发布的下标。
-	order    map[channel.TenantID][]*record
-	bookmark *WorldBookmark
+	order       map[channel.TenantID][]*record
+	bookmark    *WorldBookmark
+	historyHide bool
 }
 
 // NewRepository creates a bounded, empty in-memory adapter.
@@ -209,7 +212,7 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 	if err := r.chargeAcceptance(ctx, route, actor); err != nil {
 		return AppendResult{}, err
 	}
-	rec := &record{entry: Entry{Route: route, Envelope: envelope, State: Pending}, digest: digest}
+	rec := &record{entry: Entry{Route: route, Envelope: envelope, State: Pending}, digest: digest, author: actor}
 	r.byID[id] = rec
 	r.byRequest[request] = rec
 	r.order[id.tenant] = append(r.order[id.tenant], rec)

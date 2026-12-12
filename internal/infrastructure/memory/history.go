@@ -103,6 +103,20 @@ func (r *Repository) acceptedPrefix(ctx context.Context, tenant channel.TenantID
 		return nil, err
 	}
 	rows := r.order[tenant]
+	if r.historyHide {
+		// Snapshot visible immutable pointers; hide state never escapes the lock.
+		// 捕获可见的不可变指针快照；隐藏状态永不离开锁。
+		visible := make([]*record, 0, len(rows))
+		for _, row := range rows {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !row.hidden {
+				visible = append(visible, row)
+			}
+		}
+		return visible, nil
+	}
 	return rows[:len(rows):len(rows)], nil
 }
 

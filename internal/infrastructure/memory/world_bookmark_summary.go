@@ -34,7 +34,7 @@ func (b *WorldBookmark) Summary(ctx context.Context, actor history.Actor, route 
 		if !bookmarkTimely(ctx) {
 			return 0, false, history.ErrUnavailable
 		}
-		if row.entry.Route != route {
+		if row.hidden || row.entry.Route != route {
 			continue
 		}
 		id, at := row.entry.Envelope.ID(), row.entry.Envelope.AcceptedAt()
