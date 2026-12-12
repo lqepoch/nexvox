@@ -21,10 +21,15 @@ try
         viewerRequests++;
         return ValueTask.FromResult(viewerToken);
     });
-    using var notReader = new LocalWorldHistoryTools(origin, _ => ValueTask.FromResult(publisherToken));
+    var authorRequests = 0;
+    using var author = new LocalWorldHistoryTools(origin, _ =>
+    {
+        authorRequests++;
+        return ValueTask.FromResult(publisherToken);
+    });
     using var send = new RestClient(new Uri(origin), _ => ValueTask.FromResult(publisherToken));
     using var history = new RestClient(new Uri(origin), _ => ValueTask.FromResult(viewerToken));
-    await Denied(() => notReader.GetBookmarkAsync(route, ct), HttpStatusCode.Unauthorized);
+    await Denied(() => author.GetBookmarkAsync(route, ct), HttpStatusCode.Unauthorized);
     await Denied(() => history.SendMessageAsync(route, "not admitted", "reader-must-not-send", ct), HttpStatusCode.Unauthorized);
     await Denied(() => reader.GetSummaryAsync(route with { WorldId = "other" }, ct), HttpStatusCode.NotFound);
 
@@ -55,7 +60,45 @@ try
     Check(last == new LocalWorldBookmark(newer.MessageId, page.Messages[0].AcceptedAt));
     Check(await reader.AdvanceBookmarkAsync(route, older.MessageId, ct) == last);
     Check(await reader.GetSummaryAsync(route, ct) == new LocalWorldBookmarkSummary(0, false));
-    Console.WriteLine("Pinned .NET local World bookmark and summary match actual accepted history and isolated roles.");
+    await Denied(() => author.GetCorrectionAsync(route, newer.MessageId, ct), HttpStatusCode.Unauthorized);
+    await Denied(() => reader.ReplaceCorrectionAsync(route, newer.MessageId, 0, "not an author", ct), HttpStatusCode.Unauthorized);
+    await Denied(() => reader.GetCorrectionAsync(route with { WorldId = "other" }, newer.MessageId, ct), HttpStatusCode.NotFound);
+
+    using var settling = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    settling.CancelAfter(TimeSpan.FromSeconds(3));
+    while (true)
+    {
+        try
+        {
+            Check(await reader.GetCorrectionAsync(route, newer.MessageId, settling.Token) == new LocalWorldHistoryCorrection(0, null));
+            break;
+        }
+        catch (NexVoxApiException error) when (error.Status == HttpStatusCode.NotFound)
+        {
+            // This fixture waits only for the initial broker acknowledgement, not a mutation retry.
+            // 此夹具仅等待初始代理确认，不重试变更操作。
+            await Task.Delay(10, settling.Token);
+        }
+    }
+
+    var observedAuthorCalls = authorRequests;
+    try
+    {
+        await author.ReplaceCorrectionAsync(route, newer.MessageId, 0, "not written", alreadyCanceled.Token);
+        throw new InvalidOperationException();
+    }
+    catch (OperationCanceledException) { }
+    Check(authorRequests == observedAuthorCalls);
+
+    var fullUtf8Body = new string('界', 1365) + "x";
+    Check(await author.ReplaceCorrectionAsync(route, newer.MessageId, 0, fullUtf8Body, ct) == 1);
+    Check(await author.ReplaceCorrectionAsync(route, newer.MessageId, 0, fullUtf8Body, ct) == 1);
+    Check(await reader.GetCorrectionAsync(route, newer.MessageId, ct) == new LocalWorldHistoryCorrection(1, fullUtf8Body));
+    await Denied(() => author.ReplaceCorrectionAsync(route, newer.MessageId, 0, "changed command", ct), HttpStatusCode.Conflict);
+    Check(authorRequests == observedAuthorCalls + 3);
+    var original = await history.ListMessagesAsync(route, 2, cancellationToken: ct);
+    Check(original.Messages[0].MessageId == newer.MessageId && original.Messages[0].Body == "publisher marker b");
+    Console.WriteLine("Pinned .NET local World bookmark, summary, and correction match the actual isolated roles.");
 }
 catch
 {

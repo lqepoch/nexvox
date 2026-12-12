@@ -72,6 +72,40 @@ app.MapGet(bookPattern + "/summary", (string localChannel) =>
         _ => Results.Json(new { newAcceptedSinceBookmark = 1, hasMore = true }),
     };
 });
+var correctionCalls = 0;
+const string correctionPath = "/v1/tenants/tenant-a/worlds/world-a/channels/{localChannel}/messages/history-edit";
+app.MapMethods(correctionPath, ["GET", "PUT"], async (string localChannel, HttpRequest request) =>
+{
+    Interlocked.Increment(ref correctionCalls);
+    Check(request.Headers.Authorization.ToString() == missing &&
+        !request.Headers.ContainsKey("Idempotency-Key") && !request.Headers.ContainsKey("Cookie"), "unexpected correction auth or key");
+    if (request.Method == "PUT")
+    {
+        Check(!request.QueryString.HasValue, "unexpected correction write query");
+        using var doc = await JsonDocument.ParseAsync(request.Body);
+        var root = doc.RootElement;
+        Check(root.EnumerateObject().Count() == 3 && root.GetProperty("messageId").GetString() == "message-1" &&
+            root.GetProperty("expectedRevision").GetUInt32() == 0 && root.GetProperty("body").GetString() == "测试", "wrong correction wire");
+        return localChannel == "conflict-edit"
+            ? Results.Json(new { reason = "conflict", retry = "no_retry" }, statusCode: 409)
+            : Results.Json(new { revision = localChannel == "wrong-rev" ? 2 : 1 });
+    }
+    Check(request.QueryString.Value == "?messageId=message-1", "wrong correction lookup query");
+    return localChannel switch
+    {
+        "general" => Results.Json(new { revision = 0, body = (string?)null }),
+        "latest" => Results.Json(new { revision = 256, body = "测试" }),
+        "redirect-edit" => Results.Redirect(path + "/history-edit?messageId=message-1"),
+        "duplicate-edit" => Results.Text("""{"revision":1,"revision":1,"body":"x"}""", "application/json"),
+        "extra-edit" => Results.Text("""{"revision":1,"body":"x","extra":1}""", "application/json"),
+        "zero-text" => Results.Json(new { revision = 0, body = "unexpected" }),
+        "positive-null" => Results.Json(new { revision = 1, body = (string?)null }),
+        "large-body" => Results.Json(new { revision = 1, body = new string('x', 4097) }),
+        "large-wire" => Results.Text(new string(' ', 32769), "application/json"),
+        "bad-surrogate" => Results.Text("""{"revision":1,"body":"\uD800"}""", "application/json"),
+        _ => Results.Json(new { revision = 257, body = "invalid revision" }),
+    };
+});
 await app.StartAsync();
 try
 {
@@ -101,6 +135,33 @@ try
     foreach (var bad in new[] { "over-cap", "wrong-more" })
         await Throws<NexVoxProtocolException>(() => local.GetSummaryAsync(route with { ChannelId = bad }));
     Check(bookmarkCalls == 10, "local redirect followed or hidden retry");
+    Check(await local.GetCorrectionAsync(route, "message-1") == new LocalWorldHistoryCorrection(0, null), "missing correction projection");
+    Check(await local.GetCorrectionAsync(route with { ChannelId = "latest" }, "message-1") ==
+        new LocalWorldHistoryCorrection(256, "测试"), "valid bounded correction not decoded");
+    Check(await local.ReplaceCorrectionAsync(route, "message-1", 0, "测试") == 1, "write revision lost");
+    var correctionConflict = await Throws<NexVoxApiException>(() => local.ReplaceCorrectionAsync(
+        route with { ChannelId = "conflict-edit" }, "message-1", 0, "测试"));
+    Check(correctionConflict.Status == HttpStatusCode.Conflict && correctionConflict.Retry == "no_retry", "correction conflict changed");
+    await Throws<NexVoxProtocolException>(() => local.ReplaceCorrectionAsync(route with { ChannelId = "wrong-rev" }, "message-1", 0, "测试"));
+    foreach (var invalid in new[] { "redirect-edit", "duplicate-edit", "extra-edit", "zero-text", "positive-null", "large-body",
+        "large-wire", "bad-surrogate", "over-rev" })
+        await Throws<NexVoxProtocolException>(() => local.GetCorrectionAsync(route with { ChannelId = invalid }, "message-1"));
+    Check(correctionCalls == 14, "correction redirect or hidden retry");
+    var credentials = 0;
+    using var preflight = new LocalWorldHistoryTools(app.Urls.Single(), _ =>
+    {
+        credentials++;
+        return ValueTask.FromResult(bearer);
+    });
+    await Throws<ArgumentException>(() => preflight.ReplaceCorrectionAsync(route, "message-1", 0, "\uD800"));
+    await Throws<ArgumentException>(() => preflight.ReplaceCorrectionAsync(route, "message-1", 0, new string('\0', 4095) + "x"));
+    await Throws<ArgumentException>(() => preflight.GetCorrectionAsync(route, "not/an/id"));
+    await Throws<ArgumentOutOfRangeException>(() => preflight.ReplaceCorrectionAsync(route, "message-1", 256, "valid"));
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    await Throws<OperationCanceledException>(() => preflight.ReplaceCorrectionAsync(route, "message-1", 0, "valid", canceled.Token));
+    Check(credentials == 0 && correctionCalls == 14, "invalid or canceled correction fetched a credential");
+
     foreach (var bad in new[] { "http://localhost:1", "http://127.1:1", "http://127.0.0.01:1", "http://127.0.0.2:1",
         "https://example.invalid:1", "https://127.0.0.1", "http://127.0.0.1:65536", "http://127.0.0.1:01", "http://[::ffff:127.0.0.1]:1",
         "http://127.0.0.1:1/path", "http://127.0.0.1:1/?x", "http://127.0.0.1:1/#a", "http://user@127.0.0.1:1" })

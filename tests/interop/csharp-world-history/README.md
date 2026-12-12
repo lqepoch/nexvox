@@ -16,3 +16,9 @@ advance, local authority separation, wrong scope and pre-canceled mutation.
 This is stock .NET REST interop, not Unity/Vivox engine, browser, or managed
 service verification. No server address, cloud account, certificate override,
 or existing client credentials are supplied to the probe.
+
+
+The same owned fixture also verifies the opt-in correction projection: a
+separate viewer and author, untouched nullable overlay, a full 4,096-byte
+UTF-8 correction and exact latest replay, stale conflict, original history
+unchanged, scope concealment, and pre-canceled writes that acquire no credential.

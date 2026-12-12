@@ -159,7 +159,7 @@ public sealed partial class RestClient : IDisposable
         return content;
     }
 
-    private async Task<JsonDocument> RequestJsonAsync(HttpRequestMessage request, HttpStatusCode expected, int maxBytes, CancellationToken ct)
+    private async Task<JsonDocument> RequestJsonAsync(HttpRequestMessage request, HttpStatusCode expected, int maxBytes, CancellationToken ct, bool correctionPut = false)
     {
         ct.ThrowIfCancellationRequested();
         var token = await credential(ct).ConfigureAwait(false);
@@ -182,7 +182,7 @@ public sealed partial class RestClient : IDisposable
                 HttpStatusCode.Unauthorized => ("unauthenticated", "no_retry"),
                 HttpStatusCode.Forbidden => ("permission_denied", "no_retry"),
                 HttpStatusCode.NotFound => ("not_found", "no_retry"),
-                HttpStatusCode.Conflict when request.Method == HttpMethod.Post => ("conflict", "no_retry"),
+                HttpStatusCode.Conflict when request.Method == HttpMethod.Post || (correctionPut && request.Method == HttpMethod.Put) => ("conflict", "no_retry"),
                 HttpStatusCode.TooManyRequests => ("resource_exhausted", "retry_with_hint"),
                 HttpStatusCode.InternalServerError => ("internal", "no_retry"),
                 HttpStatusCode.ServiceUnavailable => ("unavailable", "retry_with_backoff"),
