@@ -15,6 +15,10 @@ import (
 // WorldMutePath 是可选启用的确切世界审核命令。
 const WorldMutePath = "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/moderation/mute"
 
+// WorldUnmutePath explicitly clears a mute without overloading duration zero.
+// WorldUnmutePath 显式解除禁言，不使用零时长表示解除。
+const WorldUnmutePath = "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/moderation/unmute"
+
 // WorldMuteAuthenticator resolves the independent scoped operator credential.
 // WorldMuteAuthenticator 解析独立且有作用域的审核员凭据。
 type WorldMuteAuthenticator interface {
@@ -24,6 +28,20 @@ type WorldMuteAuthenticator interface {
 // NewWorldMuteHandler mounts only the existing owner and explicit operator ingress.
 // NewWorldMuteHandler 仅挂载现有权威与显式审核员入口。
 func NewWorldMuteHandler(auth WorldMuteAuthenticator, owner *worldmute.Service, timeout time.Duration, diagnostics SendDiagnostics) (http.Handler, error) {
+	return newWorldModerationHandler(auth, owner, timeout, diagnostics, false)
+}
+
+// NewWorldUnmuteHandler mounts the same operator and owner for explicit clear.
+// NewWorldUnmuteHandler 复用同一审核员和权威方，以显式解除禁言。
+func NewWorldUnmuteHandler(auth WorldMuteAuthenticator, owner *worldmute.Service, timeout time.Duration, diagnostics SendDiagnostics) (http.Handler, error) {
+	return newWorldModerationHandler(auth, owner, timeout, diagnostics, true)
+}
+
+func newWorldModerationHandler(auth WorldMuteAuthenticator, owner *worldmute.Service, timeout time.Duration, diagnostics SendDiagnostics, clear bool) (http.Handler, error) {
+	suffix := "/mute"
+	if clear {
+		suffix = "/unmute"
+	}
 	if auth == nil || owner == nil || timeout <= 0 {
 		return nil, ErrUnavailable
 	}
@@ -56,7 +74,7 @@ func NewWorldMuteHandler(auth WorldMuteAuthenticator, owner *worldmute.Service, 
 			fail(ErrNotFound)
 			return
 		}
-		path, ok := strings.CutSuffix(r.URL.Path, "/mute")
+		path, ok := strings.CutSuffix(r.URL.Path, suffix)
 		if !ok {
 			fail(ErrNotFound)
 			return
@@ -74,25 +92,55 @@ func NewWorldMuteHandler(auth WorldMuteAuthenticator, owner *worldmute.Service, 
 			return
 		}
 		key, ok := idempotencyKey(r.Header.Values("Idempotency-Key"))
-		var body struct {
-			Target   string  `json:"targetId"`
-			Duration *uint64 `json:"durationSeconds"`
-			Expected *uint64 `json:"expectedRevision"`
-		}
-		if !ok || readJSONBody(w, r, 1024, &body) != nil || body.Duration == nil ||
-			*body.Duration < 1 || *body.Duration > 3600 || body.Expected == nil {
+		if !ok {
 			fail(ErrInvalidRequest)
 			return
 		}
-		target, err := message.ParseID(body.Target)
 		id, _ := message.ParseID(key)
-		if err != nil {
-			fail(ErrInvalidRequest)
-			return
+		var revision uint64
+		var output any
+		if clear {
+			var body struct {
+				Target   string  `json:"targetId"`
+				Expected *uint64 `json:"expectedRevision"`
+			}
+			if readJSONBody(w, r, 1024, &body) != nil || body.Expected == nil {
+				fail(ErrInvalidRequest)
+				return
+			}
+			target, parseErr := message.ParseID(body.Target)
+			if parseErr != nil {
+				fail(ErrInvalidRequest)
+				return
+			}
+			revision, err = owner.Clear(ctx, operator, worldmute.ClearCommand{
+				Route: scope, Target: target, Key: id, Expected: *body.Expected,
+			})
+			output = struct {
+				Revision uint64 `json:"revision"`
+			}{revision}
+		} else {
+			var body struct {
+				Target   string  `json:"targetId"`
+				Duration *uint64 `json:"durationSeconds"`
+				Expected *uint64 `json:"expectedRevision"`
+			}
+			if readJSONBody(w, r, 1024, &body) != nil || body.Duration == nil ||
+				*body.Duration < 1 || *body.Duration > 3600 || body.Expected == nil {
+				fail(ErrInvalidRequest)
+				return
+			}
+			target, parseErr := message.ParseID(body.Target)
+			if parseErr != nil {
+				fail(ErrInvalidRequest)
+				return
+			}
+			var result worldmute.Receipt
+			result, err = owner.Apply(ctx, operator, worldmute.Command{
+				Route: scope, Target: target, Key: id, Expected: *body.Expected, Duration: time.Duration(*body.Duration) * time.Second,
+			})
+			revision, output = result.Revision, result
 		}
-		result, err := owner.Apply(ctx, operator, worldmute.Command{
-			Route: scope, Target: target, Key: id, Expected: *body.Expected, Duration: time.Duration(*body.Duration) * time.Second,
-		})
 		switch {
 		case !worldMuteDeadline(ctx), !operator.ExpiresAt.After(time.Now()), errors.Is(err, worldmute.ErrUnavailable):
 			fail(ErrUnavailable)
@@ -102,10 +150,10 @@ func NewWorldMuteHandler(auth WorldMuteAuthenticator, owner *worldmute.Service, 
 			fail(ErrInvalidRequest)
 		case errors.Is(err, worldmute.ErrConflict):
 			fail(ErrConflict)
-		case err != nil || result.Revision == 0:
+		case err != nil || revision == 0:
 			fail(ErrUnavailable)
 		default:
-			writeJSON(w, http.StatusOK, result)
+			writeJSON(w, http.StatusOK, output)
 			recordSendResponse(diagnostics, http.StatusOK)
 		}
 	}), nil

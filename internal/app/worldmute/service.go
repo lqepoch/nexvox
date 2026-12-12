@@ -37,6 +37,14 @@ type Command struct {
 	Duration    time.Duration
 }
 
+// ClearCommand requests explicit clearing at an exact revision, not a zero-duration mute.
+// ClearCommand 请求在确切版本显式解除禁言，而不是执行零时长禁言。
+type ClearCommand struct {
+	Route       channel.WorldChannelKey
+	Target, Key message.ID
+	Expected    uint64
+}
+
 // Receipt exposes only the confirmed change revision and exclusive expiry.
 // Receipt 仅公开变更的已确认版本和排他到期时刻。
 type Receipt struct {
@@ -53,7 +61,15 @@ type Config struct {
 	Now              func() time.Time // Trusted, prompt clock; 可信并快速返回的时钟。
 }
 
+type operation uint8
+
+const (
+	applyMute operation = iota + 1
+	clearMute
+)
+
 type outcome struct {
+	action   operation
 	expected uint64
 	duration time.Duration
 	result   Receipt
@@ -107,6 +123,17 @@ func (s *Service) current(ctx context.Context) (time.Time, bool) {
 // Apply records a timed mute only for the exact independently approved operator.
 // Apply 只允许独立批准的确切审核员记录限时禁言。
 func (s *Service) Apply(ctx context.Context, operator Operator, cmd Command) (Receipt, error) {
+	return s.change(ctx, operator, cmd, applyMute)
+}
+
+// Clear records an explicit unmuted state. Exact replay returns only the historical revision.
+// Clear 记录显式解除禁言状态；完全相同的重放只返回历史版本。
+func (s *Service) Clear(ctx context.Context, operator Operator, cmd ClearCommand) (uint64, error) {
+	result, err := s.change(ctx, operator, Command{Route: cmd.Route, Target: cmd.Target, Key: cmd.Key, Expected: cmd.Expected}, clearMute)
+	return result.Revision, err
+}
+
+func (s *Service) change(ctx context.Context, operator Operator, cmd Command, action operation) (Receipt, error) {
 	op, done, err := s.begin(ctx)
 	if err != nil {
 		return Receipt{}, err
@@ -120,8 +147,19 @@ func (s *Service) Apply(ctx context.Context, operator Operator, cmd Command) (Re
 		cmd.Target != s.cfg.Target || !operator.ExpiresAt.After(now) {
 		return Receipt{}, ErrDenied
 	}
-	if cmd.Key.String() == "" || cmd.Expected == math.MaxUint64 || cmd.Duration < time.Second ||
-		cmd.Duration > time.Hour || cmd.Duration%time.Second != 0 {
+	if cmd.Key.String() == "" || cmd.Expected == math.MaxUint64 {
+		return Receipt{}, ErrInvalid
+	}
+	switch action {
+	case applyMute:
+		if cmd.Duration < time.Second || cmd.Duration > time.Hour || cmd.Duration%time.Second != 0 {
+			return Receipt{}, ErrInvalid
+		}
+	case clearMute:
+		if cmd.Duration != 0 {
+			return Receipt{}, ErrInvalid
+		}
+	default:
 		return Receipt{}, ErrInvalid
 	}
 	key := sha256.Sum256([]byte(cmd.Key.String()))
@@ -133,7 +171,7 @@ func (s *Service) Apply(ctx context.Context, operator Operator, cmd Command) (Re
 		if !operator.ExpiresAt.After(now) {
 			return Receipt{}, ErrDenied
 		}
-		if prior.expected != cmd.Expected || prior.duration != cmd.Duration {
+		if prior.action != action || prior.expected != cmd.Expected || prior.duration != cmd.Duration {
 			return Receipt{}, ErrConflict
 		}
 		return prior.result, nil
@@ -153,8 +191,11 @@ func (s *Service) Apply(ctx context.Context, operator Operator, cmd Command) (Re
 	if !operator.ExpiresAt.After(now) {
 		return Receipt{}, ErrDenied
 	}
-	next := Receipt{Revision: s.state.Revision + 1, Until: now.Add(cmd.Duration)}
-	s.records[key] = outcome{cmd.Expected, cmd.Duration, next}
+	next := Receipt{Revision: s.state.Revision + 1}
+	if action == applyMute {
+		next.Until = now.Add(cmd.Duration)
+	}
+	s.records[key] = outcome{action: action, expected: cmd.Expected, duration: cmd.Duration, result: next}
 	s.state = next
 	return next, nil
 }

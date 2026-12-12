@@ -71,3 +71,39 @@ func TestLocalWorldMuteContract(t *testing.T) {
 		t.Fatal("world mute receipt must contain only its revision and UTC expiry")
 	}
 }
+
+func TestLocalWorldUnmuteContract(t *testing.T) {
+	doc := load(t, localSpec)
+	item := at(t, doc, "paths", httpapi.WorldUnmutePath)
+	if len(item) != 2 || len(list(t, item, "parameters")) != 3 {
+		t.Fatal("expected a separate scoped World unmute operation")
+	}
+	post := at(t, item, "post")
+	if !reflect.DeepEqual(post["security"], []any{object{"LocalWorldMuteOperator": []any{}}}) {
+		t.Fatal("unmute must use the existing independent World moderator only")
+	}
+	params := list(t, post, "parameters")
+	if len(params) != 1 || params[0].(object)["$ref"] != "#/components/parameters/WorldMuteCommandKey" {
+		t.Fatal("unmute must share the mute command key")
+	}
+	request := at(t, post, "requestBody")
+	in := resolveLocal(t, doc, at(t, request, "content", "application/json", "schema"))
+	if request["required"] != true || in["additionalProperties"] != false ||
+		!reflect.DeepEqual(list(t, in, "required"), []any{"targetId", "expectedRevision"}) ||
+		at(t, in, "properties")["durationSeconds"] != nil {
+		t.Fatal("unmute must accept only exact target and revision, not duration")
+	}
+	res := at(t, post, "responses")
+	if len(res) != 7 {
+		t.Fatal("unexpected World unmute response set")
+	}
+	for _, status := range []string{"400", "401", "403", "404", "409", "503"} {
+		_ = resolveLocal(t, doc, at(t, res, status))
+	}
+	receipt := resolveLocal(t, doc, at(t, res, "200", "content", "application/json", "schema"))
+	if receipt["additionalProperties"] != false ||
+		!reflect.DeepEqual(list(t, receipt, "required"), []any{"revision"}) ||
+		at(t, receipt, "properties")["mutedUntil"] != nil {
+		t.Fatal("the clear receipt must not expose an invented expiry")
+	}
+}

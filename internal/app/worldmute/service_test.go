@@ -135,3 +135,103 @@ func TestMuteBoundedRecordsAndOneConcurrentWinner(t *testing.T) {
 		t.Fatal("capacity changed active rule or evicted receipts", err)
 	}
 }
+
+func TestExplicitClearPreservesHistoricalReplayWithoutRestoringState(t *testing.T) {
+	s, operator, mute, clock := clockAuthority(t)
+	ctx := t.Context()
+	first, err := s.Apply(ctx, operator, mute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.CheckPublish(ctx, mute.Route, mute.Target) != ErrDenied {
+		t.Fatal("initial mute did not take effect")
+	}
+	clear := ClearCommand{mute.Route, mute.Target, mute.Key, 1}
+	if rev, err := s.Clear(ctx, operator, clear); rev != 0 || err != ErrConflict {
+		t.Fatalf("cross-action key reuse: %d %v", rev, err)
+	}
+	clear.Key = testID("clear")
+	clock.Add(int64(time.Second))
+	if rev, err := s.Clear(ctx, operator, clear); rev != 2 || err != nil {
+		t.Fatalf("clear: %d %v", rev, err)
+	}
+	if !time.Unix(0, clock.Load()).Before(first.Until) || s.CheckPublish(ctx, mute.Route, mute.Target) != nil {
+		t.Fatal("fresh publish not allowed before original expiry")
+	}
+	if old, err := s.Apply(ctx, operator, mute); old != first || err != nil || s.CheckPublish(ctx, mute.Route, mute.Target) != nil {
+		t.Fatal("old mute replay restored restriction", err)
+	}
+	remute := mute
+	remute.Key, remute.Expected = clear.Key, 2
+	if _, err := s.Apply(ctx, operator, remute); err != ErrConflict {
+		t.Fatal("clear key reused by apply", err)
+	}
+	remute.Key = testID("new-mute")
+	if got, err := s.Apply(ctx, operator, remute); got.Revision != 3 || err != nil {
+		t.Fatal("new mute failed", err)
+	}
+	if rev, err := s.Clear(ctx, operator, clear); rev != 2 || err != nil ||
+		s.CheckPublish(ctx, mute.Route, mute.Target) != ErrDenied || len(s.records) != 3 {
+		t.Fatal("old clear replay overwrote new restriction or appended an audit", err)
+	}
+	clear.Expected++
+	if _, err := s.Clear(ctx, operator, clear); err != ErrConflict {
+		t.Fatal("changed replay accepted", err)
+	}
+}
+
+func TestClearNeedsExactAuthorizedScopeAndOneConcurrentRevisionWinner(t *testing.T) {
+	s, operator, mute, clock := clockAuthority(t)
+	ctx := t.Context()
+	if _, err := s.Apply(ctx, operator, mute); err != nil {
+		t.Fatal(err)
+	}
+	clear := ClearCommand{mute.Route, mute.Target, testID("clear"), 1}
+	early := operator
+	early.ExpiresAt = time.Unix(0, clock.Load())
+	for _, tc := range []struct {
+		actor Operator
+		cmd   ClearCommand
+		want  error
+	}{
+		{early, clear, ErrDenied},
+		{Operator{operator.Route, mute.Target, operator.ExpiresAt}, clear, ErrDenied},
+		{operator, ClearCommand{testRoute("outside"), mute.Target, clear.Key, 1}, ErrDenied},
+		{operator, ClearCommand{mute.Route, testID("other-player"), clear.Key, 1}, ErrDenied},
+		{operator, ClearCommand{mute.Route, mute.Target, message.ID{}, 1}, ErrInvalid},
+		{operator, ClearCommand{mute.Route, mute.Target, clear.Key, ^uint64(0)}, ErrInvalid},
+		{operator, ClearCommand{mute.Route, mute.Target, clear.Key, 0}, ErrConflict},
+	} {
+		if rev, err := s.Clear(ctx, tc.actor, tc.cmd); rev != 0 || err != tc.want {
+			t.Fatalf("unapproved clear: %d %v", rev, err)
+		}
+	}
+	zero := mute
+	zero.Key, zero.Expected, zero.Duration = testID("zero"), 1, 0
+	if _, err := s.Apply(ctx, operator, zero); err != ErrInvalid {
+		t.Fatalf("zero duration changed semantics: %v", err)
+	}
+	dead, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := s.Clear(dead, operator, clear); err != ErrUnavailable {
+		t.Fatalf("past deadline: %v", err)
+	}
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	for i := range 8 {
+		wg.Go(func() {
+			next := clear
+			next.Key = testID(fmt.Sprintf("clear-%d", i))
+			r, err := s.Clear(ctx, operator, next)
+			if r == 2 && err == nil {
+				wins.Add(1)
+			} else if r != 0 || err != ErrConflict {
+				t.Errorf("clear CAS: %d %v", r, err)
+			}
+		})
+	}
+	wg.Wait()
+	if wins.Load() != 1 || len(s.records) != 2 || s.state.Revision != 2 || !s.state.Until.IsZero() {
+		t.Fatal("clear revision and receipt not atomic")
+	}
+}

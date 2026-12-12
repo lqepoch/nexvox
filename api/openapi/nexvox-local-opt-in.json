@@ -557,7 +557,7 @@
       ],
       "post": {
         "operationId": "LocalMuteWorldPlayer",
-        "description": "Apply a bounded opt-in timed mute to the configured local player account on one exact World channel. For new send decisions while active it affects both World /broadcasts and legacy /messages, not subscription or already accepted messages. Expiry alone ends the restriction; this is not a clear endpoint. An authorized exact Idempotency-Key replay returns the original historical receipt and does not extend or revive a mute. No query parameters.",
+        "description": "Apply a bounded opt-in timed mute to the configured local player account on one exact World channel. For new send decisions while active it affects both World /broadcasts and legacy /messages, not subscription or already accepted messages. Use the distinct unmute endpoint to end the restriction early; zero duration is invalid. An authorized exact Idempotency-Key replay returns the original historical receipt and does not extend or revive a mute. No query parameters.",
         "security": [
           {
             "LocalWorldMuteOperator": []
@@ -941,6 +941,73 @@
           "$ref": "#/components/schemas/NativeSystemAnnouncement"
         }
       }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/moderation/unmute": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalUnmuteWorldPlayer",
+        "description": "Explicitly clear the exact configured account’s World-channel mute at an expected revision. The authorized clear records a new revision even when the account is already unmuted. Exact authorized replay returns the historical clear revision without changing current policy. A changed intent or operation with the same Idempotency-Key conflicts. No query parameters. Only fresh send decisions change.",
+        "security": [
+          {
+            "LocalWorldMuteOperator": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorldMuteCommandKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorldUnmuteChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed clear or its historical exact replay; not a current-policy read or a delivery receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldUnmuteReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorldMuteUnavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1057,7 +1124,7 @@
           "minLength": 1,
           "maxLength": 128
         },
-        "description": "Provide exactly one command key. For an uncertain result, reconcile only with the same key, target, duration, exact route and expected revision while still authorized."
+        "description": "Supply exactly one command key. For an uncertain result, reconcile only the same authorized action, target, exact route, expected revision and duration (mute only). Reusing the key for another action or changed intent conflicts."
       }
     },
     "schemas": {
@@ -1465,6 +1532,43 @@
           "accepted_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "WorldUnmuteChange": {
+        "type": "object",
+        "description": "The UTF-8 application/json request is limited to 1024 bytes.",
+        "additionalProperties": false,
+        "required": [
+          "targetId",
+          "expectedRevision"
+        ],
+        "properties": {
+          "targetId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The configured local actor (account subject), not a character or GameLift ID."
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551614
+          }
+        }
+      },
+      "WorldUnmuteReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
           }
         }
       }

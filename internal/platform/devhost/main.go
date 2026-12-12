@@ -322,7 +322,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if diagnostics != nil {
 		chatSettings.Diagnostics = diagnostics
 	}
-	worldMuteHTTP, err := cfg.configureWorldMute(&chatSettings, expiresAt)
+	worldMuteHTTP, worldUnmuteHTTP, err := cfg.configureWorldMute(&chatSettings, expiresAt)
 	if err != nil {
 		return errRuntime
 	}
@@ -431,6 +431,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if worldMuteHTTP != nil {
 		mux.Handle("POST "+httpapi.WorldMutePath, commandAdmission(&phase, worldMuteHTTP))
+		mux.Handle("POST "+httpapi.WorldUnmutePath, commandAdmission(&phase, worldUnmuteHTTP))
 	}
 	if allianceHTTP != nil {
 		mux.Handle("POST "+httpapi.AllianceMembershipPath, commandAdmission(&phase, allianceHTTP))
