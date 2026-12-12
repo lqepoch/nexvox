@@ -884,10 +884,13 @@
       ],
       "get": {
         "operationId": "LocalReadWorldBookmark",
-        "description": "Read the authenticated local player’s own volatile World history position. No query or Idempotency-Key. It is not a read or delivery receipt.",
+        "description": "Read the authenticated local player’s own volatile World history position. No query or Idempotency-Key. The enabled profile selects either the primary player or the dedicated reader, not both. It is not a read or delivery receipt.",
         "security": [
           {
             "LocalPlayer": []
+          },
+          {
+            "LocalWorldHistoryViewer": []
           }
         ],
         "responses": {
@@ -928,10 +931,13 @@
       },
       "put": {
         "operationId": "LocalAdvanceWorldBookmark",
-        "description": "Advance the authenticated local player’s own volatile World history position to an eligible accepted message ID; older or equal eligible positions do not rewind. No query or Idempotency-Key. It is not a read or delivery receipt.",
+        "description": "Advance the authenticated local player’s own volatile World history position to an eligible accepted message ID; older or equal eligible positions do not rewind. No query or Idempotency-Key. The enabled profile selects either the primary player or the dedicated reader, not both. It is not a read or delivery receipt.",
         "security": [
           {
             "LocalPlayer": []
+          },
+          {
+            "LocalWorldHistoryViewer": []
           }
         ],
         "responses": {
@@ -977,6 +983,63 @@
                 "$ref": "#/components/schemas/LocalWorldBookmarkAdvance"
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/messages/bookmark/summary": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "get": {
+        "operationId": "LocalSummarizeWorldBookmark",
+        "description": "Return a bounded count of accepted legacy World messages after the dedicated viewer\u2019s saved position. No request body, query, or Idempotency-Key. This is not an unread or delivery receipt.",
+        "security": [
+          {
+            "LocalWorldHistoryViewer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "At most 32 newer accepted messages.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalWorldBookmarkSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
           }
         }
       }
@@ -1180,6 +1243,11 @@
   },
   "components": {
     "securitySchemes": {
+      "LocalWorldHistoryViewer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated opt-in World history and bookmark reader; never valid for other routes or WebSocket."
+      },
       "LocalPlayer": {
         "type": "http",
         "scheme": "bearer",
@@ -1570,6 +1638,24 @@
             "type": "string",
             "format": "date-time",
             "description": "Exclusive expiry in UTC, using RFC 3339 with optional fractional seconds."
+          }
+        }
+      },
+      "LocalWorldBookmarkSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "newAcceptedSinceBookmark",
+          "hasMore"
+        ],
+        "properties": {
+          "newAcceptedSinceBookmark": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 32
+          },
+          "hasMore": {
+            "type": "boolean"
           }
         }
       },

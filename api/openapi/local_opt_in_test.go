@@ -95,7 +95,7 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		httpapi.ProximityAssignmentPath: "LocalProximityWriter",
 		httpapi.SystemAnnouncementPath:  "LocalSystemWriter",
 	}
-	if len(paths) != len(roles)+5 || paths[route] != nil || doc["security"] != nil {
+	if len(paths) != len(roles)+6 || paths[route] != nil || doc["security"] != nil {
 		t.Fatal("local contract must not alter inherited v1 security or routes")
 	}
 	self := at(t, paths, httpapi.LocationSelfPath)
@@ -113,7 +113,7 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		op := at(t, bookmark, method)
 		responses := at(t, op, "responses")
 		if len(responses) != 6 || responses["400"] == nil || responses["401"] == nil || responses["403"] == nil || responses["404"] == nil || responses["503"] == nil ||
-			!reflect.DeepEqual(op["security"], []any{object{"LocalPlayer": []any{}}}) ||
+			!reflect.DeepEqual(op["security"], []any{object{"LocalPlayer": []any{}}, object{"LocalWorldHistoryViewer": []any{}}}) ||
 			at(t, responses, "200", "headers", "Cache-Control", "schema")["const"] != "private, no-store" ||
 			at(t, responses, "200", "content", "application/json", "schema")["$ref"] != "#/components/schemas/LocalWorldBookmarkResponse" ||
 			(op["requestBody"] != nil) != (method == "put") {
@@ -124,6 +124,14 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 	variants, ok := response["oneOf"].([]any)
 	if !ok || !reflect.DeepEqual(variants, []any{object{"type": "null"}, object{"$ref": "#/components/schemas/LocalWorldBookmark"}}) {
 		t.Fatal("bookmark response must be nullable or exact metadata")
+	}
+
+	summary := at(t, paths, httpapi.WorldBookmarkSummaryPath)
+	op := at(t, summary, "get")
+	if len(summary) != 2 || op["requestBody"] != nil ||
+		!reflect.DeepEqual(op["security"], []any{object{"LocalWorldHistoryViewer": []any{}}}) ||
+		at(t, op, "responses", "200", "headers", "Cache-Control", "schema")["const"] != "private, no-store" {
+		t.Fatal("local summary expanded beyond its dedicated reader role")
 	}
 	for path, role := range roles {
 		item := at(t, paths, path)
