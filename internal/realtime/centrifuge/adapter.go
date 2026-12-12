@@ -77,17 +77,19 @@ type ProtectedWorldConfig struct {
 // Each nil subscription hook denies its own namespace; nil AttachBroker uses the in-memory broker.
 // 未设置某个订阅授权时拒绝其命名空间内的订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
-	ProtectedWorld             *ProtectedWorldConfig
-	TradeHistory               *TradeHistoryConfig
-	Authenticate               Authenticate
-	AuthorizeSubscribe         AuthorizeSubscribe
-	AuthorizeTradeSubscribe    AuthorizeTypedSubscribe
-	AuthorizeAllianceSubscribe AuthorizeTypedSubscribe
-	AuthorizeGuildSubscribe    AuthorizeTypedSubscribe
-	AuthorizePartySubscribe    AuthorizeTypedSubscribe
-	AuthorizeRaidSubscribe     AuthorizeTypedSubscribe
-	AttachBroker               BrokerAttachment
-	Diagnostics                DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
+	ProtectedWorld              *ProtectedWorldConfig
+	TradeHistory                *TradeHistoryConfig
+	Authenticate                Authenticate
+	AuthorizeSubscribe          AuthorizeSubscribe
+	AuthorizeTradeSubscribe     AuthorizeTypedSubscribe
+	AuthorizeAllianceSubscribe  AuthorizeTypedSubscribe
+	AuthorizeGuildSubscribe     AuthorizeTypedSubscribe
+	AuthorizePartySubscribe     AuthorizeTypedSubscribe
+	AuthorizeRaidSubscribe      AuthorizeTypedSubscribe
+	AuthorizeMapSubscribe       AuthorizeTypedSubscribe
+	AuthorizeProximitySubscribe AuthorizeTypedSubscribe
+	AttachBroker                BrokerAttachment
+	Diagnostics                 DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
 
 // Adapter owns the Centrifuge node and any attached broker resources.
@@ -129,7 +131,8 @@ func New(cfg Config) (*Adapter, error) {
 		protected = *cfg.ProtectedWorld
 		if protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
 			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil ||
-			cfg.AuthorizeGuildSubscribe != nil || cfg.AuthorizePartySubscribe != nil || cfg.AuthorizeRaidSubscribe != nil || cfg.AttachBroker != nil {
+			cfg.AuthorizeGuildSubscribe != nil || cfg.AuthorizePartySubscribe != nil || cfg.AuthorizeRaidSubscribe != nil ||
+			cfg.AuthorizeMapSubscribe != nil || cfg.AuthorizeProximitySubscribe != nil || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
 	} else if cfg.Authenticate == nil {
@@ -348,6 +351,14 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 			if cfg.AuthorizeRaidSubscribe != nil {
 				return cfg.AuthorizeRaidSubscribe(ctx, subject, key)
 			}
+		case channel.KindMap:
+			if cfg.AuthorizeMapSubscribe != nil {
+				return cfg.AuthorizeMapSubscribe(ctx, subject, key)
+			}
+		case channel.KindProximity:
+			if cfg.AuthorizeProximitySubscribe != nil {
+				return cfg.AuthorizeProximitySubscribe(ctx, subject, key)
+			}
 		}
 		return upstream.ErrorPermissionDenied
 	default:
@@ -489,6 +500,10 @@ func parseTypedTopic(topic string) (channel.RoutingKey, error) {
 		kind = channel.KindParty
 	case "ra":
 		kind = channel.KindRaid
+	case "mp":
+		kind = channel.KindMap
+	case "px":
+		kind = channel.KindProximity
 	default:
 		return invalid, channel.ErrInvalidID
 	}

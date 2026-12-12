@@ -67,6 +67,8 @@ type fixtureJSON struct {
 	Guild          *guildFixtureJSON          `json:"guild"`
 	Party          *allianceFixtureJSON       `json:"party"`
 	Raid           *allianceFixtureJSON       `json:"raid"`
+	Map            *locationFixtureJSON       `json:"map"`
+	Proximity      *locationFixtureJSON       `json:"proximity"`
 	OwnBlocks      *ownBlocksFixtureJSON      `json:"ownBlocks"`
 	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
 	WorldMute      *worldMuteFixtureJSON      `json:"worldMute"`
@@ -81,6 +83,7 @@ type fixture struct {
 	alliance              *allianceFixture
 	guild                 *guildFixture
 	party, raid           *smallGroupFixture
+	location              *locationFixture
 	ownBlocks             *ownBlocksFixture
 	worldDirectQuota      int
 	worldMute             *worldMuteFixture
@@ -176,6 +179,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	location, err := loadLocationFixture(parsed, scope)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -190,6 +197,7 @@ func loadFixture(path string) (fixture, error) {
 		guild:            optionalGuild,
 		party:            optionalParty,
 		raid:             optionalRaid,
+		location:         location,
 		ownBlocks:        optionalOwnBlocks,
 		trade:            optionalTrade,
 		digest:           digest, scope: scope,
@@ -295,6 +303,10 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if err != nil {
 		return errRuntime
 	}
+	mapHTTP, proximityHTTP, err := cfg.configureLocation(&chatSettings, expiresAt)
+	if err != nil {
+		return errRuntime
+	}
 	ownBlocksHTTP, err := cfg.configureOwnBlocks(ctx, chatSettings, expiresAt)
 	if err != nil {
 		return errRuntime
@@ -353,6 +365,12 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if raidHTTP != nil {
 		mux.Handle("POST "+httpapi.RaidMembershipPath, commandAdmission(&phase, raidHTTP))
+	}
+	if mapHTTP != nil {
+		mux.Handle("POST "+httpapi.MapAssignmentPath, commandAdmission(&phase, mapHTTP))
+	}
+	if proximityHTTP != nil {
+		mux.Handle("POST "+httpapi.ProximityAssignmentPath, commandAdmission(&phase, proximityHTTP))
 	}
 	if worldMuteHTTP != nil {
 		mux.Handle("POST "+httpapi.WorldMutePath, commandAdmission(&phase, worldMuteHTTP))

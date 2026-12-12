@@ -745,6 +745,130 @@
           }
         }
       }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/map-assignment": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalUpdateMapAssignment",
+        "description": "Replace or clear the exact game-owned Map assignment at an expected revision for the bound local character. This changes fresh admission only. Retrying an exact commandId under current authority returns the original revision and does not restore a prior assignment. No query parameters; Idempotency-Key is not accepted.",
+        "security": [
+          {
+            "LocalMapWriter": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocationAssignmentCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed or exact replayed assignment revision, not the current destination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocationAssignmentReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/proximity-assignment": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalUpdateProximityAssignment",
+        "description": "Replace or clear the exact game-owned Proximity assignment at an expected revision for the bound local character. This changes fresh admission only. Retrying an exact commandId under current authority returns the original revision and does not restore a prior assignment. No query parameters; Idempotency-Key is not accepted.",
+        "security": [
+          {
+            "LocalProximityWriter": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocationAssignmentCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed or exact replayed assignment revision, not the current destination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocationAssignmentReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -788,6 +912,16 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Owner-provisioned game writer bearer for one exact Raid assignment and epoch. No permissions in another channel kind."
+      },
+      "LocalMapWriter": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Independent game-service bearer for one exact local Map assignment. Never a player or other-kind writer credential."
+      },
+      "LocalProximityWriter": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Independent game-service bearer for one exact local Proximity assignment. Never a player or other-kind writer credential."
       }
     },
     "parameters": {
@@ -1124,6 +1258,63 @@
             "type": "string",
             "format": "date-time",
             "description": "Exclusive expiry in UTC, using RFC 3339 with optional fractional seconds."
+          }
+        }
+      },
+      "LocationAssignmentCommand": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "commandId",
+          "characterId",
+          "expectedRevision",
+          "destinationId"
+        ],
+        "properties": {
+          "commandId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "characterId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "destinationId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required: canonical allowed destination, or explicit null to clear this slot."
+          }
+        }
+      },
+      "LocationAssignmentReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
           }
         }
       }

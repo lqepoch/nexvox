@@ -16,3 +16,8 @@ single `Idempotency-Key` header. A successful receipt is historical: replay does
 not restart the timer. Only new sends are checked, on the direct and legacy
 World paths alike. The local contract does not advertise moderation to SDKs or
 turn on the route in any runtime.
+
+Map and Proximity assignment commands require separate game-writer credentials
+and use independent revision and receipt state. The exact character and world
+must match the owner fixture. Send a configured destination ID or an explicit
+`null` to clear the slot; omission is not a clear operation.

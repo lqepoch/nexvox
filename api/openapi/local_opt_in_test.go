@@ -87,10 +87,12 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 	roles := map[string]string{
 		httpapi.WorldBroadcastPath: "LocalPlayer", httpapi.TradeBroadcastPath: "LocalPlayer",
 		httpapi.TradeCreatePath: "LocalTradeManager", httpapi.TradeArchivePath: "LocalTradeManager",
-		httpapi.AllianceMembershipPath: "LocalAllianceWriter",
-		httpapi.GuildMembershipPath:    "LocalGuildWriter",
-		httpapi.PartyMembershipPath:    "LocalPartyWriter",
-		httpapi.RaidMembershipPath:     "LocalRaidWriter",
+		httpapi.AllianceMembershipPath:  "LocalAllianceWriter",
+		httpapi.GuildMembershipPath:     "LocalGuildWriter",
+		httpapi.PartyMembershipPath:     "LocalPartyWriter",
+		httpapi.RaidMembershipPath:      "LocalRaidWriter",
+		httpapi.MapAssignmentPath:       "LocalMapWriter",
+		httpapi.ProximityAssignmentPath: "LocalProximityWriter",
 	}
 	if len(paths) != len(roles)+2 || paths[route] != nil || doc["security"] != nil {
 		t.Fatal("local contract must not alter inherited v1 security or routes")
