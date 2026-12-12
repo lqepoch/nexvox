@@ -368,3 +368,19 @@ CA. Do not change the operating system trust store or disable certificate
 verification for this test. TLS does not replace the existing local
 synthetic bearer and scope checks. This does not enable production TLS,
 certificate rotation, public listeners, or a managed cloud profile.
+
+### Optional sensitive-term rejection
+
+Set `"sensitiveTerms": ["local-example-marker"]` in the owner-only local fixture
+to reject literal, case-sensitive substrings before accepting legacy `/messages`
+or publishing direct World, Trade, and ordinary System messages. Omit the field
+to leave behavior unchanged. A configured list must have 1–32 distinct
+nonblank terms of at most 128 UTF-8 bytes each, within the existing fixture-size
+limit. Matching does not normalize Unicode, ignore case, replace text, or claim
+resistance to obfuscation. Do not put real secrets in the term list.
+
+Rejection uses the existing generic result: 403 for legacy sends and concealed
+404 for direct publication. It returns no receipt and does not reserve a legacy
+idempotency key; a separately submitted corrected body can use that key. This
+does not review previously accepted messages or implement private-message or GM
+moderation. Terms and message bodies are not diagnostic fields.

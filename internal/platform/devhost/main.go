@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"flag"
@@ -74,6 +75,7 @@ type fixtureJSON struct {
 	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
 	WorldMute      *worldMuteFixtureJSON      `json:"worldMute"`
 	System         *systemFixtureJSON         `json:"system"`
+	SensitiveTerms jsontext.Value             `json:"sensitiveTerms,omitempty"`
 }
 
 type fixture struct {
@@ -90,6 +92,7 @@ type fixture struct {
 	worldDirectQuota      int
 	worldMute             *worldMuteFixture
 	system                *systemFixture
+	contentFilter         contentFilter
 }
 
 type localOptions struct {
@@ -210,6 +213,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	content, err := loadContentFilter(parsed.SensitiveTerms)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -219,6 +226,7 @@ func loadFixture(path string) (fixture, error) {
 	}
 	return fixture{
 		system:           system,
+		contentFilter:    content,
 		worldDirectQuota: worldQuota,
 		worldMute:        optionalWorldMute,
 		alliance:         optionalAlliance,
@@ -267,6 +275,7 @@ func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
 		},
 		Memory: memory.Config{MaxRecords: 256, MaxAttempts: 3, Now: time.Now},
 		Send: send.Config{Timeout: time.Second, Now: time.Now,
+			CheckContent: cfg.legacyContentCheck(),
 			NewID: func(ctx context.Context) (message.ID, error) {
 				if err := ctx.Err(); err != nil {
 					return message.ID{}, err
