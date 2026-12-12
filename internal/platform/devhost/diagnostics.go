@@ -1,4 +1,4 @@
-package main
+package devhost
 
 import (
 	"context"
@@ -18,10 +18,10 @@ const (
 
 var errDiagnostics = errors.New("local diagnostics unavailable")
 
-// runCommand owns the one process logger and queue. Diagnostics are never the
+// Run owns the one process logger and queue. Diagnostics are never the
 // machine-readable stdout handshake or a substitute for a controlled CLI error.
-// runCommand 持有进程唯一的日志器与队列；诊断不属于机器可读的标准输出，也不替代受控命令错误。
-func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer, lookup func(string) (string, bool)) error {
+// Run 持有进程唯一的日志器与队列；诊断不属于机器可读的标准输出，也不替代受控命令错误。
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup func(string) (string, bool)) error {
 	level := logging.DefaultLevel
 	if raw, present := lookup(logLevelEnv); present {
 		parsed, err := logging.ParseLevel(raw)

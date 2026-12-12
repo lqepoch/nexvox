@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package devhost
 
 import (
 	"bytes"
@@ -41,7 +41,7 @@ func TestActualDevelopmentBinaryIPv6Loopback(t *testing.T) {
 	fixture, token := writeFixture(t, true, true)
 	binary := filepath.Join(t.TempDir(), "nexvox-local")
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	build := exec.CommandContext(ctx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", binary, ".")
+	build := exec.CommandContext(ctx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", binary, "../../../cmd/nexvox-local")
 	compilerOutput, err := build.CombinedOutput()
 	cancel()
 	if err != nil {

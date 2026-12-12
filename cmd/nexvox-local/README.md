@@ -25,9 +25,9 @@ The command prints only the selected origin on stdout. Use the fixture bearer fr
 
 命令只在标准输出中打印实际监听地址。使用本地客户端读取模拟 Bearer；向上述路径 POST 时提供 `Idempotency-Key` 和 JSON `body`。WebSocket 地址及主题如上。IPv6 必须使用准确的 `'[::1]:0'`，也可指定固定字面端口。服务只接受与监听地址相符的 Host，不接收转发标头。命令不会打印或删除测试文件，停止后由调用方自行清理。
 
-Ctrl-C or SIGTERM stops admission, bounded dispatch, and active sockets. The local process is not a durability mechanism; queued records may be lost on exit. `go test ./cmd/nexvox-local` builds and starts the actual executable for a real loopback send, replay, WebSocket and signal smoke test. Platforms without verified owner-only regular-file checks fail closed.
+Ctrl-C or SIGTERM stops admission, bounded dispatch, and active sockets. The local process is not a durability mechanism; queued records may be lost on exit. `go test ./internal/platform/devhost` builds and starts the actual executable for a real loopback send, replay, WebSocket and signal smoke test. Platforms without verified owner-only regular-file checks fail closed.
 
-Ctrl-C 或 SIGTERM 停止准入、有界调度及活动套接字。此本地进程不提供持久化，退出时可能丢弃待发送记录。`go test ./cmd/nexvox-local` 构建并启动实际二进制，执行真实回环发送、重放、WebSocket 及信号冒烟测试。无法核验仅属主可访问常规文件的平台一律拒绝运行。
+Ctrl-C 或 SIGTERM 停止准入、有界调度及活动套接字。此本地进程不提供持久化，退出时可能丢弃待发送记录。`go test ./internal/platform/devhost` 构建并启动实际二进制，执行真实回环发送、重放、WebSocket 及信号冒烟测试。无法核验仅属主可访问常规文件的平台一律拒绝运行。
 
 The optional `NEXVOX_LOG_LEVEL` selects `Off`, `Low`, `Medium`, `High`, or
 `Full` (ASCII case-insensitive, default `Low` when unset). Invalid values,

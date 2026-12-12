@@ -21,7 +21,7 @@ import (
 // 的数据流，也不判断第三方日志行为。
 func TestRuntimeUsesDiagnosticBoundary(t *testing.T) {
 	root := filepath.Join("..", "..", "..")
-	for _, dir := range []string{"cmd/nexvox-local", "internal"} {
+	for _, dir := range []string{"cmd/nexvox", "cmd/nexvox-local", "internal"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err
@@ -92,18 +92,28 @@ func checkSource(path string, source []byte) ([]string, error) {
 			switch n := n.(type) {
 			case *ast.CallExpr:
 				if path == "cmd/nexvox-local/main.go" && f.Name.Name == "main" &&
-					isName(n.Fun, "runCommand") && len(n.Args) == 5 &&
+					sel(n.Fun, "github.com/lqepoch/nexvox/internal/platform/devhost", "Run") && len(n.Args) == 5 &&
 					sel(n.Args[2], "os", "Stdout") && sel(n.Args[3], "os", "Stderr") && sel(n.Args[4], "os", "LookupEnv") {
+					exempt[n.Args[2]], exempt[n.Args[3]] = true, true
+				}
+				if path == "cmd/nexvox/main.go" && f.Name.Name == "main" &&
+					isName(n.Fun, "run") && len(n.Args) == 4 && sel(n.Args[2], "os", "Stdout") && sel(n.Args[3], "os", "Stderr") {
 					exempt[n.Args[2]], exempt[n.Args[3]] = true, true
 				}
 				if len(n.Args) == 2 && sel(n.Fun, "fmt", "Fprintln") {
 					switch {
-					case path == "cmd/nexvox-local/main.go" && f.Name.Name == "run" && isName(n.Args[0], "output"):
+					case path == "cmd/nexvox/main.go" && f.Name.Name == "run" && isName(n.Args[0], "errOut"):
+						switch {
+						case isLiteral(n.Args[1], token.STRING, `"use --mode local --fixture <owner-only JSON file> [--bind <literal loopback>]"`),
+							isLiteral(n.Args[1], token.STRING, `"runtime mode unavailable; currently supported: local"`):
+							exempt[n.Fun] = true
+						}
+					case path == "internal/platform/devhost/main.go" && f.Name.Name == "run" && isName(n.Args[0], "output"):
 						if add, ok := n.Args[1].(*ast.BinaryExpr); ok && add.Op == token.ADD &&
 							isLiteral(add.X, token.STRING, `"http://"`) && isName(add.Y, "address") {
 							exempt[n.Fun] = true
 						}
-					case path == "cmd/nexvox-local/diagnostics.go" && f.Name.Name == "runCommand" && isName(n.Args[0], "stderr"):
+					case path == "internal/platform/devhost/diagnostics.go" && f.Name.Name == "Run" && isName(n.Args[0], "stderr"):
 						switch {
 						case isName(n.Args[1], "errDiagnostics"), isName(n.Args[1], "errUsage"),
 							isName(n.Args[1], "errBind"), isName(n.Args[1], "errFixture"), isName(n.Args[1], "errRuntime"),
@@ -113,7 +123,7 @@ func checkSource(path string, source []byte) ([]string, error) {
 					}
 				}
 			case *ast.CompositeLit:
-				if path != "cmd/nexvox-local/main.go" || f.Name.Name != "run" || !sel(n.Type, "net/http", "Server") {
+				if path != "internal/platform/devhost/main.go" || f.Name.Name != "run" || !sel(n.Type, "net/http", "Server") {
 					break
 				}
 				for _, elt := range n.Elts {
@@ -146,7 +156,7 @@ func checkSource(path string, source []byte) ([]string, error) {
 			case pkg == "log", pkg == "log/slog",
 				pkg == "os" && (name == "Stdout" || name == "Stderr"),
 				pkg == "fmt" && strings.HasPrefix(name, "Print"),
-				pkg == "fmt" && strings.HasPrefix(name, "Fprint") && strings.HasPrefix(path, "cmd/nexvox-local/"):
+				pkg == "fmt" && strings.HasPrefix(name, "Fprint") && (strings.HasPrefix(path, "cmd/nexvox/") || strings.HasPrefix(path, "cmd/nexvox-local/") || strings.HasPrefix(path, "internal/platform/devhost/")):
 				report(n.Pos(), pkg+"."+name)
 			}
 		case *ast.CallExpr:

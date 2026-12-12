@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package devhost
 
 import (
 	"bytes"
@@ -209,20 +209,54 @@ func testWS(t *testing.T, ws *websocket.Conn, id int, command string, data map[s
 }
 
 func TestActualDevelopmentBinaryLoopback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command []string
+	}{
+		{name: "nexvox-local"},
+		{name: "nexvox", command: []string{"--mode", "local"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { exerciseActualDevelopmentBinary(t, tc.name, tc.command) })
+	}
+}
+
+func exerciseActualDevelopmentBinary(t *testing.T, name string, args []string) {
+	t.Helper()
+	with := func(more ...string) []string { return append(append([]string(nil), args...), more...) }
 	file, token := writeFixture(t, true, true)
 	work := t.TempDir()
-	bin := filepath.Join(work, "nexvox-local")
+	bin := filepath.Join(work, name)
 	buildCtx, cancelBuild := context.WithTimeout(t.Context(), 45*time.Second)
-	cmd := exec.CommandContext(buildCtx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", bin, ".")
+	cmd := exec.CommandContext(buildCtx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", bin, "../../../cmd/"+name)
 	output, err := cmd.CombinedOutput()
 	cancelBuild()
 	if err != nil {
 		t.Fatalf("build actual development binary: %v\n%s", err, output)
 	}
 
+	if name == "nexvox" {
+		for _, rejected := range [][]string{
+			{"--fixture", file},
+			{"--mode", "standalone", "--fixture", file},
+			{"--mode", "managed-ec2", "--fixture", file},
+			{"--mode", "managed-container", "--fixture", file},
+			{"--mode", "ecs", "--fixture", file},
+		} {
+			cmd := exec.CommandContext(t.Context(), bin, rejected...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || stdout.Len() != 0 ||
+				!strings.Contains(stderr.String(), "--mode local") && !strings.Contains(stderr.String(), "runtime mode unavailable") ||
+				strings.Contains(stderr.String(), file) || strings.Contains(stderr.String(), token) {
+				t.Fatalf("unsupported mode did not fail closed with a fixed private diagnostic: %v", err)
+			}
+		}
+	}
 	// A real executable must reject wildcard networking without printing a listener or token.
 	// 真实可执行文件必须拒绝通配符网络，不得打印监听地址或令牌。
-	invalid := exec.CommandContext(t.Context(), bin, "--fixture", file, "--bind", "0.0.0.0:0")
+	invalid := exec.CommandContext(t.Context(), bin, with("--fixture", file, "--bind", "0.0.0.0:0")...)
 	failure, err := invalid.CombinedOutput()
 	if err == nil || strings.Contains(string(failure), token) || strings.Contains(string(failure), "http://") {
 		t.Fatalf("wildcard subprocess did not fail privately: %v", err)
@@ -230,7 +264,7 @@ func TestActualDevelopmentBinaryLoopback(t *testing.T) {
 
 	started := &stdoutCapture{ready: make(chan string, 1)}
 	var stderr bytes.Buffer
-	host := exec.CommandContext(t.Context(), bin, "--fixture", file, "--bind", "127.0.0.1:0")
+	host := exec.CommandContext(t.Context(), bin, with("--fixture", file, "--bind", "127.0.0.1:0")...)
 	host.Stdout, host.Stderr = started, &stderr
 	if err := host.Start(); err != nil {
 		t.Fatal(err)
@@ -253,6 +287,12 @@ func TestActualDevelopmentBinaryLoopback(t *testing.T) {
 	trans := &http.Transport{}
 	t.Cleanup(trans.CloseIdleConnections)
 	client := &http.Client{Timeout: 2 * time.Second, Transport: trans}
+	for _, path := range []string{"/livez", "/readyz"} {
+		reply := getOps(t, client, endpoint, http.MethodGet, path, nil)
+		if reply.status != http.StatusOK {
+			t.Fatalf("local readiness probe returned %d", reply.status)
+		}
+	}
 	for _, tc := range []struct {
 		target, bearer string
 		proxy, host    bool

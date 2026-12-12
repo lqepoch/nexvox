@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package devhost
 
 import (
 	"context"
@@ -48,7 +48,7 @@ func startPumpMetricsHost(t *testing.T, level string, sink io.Writer) (*http.Cli
 	stdout := &stdoutCapture{ready: make(chan string, 1)}
 	done := make(chan error, 1)
 	go func() {
-		done <- runCommand(ctx, []string{"--fixture", file}, stdout, sink, func(string) (string, bool) { return level, true })
+		done <- Run(ctx, []string{"--fixture", file}, stdout, sink, func(string) (string, bool) { return level, true })
 		close(done)
 	}()
 	stop := sync.OnceFunc(func() {
