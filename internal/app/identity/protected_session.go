@@ -1,0 +1,239 @@
+package identity
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"sync/atomic"
+	"time"
+
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/domain/session"
+)
+
+// CognitoAccount authenticates a provider access token to an already bound local account.
+// CognitoAccount 将提供方访问令牌认证为已绑定的本地账户。
+type CognitoAccount interface {
+	Authenticate(context.Context, string) (Authenticated, error)
+}
+
+// ProtectedActor is the exact authority-owned identity pinned to a session.
+// ProtectedActor 是固定于会话中的确切权威身份。
+type ProtectedActor struct {
+	Tenant     channel.TenantID
+	Account    UserID
+	Character  message.ID
+	World      channel.WorldID
+	Generation session.Generation
+	Revision   uint64
+}
+
+// SessionBinding is the current independently provisioned authority record.
+// SessionBinding 是当前独立配置的权威记录。
+type SessionBinding struct {
+	Actor      ProtectedActor
+	Active     bool
+	ValidUntil time.Time
+}
+
+// IssuedSession is immutable; the store sees only a digest, never its bearer.
+// IssuedSession 不可变；存储层只接收摘要，绝不接收凭据。
+type IssuedSession struct {
+	Actor     ProtectedActor
+	Issuer    message.ID
+	Audience  message.ID
+	ExpiresAt time.Time
+}
+
+// SessionDigest keys an issued session without storing the original bearer.
+// SessionDigest 用摘要定位已签发会话，不保存原始凭据。
+type SessionDigest [sha256.Size]byte
+
+// ProtectedSessionStore must issue conditionally and reread each decision coherently.
+// ProtectedSessionStore 必须以条件事务签发，并以一致快照读取每次决策。
+type ProtectedSessionStore interface {
+	CurrentBinding(context.Context, channel.TenantID, UserID) (SessionBinding, error)
+	Issue(context.Context, SessionDigest, IssuedSession, SessionBinding) error
+	Read(context.Context, SessionDigest) (IssuedSession, SessionBinding, error)
+}
+
+// SessionConfig supplies trusted token class and explicit operation and lifetime bounds.
+// SessionConfig 提供可信令牌类别及显式的操作与有效期上限。
+type SessionConfig struct {
+	Tenant   channel.TenantID
+	Issuer   message.ID
+	Audience message.ID
+	Lifetime time.Duration
+	Timeout  time.Duration
+}
+
+// ProtectedSessions provides an account-to-session exchange and shared ingress verifier.
+// ProtectedSessions 提供账户到会话的交换及共享入口验证器。
+type ProtectedSessions struct {
+	accounts CognitoAccount
+	store    ProtectedSessionStore
+	config   SessionConfig
+	now      func() time.Time
+	last     atomic.Int64
+}
+
+const (
+	sessionEntropy = 32
+	sessionEncoded = 43
+	maxSessionLife = 15 * time.Minute
+	maxSessionWork = 3 * time.Second
+)
+
+// NewProtectedSessions requires explicit trust inputs; it selects no default provider.
+// NewProtectedSessions 要求显式可信输入，不自行选择默认提供方。
+func NewProtectedSessions(accounts CognitoAccount, store ProtectedSessionStore, cfg SessionConfig) (*ProtectedSessions, error) {
+	if accounts == nil || store == nil || cfg.Tenant.String() == "" || cfg.Issuer.String() == "" || cfg.Audience.String() == "" ||
+		cfg.Lifetime <= 0 || cfg.Lifetime > maxSessionLife || cfg.Timeout <= 0 || cfg.Timeout > maxSessionWork {
+		return nil, ErrInvalidConfig
+	}
+	return &ProtectedSessions{accounts: accounts, store: store, config: cfg, now: time.Now}, nil
+}
+
+// SessionBearer is secret; expose it only in the intended successful exchange response.
+// SessionBearer 是秘密，仅在预期的成功交换响应中显式输出。
+type SessionBearer struct{ secret string }
+
+// Reveal returns the bearer for the authorized caller, never for diagnostics.
+// Reveal 返回用于授权调用方的凭据，绝不用于诊断。
+func (b SessionBearer) Reveal() string { return b.secret }
+
+// String renders a fixed redaction.
+// String 渲染固定脱敏值。
+func (b SessionBearer) String() string { return "[redacted session bearer]" }
+
+// GoString also prevents Go-syntax formatting from exposing the bearer.
+// GoString 同样阻止 Go 语法格式化暴露凭据。
+func (b SessionBearer) GoString() string { return b.String() }
+
+// Exchange authorizes the requested character only against the independently owned binding.
+// Exchange 仅根据独立拥有的关联授权所请求角色。
+// It never returns a bearer on ambiguous or late commit.
+// 提交结果不确定或超时时，绝不返回凭据。
+func (s *ProtectedSessions) Exchange(ctx context.Context, credential string, character message.ID) (SessionBearer, time.Time, error) {
+	if ctx == nil || credential == "" || character.String() == "" {
+		return SessionBearer{}, time.Time{}, ErrUnauthenticated
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.config.Timeout)
+	defer cancel()
+	if _, current := s.sample(ctx); !current {
+		return SessionBearer{}, time.Time{}, ErrUnavailable
+	}
+	account, err := s.accounts.Authenticate(ctx, credential)
+	now, current := s.sample(ctx)
+	if err != nil || !current {
+		if !current || !errors.Is(err, ErrUnauthenticated) {
+			return SessionBearer{}, time.Time{}, ErrUnavailable
+		}
+		return SessionBearer{}, time.Time{}, ErrUnauthenticated
+	}
+	if !account.ExpiresAt.After(now) || account.Tenant != s.config.Tenant || account.User.String() == "" {
+		return SessionBearer{}, time.Time{}, ErrUnauthenticated
+	}
+	binding, err := s.store.CurrentBinding(ctx, account.Tenant, account.User)
+	now, current = s.sample(ctx)
+	if err != nil || !current {
+		return SessionBearer{}, time.Time{}, protectedReadError(current, err)
+	}
+	if !validSessionBinding(binding, now) || binding.Actor.Tenant != account.Tenant || binding.Actor.Account != account.User ||
+		binding.Actor.Character != character {
+		return SessionBearer{}, time.Time{}, ErrUnauthenticated
+	}
+	expires := minTime(now.Add(s.config.Lifetime), account.ExpiresAt, binding.ValidUntil).UTC()
+	if !expires.After(now) {
+		return SessionBearer{}, time.Time{}, ErrUnauthenticated
+	}
+	var entropy [sessionEntropy]byte
+	if _, err := rand.Read(entropy[:]); err != nil {
+		return SessionBearer{}, time.Time{}, ErrUnavailable
+	}
+	row := IssuedSession{Actor: binding.Actor, Issuer: s.config.Issuer, Audience: s.config.Audience, ExpiresAt: expires}
+	err = s.store.Issue(ctx, sha256.Sum256(entropy[:]), row, binding)
+	now, current = s.sample(ctx)
+	if err != nil || !current {
+		return SessionBearer{}, time.Time{}, protectedReadError(current, err)
+	}
+	if !now.Before(expires) {
+		return SessionBearer{}, time.Time{}, ErrUnauthenticated
+	}
+	return SessionBearer{secret: base64.RawURLEncoding.EncodeToString(entropy[:])}, expires, nil
+}
+
+// ActiveSession reports the actor and exact current exclusive ingress deadline.
+// ActiveSession 表示主体以及当前严格排他的入口有效期。
+type ActiveSession struct {
+	Actor     ProtectedActor
+	ExpiresAt time.Time
+}
+
+// Validate checks the exact issued token and current actor binding at ingress.
+// Validate 在入口校验确切已签发令牌及当前主体关联。
+// This is a point-in-time admission, not a later dispatch or write receipt.
+// 这是一个时间点上的准入，不是随后分发或写入的收据。
+func (s *ProtectedSessions) Validate(ctx context.Context, token string) (ActiveSession, error) {
+	if ctx == nil || len(token) != sessionEncoded {
+		return ActiveSession{}, ErrUnauthenticated
+	}
+	var entropy [sessionEntropy]byte
+	n, err := base64.RawURLEncoding.Strict().Decode(entropy[:], []byte(token))
+	if err != nil || n != len(entropy) || base64.RawURLEncoding.EncodeToString(entropy[:]) != token {
+		return ActiveSession{}, ErrUnauthenticated
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.config.Timeout)
+	defer cancel()
+	if _, current := s.sample(ctx); !current {
+		return ActiveSession{}, ErrUnavailable
+	}
+	row, binding, err := s.store.Read(ctx, sha256.Sum256(entropy[:]))
+	now, current := s.sample(ctx)
+	if err != nil || !current {
+		return ActiveSession{}, protectedReadError(current, err)
+	}
+	if row.Actor.Tenant != s.config.Tenant || row.Issuer != s.config.Issuer || row.Audience != s.config.Audience || row.Actor != binding.Actor || !validSessionBinding(binding, now) {
+		return ActiveSession{}, ErrUnauthenticated
+	}
+	lifetime, err := session.New(row.ExpiresAt, row.Actor.Generation)
+	if err != nil || lifetime.Check(now, binding.Actor.Generation) != nil {
+		return ActiveSession{}, ErrUnauthenticated
+	}
+	return ActiveSession{Actor: row.Actor, ExpiresAt: minTime(row.ExpiresAt, binding.ValidUntil)}, nil
+}
+
+func validSessionBinding(binding SessionBinding, now time.Time) bool {
+	a := binding.Actor
+	return binding.Active && binding.ValidUntil.After(now) && a.Generation > 0 && a.Revision > 0 &&
+		a.Tenant.String() != "" && a.Account.String() != "" && a.Character.String() != "" && a.World.String() != ""
+}
+
+func protectedReadError(current bool, err error) error {
+	if current && errors.Is(err, ErrNoBinding) {
+		return ErrUnauthenticated
+	}
+	return ErrUnavailable
+}
+
+func (s *ProtectedSessions) sample(ctx context.Context) (time.Time, bool) {
+	now := s.now()
+	wall := now.UnixNano()
+	if wall <= 0 || !time.Unix(0, wall).Equal(now) {
+		return time.Time{}, false
+	}
+	for last := s.last.Load(); ; last = s.last.Load() {
+		if wall < last {
+			return time.Time{}, false
+		}
+		if s.last.CompareAndSwap(last, wall) {
+			// Use the real process clock for the operation deadline independently of authority time.
+			// 操作时限使用真实进程时钟，与权威时间独立。
+			deadline, bounded := ctx.Deadline()
+			return now.UTC(), bounded && ctx.Err() == nil && time.Now().Before(deadline)
+		}
+	}
+}
