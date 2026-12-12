@@ -57,6 +57,33 @@ func NewRoutingKey(kind ChannelKind, scope ChannelScope, id ChannelID) (RoutingK
 	return RoutingKey{kind: kind, scope: scope, id: id}, true
 }
 
+// ParseWorldRoutingKey validates exact opaque identity components for an explicit kind.
+// It does not decode a transport path, normalize identifiers, or authorize a route.
+// ParseWorldRoutingKey 按显式频道类型校验原样标识；不解码传输路径、不规范化标识、不授予权限。
+func ParseWorldRoutingKey(kind ChannelKind, tenant, world, id string) (RoutingKey, error) {
+	t, err := ParseTenantID(tenant)
+	if err != nil {
+		return RoutingKey{}, err
+	}
+	w, err := ParseWorldID(world)
+	if err != nil {
+		return RoutingKey{}, err
+	}
+	c, err := ParseChannelID(id)
+	if err != nil {
+		return RoutingKey{}, err
+	}
+	scope, ok := NewWorldScope(t, w)
+	if !ok {
+		return RoutingKey{}, ErrInvalidID
+	}
+	key, ok := NewRoutingKey(kind, scope, c)
+	if !ok {
+		return RoutingKey{}, ErrInvalidID
+	}
+	return key, nil
+}
+
 func (k RoutingKey) Valid() bool         { return k.kind.Valid() && k.scope.Valid() && k.id != (ChannelID{}) }
 func (k RoutingKey) Kind() ChannelKind   { return k.kind }
 func (k RoutingKey) Scope() ChannelScope { return k.scope }

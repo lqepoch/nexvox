@@ -184,12 +184,8 @@ func parseTradeRoute(r *http.Request) (channel.RoutingKey, string, error) {
 	default:
 		return channel.RoutingKey{}, "", ErrNotFound
 	}
-	t, terr := channel.ParseTenantID(p[3])
-	world, werr := channel.ParseWorldID(p[5])
-	id, ierr := channel.ParseChannelID(p[7])
-	scope, sok := channel.NewWorldScope(t, world)
-	key, kok := channel.NewRoutingKey(channel.KindTrade, scope, id)
-	if terr != nil || werr != nil || ierr != nil || !sok || !kok || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	key, err := channel.ParseWorldRoutingKey(channel.KindTrade, p[3], p[5], p[7])
+	if err != nil || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		return channel.RoutingKey{}, "", ErrInvalidRequest
 	}
 	return key, p[8], nil

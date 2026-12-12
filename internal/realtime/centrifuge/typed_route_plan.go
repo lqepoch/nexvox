@@ -75,25 +75,9 @@ func decodeTypedRoute(topic string) (channel.RoutingKey, typedRoutePlan, error) 
 		return invalid, noPlan, channel.ErrInvalidID
 	}
 
-	tenant, err := channel.ParseTenantID(parts[2])
+	key, err := channel.ParseWorldRoutingKey(selected.kind, parts[2], parts[3], parts[4])
 	if err != nil {
 		return invalid, noPlan, err
-	}
-	world, err := channel.ParseWorldID(parts[3])
-	if err != nil {
-		return invalid, noPlan, err
-	}
-	id, err := channel.ParseChannelID(parts[4])
-	if err != nil {
-		return invalid, noPlan, err
-	}
-	scope, ok := channel.NewWorldScope(tenant, world)
-	if !ok {
-		return invalid, noPlan, channel.ErrInvalidID
-	}
-	key, ok := channel.NewRoutingKey(selected.kind, scope, id)
-	if !ok {
-		return invalid, noPlan, channel.ErrInvalidID
 	}
 	return key, selected, nil
 }
