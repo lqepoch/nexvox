@@ -92,3 +92,16 @@ func TestTypedChannelFailsClosedOnUnknownOrMissingValues(t *testing.T) {
 		}
 	}
 }
+
+func TestLocationRouteKindsAreDistinctAndAppended(t *testing.T) {
+	tenant, _ := ParseTenantID("tenant")
+	world, _ := ParseWorldID("world")
+	id, _ := ParseChannelID("same")
+	scope, _ := NewWorldScope(tenant, world)
+	for i, kind := range []ChannelKind{KindWorld, KindTrade, KindAlliance, KindGuild, KindParty, KindRaid, KindMap, KindProximity} {
+		key, ok := NewRoutingKey(kind, scope, id)
+		if !ok || !key.Valid() || key.Kind() != kind || kind != ChannelKind(i+1) {
+			t.Fatalf("invalid or renumbered kind %v", kind)
+		}
+	}
+}

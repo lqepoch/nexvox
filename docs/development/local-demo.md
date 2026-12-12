@@ -290,3 +290,25 @@ returning position or content. It cannot recall a response that has
 already passed the final check. No prior World messages, recovery,
 asynchronous archive, durable persistence, external broker, or managed
 traffic is included.
+
+### Optional Map and Proximity assignment
+
+The owner-only fixture may add `map`, `proximity`, or both. Each has
+`writerBearer`, `serverId`, `writerEpoch`, `characterId`, and a finite
+`destinationIds` list. When both are present they use separate writers and the
+same bound character. There is no default assignment. A caller cannot submit
+coordinates, choose its own authority, or use the other writer's credential.
+
+The game backend sends `{commandId,characterId,expectedRevision,destinationId}`
+to `POST /v1/tenants/{tenantId}/worlds/{worldId}/map-assignment` or the
+`proximity-assignment` counterpart. Use a configured destination ID to replace
+the previous slot, or explicitly send `null` to clear it. Each slot has its own
+revision (starting at 0); exact authorized retries return the original receipt
+without moving the player again.
+
+Fresh JSON or Protobuf subscriptions use
+`v1:mp:<tenant>:<world>:<destination>` for Map and
+`v1:px:<tenant>:<world>:<destination>` for Proximity. Moving Map A→B denies new
+subscriptions to A and permits B; the separate Proximity assignment is
+unchanged. Existing subscriptions are not disconnected, and publishing,
+history, presence, recovery and production mode remain unchanged.

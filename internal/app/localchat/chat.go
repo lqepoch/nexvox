@@ -51,19 +51,21 @@ type TradeHistoryConfig struct {
 // Provide a loopback listener and HTTP timeouts in the enclosing server.
 // Config 要求为验证租户提供可信的身份验证器和策略。外部宿主需负责回环监听与 HTTP 超时。
 type Config struct {
-	Verify                     func(context.Context, string) (Identity, error)
-	Check                      func(context.Context, send.VerifiedActor, channel.WorldChannelKey, authorization.Action) error
-	Memory                     memory.Config
-	Send                       send.Config
-	Dispatch                   dispatch.Config
-	Trade                      *trade.Config
-	TradeHistory               *TradeHistoryConfig
-	WorldDirect                *worldbroadcast.Config
-	AuthorizeAllianceSubscribe centrifuge.AuthorizeTypedSubscribe
-	AuthorizeGuildSubscribe    centrifuge.AuthorizeTypedSubscribe
-	AuthorizePartySubscribe    centrifuge.AuthorizeTypedSubscribe
-	AuthorizeRaidSubscribe     centrifuge.AuthorizeTypedSubscribe
-	Diagnostics                centrifuge.DiagnosticRecorder // Optional process-owned diagnostics. 可选的进程级诊断。
+	Verify                      func(context.Context, string) (Identity, error)
+	Check                       func(context.Context, send.VerifiedActor, channel.WorldChannelKey, authorization.Action) error
+	Memory                      memory.Config
+	Send                        send.Config
+	Dispatch                    dispatch.Config
+	Trade                       *trade.Config
+	TradeHistory                *TradeHistoryConfig
+	WorldDirect                 *worldbroadcast.Config
+	AuthorizeAllianceSubscribe  centrifuge.AuthorizeTypedSubscribe
+	AuthorizeGuildSubscribe     centrifuge.AuthorizeTypedSubscribe
+	AuthorizePartySubscribe     centrifuge.AuthorizeTypedSubscribe
+	AuthorizeRaidSubscribe      centrifuge.AuthorizeTypedSubscribe
+	AuthorizeMapSubscribe       centrifuge.AuthorizeTypedSubscribe
+	AuthorizeProximitySubscribe centrifuge.AuthorizeTypedSubscribe
+	Diagnostics                 centrifuge.DiagnosticRecorder // Optional process-owned diagnostics. 可选的进程级诊断。
 }
 
 // Chat owns volatile storage and an embedded Centrifuge node; it opens no listener.
@@ -109,13 +111,15 @@ func New(cfg Config) (*Chat, error) {
 	}
 	var tradeService *trade.Service
 	realtimeConfig := centrifuge.Config{
-		Authenticate:               verify.authenticateRealtime,
-		AuthorizeSubscribe:         policy.authorizeSubscribe,
-		AuthorizeAllianceSubscribe: cfg.AuthorizeAllianceSubscribe,
-		AuthorizeGuildSubscribe:    cfg.AuthorizeGuildSubscribe,
-		AuthorizePartySubscribe:    cfg.AuthorizePartySubscribe,
-		AuthorizeRaidSubscribe:     cfg.AuthorizeRaidSubscribe,
-		Diagnostics:                cfg.Diagnostics,
+		Authenticate:                verify.authenticateRealtime,
+		AuthorizeSubscribe:          policy.authorizeSubscribe,
+		AuthorizeAllianceSubscribe:  cfg.AuthorizeAllianceSubscribe,
+		AuthorizeGuildSubscribe:     cfg.AuthorizeGuildSubscribe,
+		AuthorizePartySubscribe:     cfg.AuthorizePartySubscribe,
+		AuthorizeRaidSubscribe:      cfg.AuthorizeRaidSubscribe,
+		AuthorizeMapSubscribe:       cfg.AuthorizeMapSubscribe,
+		AuthorizeProximitySubscribe: cfg.AuthorizeProximitySubscribe,
+		Diagnostics:                 cfg.Diagnostics,
 	}
 	if cfg.Trade != nil {
 		tradeConfig := *cfg.Trade
