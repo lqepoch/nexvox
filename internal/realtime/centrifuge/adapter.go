@@ -368,48 +368,18 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 		}
 		return cfg.AuthorizeSubscribe(ctx, subject, key)
 	case "v1":
-		key, err := parseTypedTopic(e.Channel)
+		key, plan, err := decodeTypedRoute(e.Channel)
 		if err != nil || key.Scope().Tenant().String() != subject.TenantID ||
 			e.Type != upstream.SubscriptionTypeStream || e.Positioned || e.Recoverable || e.JoinLeave {
 			return upstream.ErrorPermissionDenied
 		}
-		// Native options stay zero; namespace selects a policy hook, never a grant.
-		// 原生选项保持为零；命名空间只选择策略回调，从不授予权限。
-		switch key.Kind() {
-		case channel.KindTrade:
-			if cfg.AuthorizeTradeSubscribe != nil && acceptsTradeV2Offer(cfg.TradeV2Route, key, e.Data) {
-				return cfg.AuthorizeTradeSubscribe(ctx, subject, key)
-			}
-		case channel.KindAlliance:
-			if cfg.AuthorizeAllianceSubscribe != nil {
-				return cfg.AuthorizeAllianceSubscribe(ctx, subject, key)
-			}
-		case channel.KindGuild:
-			if cfg.AuthorizeGuildSubscribe != nil {
-				return cfg.AuthorizeGuildSubscribe(ctx, subject, key)
-			}
-		case channel.KindParty:
-			if cfg.AuthorizePartySubscribe != nil {
-				return cfg.AuthorizePartySubscribe(ctx, subject, key)
-			}
-		case channel.KindRaid:
-			if cfg.AuthorizeRaidSubscribe != nil {
-				return cfg.AuthorizeRaidSubscribe(ctx, subject, key)
-			}
-		case channel.KindMap:
-			if cfg.AuthorizeMapSubscribe != nil {
-				return cfg.AuthorizeMapSubscribe(ctx, subject, key)
-			}
-		case channel.KindProximity:
-			if cfg.AuthorizeProximitySubscribe != nil {
-				return cfg.AuthorizeProximitySubscribe(ctx, subject, key)
-			}
-		case channel.KindSystem:
-			if cfg.AuthorizeSystemSubscribe != nil {
-				return cfg.AuthorizeSystemSubscribe(ctx, subject, key)
-			}
+		// The route only selects the existing authority, never a grant or native option.
+		// 路由只选择现有权威，不授予权限，也不启用原生选项。
+		authorize := plan.subscribe(&cfg)
+		if authorize == nil || (plan.needsTradeOffer && !acceptsTradeV2Offer(cfg.TradeV2Route, key, e.Data)) {
+			return upstream.ErrorPermissionDenied
 		}
-		return upstream.ErrorPermissionDenied
+		return authorize(ctx, subject, key)
 	default:
 		return upstream.ErrorPermissionDenied
 	}
@@ -446,9 +416,8 @@ func (a *Adapter) PublishSystem(ctx context.Context, key channel.RoutingKey, pay
 	if !a.systemEnabled || !key.Valid() || key.Kind() != channel.KindSystem {
 		return upstream.ErrorPermissionDenied
 	}
-	scope := key.Scope()
-	topic := "v1:sy:" + scope.Tenant().String() + ":" + scope.World().String() + ":" + key.ID().String()
-	return a.publishJSON(ctx, topic, nil, payload)
+	topic, err := encodeTypedRoute(key)
+	return a.publishJSON(ctx, topic, err, payload)
 }
 
 func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error, payload []byte, opts ...upstream.PublishOption) error {
@@ -527,67 +496,4 @@ func parseWorldTopic(topic string) (channel.WorldChannelKey, error) {
 		return channel.WorldChannelKey{}, err
 	}
 	return channel.NewWorldChannelKey(tenant, world, id)
-}
-
-// TradeTopic encodes only an exact world-scoped Trade route in a disjoint namespace.
-// TradeTopic 仅将确切且限于单个世界的交易路由编码到独立命名空间。
-func TradeTopic(key channel.RoutingKey) (string, error) {
-	if !key.Valid() || key.Kind() != channel.KindTrade {
-		return "", channel.ErrInvalidID
-	}
-	scope := key.Scope()
-	return "v1:tr:" + scope.Tenant().String() + ":" + scope.World().String() + ":" + key.ID().String(), nil
-}
-
-func parseTypedTopic(topic string) (channel.RoutingKey, error) {
-	invalid := channel.RoutingKey{}
-	if len(topic) > maxChannelSize {
-		return invalid, channel.ErrInvalidID
-	}
-	parts := strings.SplitN(topic, ":", 5)
-	if len(parts) != 5 || parts[0] != "v1" {
-		return invalid, channel.ErrInvalidID
-	}
-	var kind channel.ChannelKind
-	switch parts[1] {
-	case "tr":
-		kind = channel.KindTrade
-	case "al":
-		kind = channel.KindAlliance
-	case "gu":
-		kind = channel.KindGuild
-	case "pa":
-		kind = channel.KindParty
-	case "ra":
-		kind = channel.KindRaid
-	case "mp":
-		kind = channel.KindMap
-	case "px":
-		kind = channel.KindProximity
-	case "sy":
-		kind = channel.KindSystem
-	default:
-		return invalid, channel.ErrInvalidID
-	}
-	tenant, err := channel.ParseTenantID(parts[2])
-	if err != nil {
-		return invalid, err
-	}
-	world, err := channel.ParseWorldID(parts[3])
-	if err != nil {
-		return invalid, err
-	}
-	id, err := channel.ParseChannelID(parts[4])
-	if err != nil {
-		return invalid, err
-	}
-	scope, ok := channel.NewWorldScope(tenant, world)
-	if !ok {
-		return invalid, channel.ErrInvalidID
-	}
-	key, ok := channel.NewRoutingKey(kind, scope, id)
-	if !ok {
-		return invalid, channel.ErrInvalidID
-	}
-	return key, nil
 }
