@@ -98,7 +98,7 @@ func TestLocationRouteKindsAreDistinctAndAppended(t *testing.T) {
 	world, _ := ParseWorldID("world")
 	id, _ := ParseChannelID("same")
 	scope, _ := NewWorldScope(tenant, world)
-	for i, kind := range []ChannelKind{KindWorld, KindTrade, KindAlliance, KindGuild, KindParty, KindRaid, KindMap, KindProximity} {
+	for i, kind := range []ChannelKind{KindWorld, KindTrade, KindAlliance, KindGuild, KindParty, KindRaid, KindMap, KindProximity, KindSystem} {
 		key, ok := NewRoutingKey(kind, scope, id)
 		if !ok || !key.Valid() || key.Kind() != kind || kind != ChannelKind(i+1) {
 			t.Fatalf("invalid or renumbered kind %v", kind)

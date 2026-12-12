@@ -869,6 +869,78 @@
           }
         }
       }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/system-channels/{channelId}/announcements": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalSystemAnnouncement",
+        "description": "Opt-in ordinary best-effort local System publication. Only a distinct, authenticated service writer on the exact tenant/world/channel is authorized. Submit only body; sender and type are minted by the server. A positive receipt is broker confirmation, not delivery or durable acceptance. No query parameters; Idempotency-Key is rejected. This is not GM or Class C service.",
+        "security": [
+          {
+            "LocalSystemWriter": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BroadcastRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Broker publication acknowledged within the deadline, not acceptance to durable storage, delivery or read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Published"
+                },
+                "example": {
+                  "message_id": "local-example",
+                  "status": "published"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/BroadcastUnavailable"
+          }
+        },
+        "x-nexvox-native-payload": {
+          "$ref": "#/components/schemas/NativeSystemAnnouncement"
+        }
+      }
     }
   },
   "components": {
@@ -922,6 +994,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Independent game-service bearer for one exact local Proximity assignment. Never a player or other-kind writer credential."
+      },
+      "LocalSystemWriter": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Independent local service writer for the exact ordinary System channel, never the player viewer or another writer role."
       }
     },
     "parameters": {
@@ -1315,6 +1392,79 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 18446744073709551615
+          }
+        }
+      },
+      "NativeSystemAnnouncement": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "protocol_version",
+          "message_type",
+          "sender_kind",
+          "sender_id",
+          "tenant_id",
+          "world_id",
+          "channel_kind",
+          "channel_id",
+          "message_id",
+          "body",
+          "accepted_at"
+        ],
+        "properties": {
+          "protocol_version": {
+            "type": "integer",
+            "const": 2
+          },
+          "message_type": {
+            "type": "string",
+            "const": "system_announcement"
+          },
+          "sender_kind": {
+            "type": "string",
+            "const": "service"
+          },
+          "sender_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "tenant_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "world_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "channel_kind": {
+            "type": "string",
+            "const": "system"
+          },
+          "channel_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1
+          },
+          "accepted_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       }

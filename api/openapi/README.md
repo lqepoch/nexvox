@@ -21,3 +21,9 @@ Map and Proximity assignment commands require separate game-writer credentials
 and use independent revision and receipt state. The exact character and world
 must match the owner fixture. Send a configured destination ID or an explicit
 `null` to clear the slot; omission is not a clear operation.
+
+An ordinary System announcement takes only a body from its separately
+authorized service writer. The local spec's `x-nexvox-native-payload` points to
+the server-authored version 2 frame sent to the independent viewer. It is
+not the World/Trade frame, a new public SDK requirement, or a durable GM
+command.

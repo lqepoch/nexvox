@@ -93,6 +93,7 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		httpapi.RaidMembershipPath:      "LocalRaidWriter",
 		httpapi.MapAssignmentPath:       "LocalMapWriter",
 		httpapi.ProximityAssignmentPath: "LocalProximityWriter",
+		httpapi.SystemAnnouncementPath:  "LocalSystemWriter",
 	}
 	if len(paths) != len(roles)+2 || paths[route] != nil || doc["security"] != nil {
 		t.Fatal("local contract must not alter inherited v1 security or routes")
