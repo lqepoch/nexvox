@@ -290,7 +290,13 @@ func TestFailurePathsAndValidation(t *testing.T) {
 		var l lifecycle.Lifecycle
 		sdk := &fakeSDK{}
 		cfg := testConfig()
-		for _, bad := range []Config{{}, {0, cfg.DrainTimeout, cfg.StartSession}, {65536, cfg.DrainTimeout, cfg.StartSession}, {cfg.Port, maxDrainTimeout + 1, cfg.StartSession}, {cfg.Port, cfg.DrainTimeout, nil}} {
+		for _, bad := range []Config{
+			{},
+			{Port: 0, DrainTimeout: cfg.DrainTimeout, StartSession: cfg.StartSession},
+			{Port: 65536, DrainTimeout: cfg.DrainTimeout, StartSession: cfg.StartSession},
+			{Port: cfg.Port, DrainTimeout: maxDrainTimeout + 1, StartSession: cfg.StartSession},
+			{Port: cfg.Port, DrainTimeout: cfg.DrainTimeout},
+		} {
 			if _, err := NewRuntime(sdk, &l, bad); !errors.Is(err, ErrConfig) {
 				t.Fatalf("invalid configuration accepted: %+v", bad)
 			}
