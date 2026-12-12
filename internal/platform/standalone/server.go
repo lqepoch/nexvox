@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/platform/transporthost"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 )
 
@@ -69,7 +70,14 @@ func Start(ctx context.Context, config Config, policy centrifuge.Config) (*Serve
 		IdleTimeout:       15 * time.Second,
 		MaxHeaderBytes:    16 * 1024,
 	}
-	go s.run(ctx, httpServer, listener, config.DrainTimeout)
+	host, err := transporthost.Start(httpServer, listener, realtime.Shutdown)
+	if err != nil {
+		listenerErr := listener.Close()
+		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DrainTimeout)
+		defer cancel()
+		return nil, errors.Join(err, listenerErr, realtime.Shutdown(drain))
+	}
+	go s.run(ctx, host, config.DrainTimeout)
 	return s, nil
 }
 
@@ -90,38 +98,13 @@ func (s *Server) Wait() error {
 	return s.failure
 }
 
-func (s *Server) run(ctx context.Context, server *http.Server, listener net.Listener, budget time.Duration) {
+func (s *Server) run(ctx context.Context, host *transporthost.Host, budget time.Duration) {
 	defer close(s.done)
-	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
-	var serveErr error
-	var exited bool
 	select {
 	case <-ctx.Done():
-	case serveErr = <-served:
-		exited = true
+	case <-host.Done():
 	}
-	// Drain HTTP and WebSocket in parallel under one shared time budget.
-	// HTTP 与 WebSocket 并行退出，共用一个时限。
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
-	realtimeStopped := make(chan error, 1)
-	go func() { realtimeStopped <- s.realtime.Shutdown(drain) }()
-	httpErr := server.Shutdown(drain)
-	if httpErr != nil {
-		httpErr = errors.Join(httpErr, server.Close())
-	}
-	if !exited {
-		serveErr = <-served
-	}
-	if errors.Is(serveErr, http.ErrServerClosed) {
-		serveErr = nil
-	}
-	var realtimeErr error
-	select {
-	case realtimeErr = <-realtimeStopped:
-	case <-drain.Done():
-		realtimeErr = drain.Err()
-	}
-	s.failure = errors.Join(serveErr, httpErr, realtimeErr)
+	s.failure = host.Shutdown(drain)
 }

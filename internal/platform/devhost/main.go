@@ -38,6 +38,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 	"github.com/lqepoch/nexvox/internal/platform/localops"
+	"github.com/lqepoch/nexvox/internal/platform/transporthost"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
@@ -556,14 +557,21 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	// 关闭准入后显式停止工作协程，不让信号上下文提前隐式取消它。
 	pollCtx, stopPoll := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopPoll()
-	served, polled := make(chan error, 1), make(chan error, 1)
+	polled := make(chan error, 1)
 	// The app and bound listener are ready for local admission; this is not a broker health assertion.
 	// 应用及已绑定监听器可接收本地工作；这不是消息代理健康状态声明。
 	phase.MarkReady()
-	go func() { served <- server.Serve(listener) }()
+	host, err := transporthost.Start(server, listener, chat.Close)
+	if err != nil {
+		phase.BeginDrain()
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+		defer cancel()
+		_ = chat.Close(shutdown)
+		return errRuntime
+	}
 	go func() { polled <- poll(pollCtx, chat, &metrics) }()
 	var failed bool
-	var serverEnded, pollEnded bool
+	var pollEnded bool
 	var announceErr error
 	if tlsConfig == nil {
 		_, announceErr = fmt.Fprintln(output, "http://"+address)
@@ -576,9 +584,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})
 		select {
 		case <-ctx.Done():
-		case err := <-served:
-			serverEnded = true
-			failed = !errors.Is(err, http.ErrServerClosed)
+		case <-host.Done():
 		case err := <-polled:
 			pollEnded = true
 			failed = err != nil
@@ -589,21 +595,8 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	diagnostics.TryLog(logging.Event{Module: logging.Operations, Code: logging.StateTransition})
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
 	defer cancel()
-	// Stop accepting HTTP and drain the application in parallel under one deadline.
-	// 在同一个时限内并行停止接收 HTTP 请求并排空应用。
-	appClosed := make(chan error, 1)
-	go func() { appClosed <- chat.Close(drain) }()
-	if err := server.Shutdown(drain); err != nil {
+	if err := host.Shutdown(drain); err != nil {
 		failed = true
-		_ = server.Close()
-	}
-	if !serverEnded {
-		select {
-		case err := <-served:
-			failed = failed || !errors.Is(err, http.ErrServerClosed)
-		case <-drain.Done():
-			failed = true
-		}
 	}
 	if !pollEnded {
 		select {
@@ -612,12 +605,6 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		case <-drain.Done():
 			failed = true
 		}
-	}
-	select {
-	case err := <-appClosed:
-		failed = failed || err != nil
-	case <-drain.Done():
-		failed = true
 	}
 	select {
 	case <-phaseDone:
