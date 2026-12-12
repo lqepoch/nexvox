@@ -9,10 +9,12 @@ const (
 	KindTrade
 	KindAlliance
 	KindGuild
+	KindParty
+	KindRaid
 )
 
 func (k ChannelKind) Valid() bool {
-	return k == KindWorld || k == KindTrade || k == KindAlliance || k == KindGuild
+	return k == KindWorld || k == KindTrade || k == KindAlliance || k == KindGuild || k == KindParty || k == KindRaid
 }
 
 // ChannelScope binds a channel to the exact tenant and logical world.

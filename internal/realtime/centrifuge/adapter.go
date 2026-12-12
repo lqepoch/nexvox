@@ -83,6 +83,8 @@ type Config struct {
 	AuthorizeTradeSubscribe    AuthorizeTypedSubscribe
 	AuthorizeAllianceSubscribe AuthorizeTypedSubscribe
 	AuthorizeGuildSubscribe    AuthorizeTypedSubscribe
+	AuthorizePartySubscribe    AuthorizeTypedSubscribe
+	AuthorizeRaidSubscribe     AuthorizeTypedSubscribe
 	AttachBroker               BrokerAttachment
 	Diagnostics                DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
@@ -117,7 +119,8 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ProtectedWorld != nil {
 		protected = *cfg.ProtectedWorld
 		if protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
-			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil || cfg.AuthorizeGuildSubscribe != nil || cfg.AttachBroker != nil {
+			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil ||
+			cfg.AuthorizeGuildSubscribe != nil || cfg.AuthorizePartySubscribe != nil || cfg.AuthorizeRaidSubscribe != nil || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
 	} else if cfg.Authenticate == nil {
@@ -307,6 +310,14 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 			if cfg.AuthorizeGuildSubscribe != nil {
 				return cfg.AuthorizeGuildSubscribe(ctx, subject, key)
 			}
+		case channel.KindParty:
+			if cfg.AuthorizePartySubscribe != nil {
+				return cfg.AuthorizePartySubscribe(ctx, subject, key)
+			}
+		case channel.KindRaid:
+			if cfg.AuthorizeRaidSubscribe != nil {
+				return cfg.AuthorizeRaidSubscribe(ctx, subject, key)
+			}
 		}
 		return upstream.ErrorPermissionDenied
 	default:
@@ -441,6 +452,10 @@ func parseTypedTopic(topic string) (channel.RoutingKey, error) {
 		kind = channel.KindAlliance
 	case "gu":
 		kind = channel.KindGuild
+	case "pa":
+		kind = channel.KindParty
+	case "ra":
+		kind = channel.KindRaid
 	default:
 		return invalid, channel.ErrInvalidID
 	}

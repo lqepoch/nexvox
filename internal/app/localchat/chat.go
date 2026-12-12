@@ -52,6 +52,8 @@ type Config struct {
 	WorldDirect                *worldbroadcast.Config
 	AuthorizeAllianceSubscribe centrifuge.AuthorizeTypedSubscribe
 	AuthorizeGuildSubscribe    centrifuge.AuthorizeTypedSubscribe
+	AuthorizePartySubscribe    centrifuge.AuthorizeTypedSubscribe
+	AuthorizeRaidSubscribe     centrifuge.AuthorizeTypedSubscribe
 	Diagnostics                centrifuge.DiagnosticRecorder // Optional process-owned diagnostics. 可选的进程级诊断。
 }
 
@@ -101,6 +103,8 @@ func New(cfg Config) (*Chat, error) {
 		AuthorizeSubscribe:         policy.authorizeSubscribe,
 		AuthorizeAllianceSubscribe: cfg.AuthorizeAllianceSubscribe,
 		AuthorizeGuildSubscribe:    cfg.AuthorizeGuildSubscribe,
+		AuthorizePartySubscribe:    cfg.AuthorizePartySubscribe,
+		AuthorizeRaidSubscribe:     cfg.AuthorizeRaidSubscribe,
 		Diagnostics:                cfg.Diagnostics,
 	}
 	if cfg.Trade != nil {

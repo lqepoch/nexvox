@@ -20,6 +20,10 @@ func TestTypedWorldAndTradeKeepExactIdentity(t *testing.T) {
 	}{
 		{KindWorld, scope, alias},
 		{KindTrade, scope, alias},
+		{KindParty, scope, alias},
+		{KindRaid, scope, alias},
+		{KindParty, foreignScope, alias},
+		{KindRaid, otherScope, alias},
 		{KindTrade, foreignScope, alias},
 		{KindTrade, otherScope, alias},
 		{KindTrade, scope, mixedCase},
