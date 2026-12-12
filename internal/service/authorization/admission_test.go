@@ -160,3 +160,63 @@ func TestVersionedAdmissionActionAndTimeoutBoundaries(t *testing.T) {
 		t.Fatalf("expired request called resolver: %v calls %d", err, calls)
 	}
 }
+
+func TestGuildRecoveryRequiresCurrentMembershipAndSubscribeGrant(t *testing.T) {
+	actor, route, facts := admissionFixture(t)
+	otherTenant, err := channel.ParseTenantID("foreign-tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignAlias, err := channel.NewWorldChannelKey(otherTenant, route.World(), route.Channel())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookups := 0
+	gate, err := NewAdmissionGate(versionedAuthorityFunc(func(ctx context.Context, a AdmissionActor, key channel.WorldChannelKey) (AdmissionSnapshot, error) {
+		lookups++
+		if _, bounded := ctx.Deadline(); !bounded || a != actor || key != route {
+			t.Error("recovery authority received wrong binding or no deadline")
+			return AdmissionSnapshot{}, ErrDenied
+		}
+		return facts, nil
+	}), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T, key channel.WorldChannelKey, want error, wantLookups int) {
+		t.Helper()
+		before := lookups
+		if got := gate.CheckRecovery(t.Context(), actor, key); got != want || lookups-before != wantLookups {
+			t.Fatalf("recovery decision = %v with %d lookups, want %v with %d lookups", got, lookups-before, want, wantLookups)
+		}
+	}
+	original := facts
+	original.Policy = Policy{Allowed: []Action{Subscribe}}
+	stale := original
+	stale.MembershipRevision++
+	fresh := stale
+	fresh.Membership.MembershipRevision = fresh.MembershipRevision
+	freshWithoutGrant := fresh
+	freshWithoutGrant.Policy = Policy{Allowed: []Action{Publish, History}}
+
+	// This exercises the domain policy only; no transport recovery is enabled.
+	// 这里只验证领域策略，不启用传输层恢复。
+	for _, tc := range []struct {
+		name        string
+		key         channel.WorldChannelKey
+		observation AdmissionSnapshot
+		want        error
+		lookups     int
+	}{
+		{"current grant and membership permit", route, original, nil, 1},
+		{"foreign identical alias is denied before authority", foreignAlias, original, ErrDenied, 0},
+		{"old positive membership no longer permits", route, stale, ErrDenied, 1},
+		{"fresh exact membership without subscribe grant is denied", route, freshWithoutGrant, ErrDenied, 1},
+		{"fresh exact membership and subscribe grant permit", route, fresh, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			facts = tc.observation
+			check(t, tc.key, tc.want, tc.lookups)
+		})
+	}
+}
