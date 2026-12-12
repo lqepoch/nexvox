@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/lqepoch/nexvox/internal/platform/devhost"
+	"github.com/lqepoch/nexvox/internal/platform/preflight"
 )
 
 func main() {
@@ -23,6 +24,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, out, errOut io.Writer) int {
+	if len(args) > 0 && args[0] == "verify-deployment" {
+		return verifyDeployment(ctx, args[1:], out, errOut, preflight.VerifyDeploymentArtifact)
+	}
 	if len(args) < 2 || args[0] != "--mode" {
 		_, _ = fmt.Fprintln(errOut, "use --mode local --fixture <owner-only JSON file> [--bind <literal loopback>]")
 		return 2
@@ -34,6 +38,21 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	if err := devhost.Run(ctx, args[2:], out, errOut, os.LookupEnv); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func verifyDeployment(ctx context.Context, args []string, out, errOut io.Writer, verify func(context.Context, string, string, string) error) int {
+	if len(args) != 3 {
+		_, _ = fmt.Fprintln(errOut, "use verify-deployment <candidate-file> <approval-manifest> <detached-signature>")
+		return 2
+	}
+	if err := verify(ctx, args[0], args[1], args[2]); err != nil {
+		_, _ = fmt.Fprintln(errOut, "deployment artifact verification failed")
+		return 1
+	}
+	if _, err := fmt.Fprintln(out, "matches trusted signed approval bytes; production not started"); err != nil {
 		return 1
 	}
 	return 0
