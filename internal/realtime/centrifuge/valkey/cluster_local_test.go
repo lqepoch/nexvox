@@ -32,8 +32,8 @@ import (
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
-// This fixture owns exactly three TLS primaries and six literal loopback ports.
-// 此夹具仅管理三个 TLS 主节点以及六个明确的环回端口。
+// This fixture owns three TLS primaries and optionally one planned-handoff replica.
+// 此夹具只管理三个 TLS 主节点及可选的计划交接副本。
 const (
 	clusterFixtureSize    = 3
 	clusterFixtureSlots   = 16384
@@ -43,6 +43,7 @@ const (
 
 type clusterLocalPeer struct {
 	addr, bus, id string
+	replicaOf     string
 	cert          *x509.Certificate
 	min, max      int
 }
@@ -50,7 +51,7 @@ type clusterLocalPeer struct {
 type clusterLocalFixture struct {
 	ctx   context.Context
 	tls   *tls.Config
-	nodes [clusterFixtureSize]clusterLocalPeer
+	nodes []clusterLocalPeer
 }
 
 // Supply only the server extracted from the project's checksum-pinned official
@@ -137,11 +138,15 @@ func issueClusterCert(t *testing.T, dir string, serial int64, issuer *clusterCer
 	return result
 }
 
-func newClusterLocalFixture(t *testing.T) *clusterLocalFixture {
+func newClusterLocalFixture(t *testing.T, withReplica bool) *clusterLocalFixture {
 	t.Helper()
 	dir := t.TempDir()
 	binary := clusterLocalBinary(t, dir)
-	ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
+	budget, size := 18*time.Second, clusterFixtureSize
+	if withReplica {
+		budget, size = 24*time.Second, clusterFixtureSize+1
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	t.Cleanup(cancel)
 	ca := issueClusterCert(t, dir, 1, nil)
 	client := issueClusterCert(t, dir, 2, &ca)
@@ -151,8 +156,8 @@ func newClusterLocalFixture(t *testing.T) *clusterLocalFixture {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.cert)
-	f := &clusterLocalFixture{ctx: ctx, tls: &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{clientPair}}}
-	var held [clusterFixtureSize * 2]net.Listener
+	f := &clusterLocalFixture{ctx: ctx, nodes: make([]clusterLocalPeer, size), tls: &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{clientPair}}}
+	held := make([]net.Listener, size*2)
 	for i := range held {
 		l, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -171,12 +176,19 @@ func newClusterLocalFixture(t *testing.T) *clusterLocalFixture {
 		_, port, _ := net.SplitHostPort(addr)
 		_, busPort, _ := net.SplitHostPort(bus)
 		f.nodes[i] = clusterLocalPeer{addr: addr, bus: bus, cert: cert.cert, min: i * clusterFixtureSlots / clusterFixtureSize, max: (i+1)*clusterFixtureSlots/clusterFixtureSize - 1}
+		if i >= clusterFixtureSize {
+			f.nodes[i].min, f.nodes[i].max = -1, -1
+		}
+		replication := ""
+		if withReplica {
+			replication = "tls-replication yes\n"
+		}
 		cfg := fmt.Sprintf(`bind 127.0.0.1
 protected-mode yes
 port 0
 tls-port %s
 tls-cluster yes
-tls-auth-clients yes
+%stls-auth-clients yes
 tls-protocols "TLSv1.2 TLSv1.3"
 tls-cert-file %q
 tls-key-file %q
@@ -191,7 +203,7 @@ cluster-node-timeout 3000
 save ""
 appendonly no
 daemonize no
-`, port, cert.certPath, cert.keyPath, ca.certPath, busPort, port, busPort)
+`, port, replication, cert.certPath, cert.keyPath, ca.certPath, busPort, port, busPort)
 		configPath := filepath.Join(nodeDir, "fixture.conf")
 		if err := os.WriteFile(configPath, []byte(cfg), 0600); err != nil {
 			t.Fatal(err)
@@ -235,7 +247,7 @@ daemonize no
 		if _, err := hex.DecodeString(n.id); err != nil || len(n.id) != 40 {
 			t.Fatal("invalid cluster node ID")
 		}
-		if f.must(t, i, "CLUSTER", "ADDSLOTSRANGE", strconv.Itoa(n.min), strconv.Itoa(n.max)) != "OK" {
+		if n.min >= 0 && f.must(t, i, "CLUSTER", "ADDSLOTSRANGE", strconv.Itoa(n.min), strconv.Itoa(n.max)) != "OK" {
 			t.Fatal("failed exact slot assignment")
 		}
 		if i != 0 {
@@ -246,7 +258,13 @@ daemonize no
 			}
 		}
 	}
-	waitCluster(t, ctx, func() bool {
+	f.waitExact(t)
+	return f
+}
+
+func (f *clusterLocalFixture) waitExact(t *testing.T) {
+	t.Helper()
+	waitCluster(t, f.ctx, func() bool {
 		ready := true
 		for i := range f.nodes {
 			raw, err := f.call(i, "CLUSTER", "NODES")
@@ -263,11 +281,10 @@ daemonize no
 			}
 			info = "\r\n" + info
 			ready = ready && exact && strings.Contains(info, "\r\ncluster_state:ok\r\n") &&
-				strings.Contains(info, "\r\ncluster_slots_assigned:16384\r\n") && strings.Contains(info, "\r\ncluster_size:3\r\n")
+				strings.Contains(info, "\r\ncluster_slots_assigned:16384\r\n") && strings.Contains(info, "\r\ncluster_size:3\r\n") && strings.Contains(info, fmt.Sprintf("\r\ncluster_known_nodes:%d\r\n", len(f.nodes)))
 		}
 		return ready
 	})
-	return f
 }
 
 func waitCluster(t *testing.T, ctx context.Context, fn func() bool) {
@@ -284,6 +301,10 @@ func waitCluster(t *testing.T, ctx context.Context, fn func() bool) {
 }
 
 func (f *clusterLocalFixture) call(i int, args ...string) (string, error) {
+	return f.exchange(i, false, args)
+}
+
+func (f *clusterLocalFixture) exchange(i int, readonly bool, args []string) (string, error) {
 	n := f.nodes[i]
 	dial := tls.Dialer{NetDialer: &net.Dialer{Timeout: 200 * time.Millisecond}, Config: f.tls}
 	conn, err := dial.DialContext(f.ctx, "tcp4", n.addr)
@@ -298,6 +319,15 @@ func (f *clusterLocalFixture) call(i int, args ...string) (string, error) {
 	if err := conn.SetDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
 		return "", err
 	}
+	reply := bufio.NewReader(io.LimitReader(conn, 16384))
+	if readonly {
+		if _, err := io.WriteString(conn, "*1\r\n$8\r\nREADONLY\r\n"); err != nil {
+			return "", err
+		}
+		if got, err := fixtureRESP(reply, false); err != nil || got != "OK" {
+			return "", errors.New("replica did not admit fixture READONLY")
+		}
+	}
 	var cmd strings.Builder
 	fmt.Fprintf(&cmd, "*%d\r\n", len(args))
 	for _, arg := range args {
@@ -306,7 +336,6 @@ func (f *clusterLocalFixture) call(i int, args ...string) (string, error) {
 	if _, err := io.WriteString(conn, cmd.String()); err != nil {
 		return "", err
 	}
-	reply := bufio.NewReader(io.LimitReader(conn, 16384))
 	return fixtureRESP(reply, true)
 }
 
@@ -381,25 +410,30 @@ func (f *clusterLocalFixture) exactTopology(self int, raw string) (bool, error) 
 			return false, errors.New("unknown or duplicate cluster peer announcement")
 		}
 		seen[endpoint] = true
-		flags := strings.Split(fields[2], ",")
-		if fields[0] != node.id || len(fields) != 9 || fields[3] != "-" || fields[7] != "connected" ||
-			fields[8] != fmt.Sprintf("%d-%d", node.min, node.max) {
+		role, parent, length := "master", "-", 8
+		if node.replicaOf != "" {
+			role, parent = "slave", node.replicaOf
+		}
+		if node.min >= 0 {
+			length = 9
+		}
+		if fields[0] != node.id || len(fields) != length || fields[3] != parent || fields[7] != "connected" ||
+			(node.min >= 0 && fields[8] != fmt.Sprintf("%d-%d", node.min, node.max)) {
 			complete = false
 			continue
 		}
 		if endpoint == f.nodes[self].addr {
-			if fields[2] != "myself,master" {
-				complete = false
-			}
-		} else if len(flags) != 1 || flags[0] != "master" {
+			role = "myself," + role
+		}
+		if fields[2] != role {
 			complete = false
 		}
 	}
-	return complete && len(seen) == clusterFixtureSize, nil
+	return complete && len(seen) == len(f.nodes), nil
 }
 
 func TestLocalValkeyTLSClusterOwnedTopology(t *testing.T) {
-	f := newClusterLocalFixture(t)
+	f := newClusterLocalFixture(t, false)
 	wrongCA := f.tls.Clone()
 	wrongCA.RootCAs = x509.NewCertPool()
 	noClient := f.tls.Clone()

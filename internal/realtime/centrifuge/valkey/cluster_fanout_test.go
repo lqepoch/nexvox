@@ -144,14 +144,28 @@ func checkClusterFanout(t *testing.T, f *clusterLocalFixture) {
 			routes[owner], topics[owner], wireNames[owner] = route, topic, fmt.Sprintf("%s.client.{%d}.%s", namespace, part, topic)
 		}
 	}
-	for _, topic := range topics {
+	firstOwner, primaryCount := -1, 0
+	for i, topic := range topics {
+		if f.nodes[i].min < 0 {
+			continue
+		}
+		primaryCount++
+		if firstOwner < 0 {
+			firstOwner = i
+		}
 		if topic == "" {
 			t.Fatal("bounded sample did not produce a route for every primary")
 		}
 		peerB.subscribe(t, topic, true)
 		peerA.subscribe(t, topic, false)
 	}
+	if primaryCount != clusterFixtureSize {
+		t.Fatal("unexpected primary count for application fanout")
+	}
 	for i, wire := range wireNames {
+		if f.nodes[i].min < 0 {
+			continue
+		}
 		waitCluster(t, appCtx, func() bool {
 			actual := f.must(t, i, "PUBSUB", "SHARDNUMSUB", wire)
 			name, n, ok := strings.Cut(actual, "\n")
@@ -165,7 +179,7 @@ func checkClusterFanout(t *testing.T, f *clusterLocalFixture) {
 	// The other tenant owns the same alias, and a successful reverse marker
 	// bounds the preceding rejection without sleeping for an absent frame.
 	// 另一租户使用相同别名；反向成功标记为此前拒绝提供有界观测，不等待不存在的帧。
-	other := clusterTestRoute(t, "tenant-b", routes[0].Channel().String())
+	other := clusterTestRoute(t, "tenant-b", routes[firstOwner].Channel().String())
 	otherTopic, err := adapter.WorldTopic(other)
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +188,9 @@ func checkClusterFanout(t *testing.T, f *clusterLocalFixture) {
 	peerB.subscribe(t, otherTopic, false)
 
 	for i, route := range routes {
+		if f.nodes[i].min < 0 {
+			continue
+		}
 		body := fmt.Appendf(nil, `{"fixture_id":"primary-%d"}`, i)
 		if err := appA.Publish(appCtx, route, body); err != nil {
 			t.Fatal("local cluster publication failed")
@@ -185,10 +202,10 @@ func checkClusterFanout(t *testing.T, f *clusterLocalFixture) {
 		t.Fatal("local cluster reverse marker failed")
 	}
 	peerA.expect(t, otherTopic, reverse)
-	if err := appA.Publish(appCtx, routes[0], []byte(`{"fixture_id":"final-tenant-a"}`)); err != nil {
+	if err := appA.Publish(appCtx, routes[firstOwner], []byte(`{"fixture_id":"final-tenant-a"}`)); err != nil {
 		t.Fatal("local cluster forward marker failed")
 	}
-	peerB.expect(t, topics[0], []byte(`{"fixture_id":"final-tenant-a"}`))
+	peerB.expect(t, topics[firstOwner], []byte(`{"fixture_id":"final-tenant-a"}`))
 	for i := range f.nodes {
 		ok, err := f.exactTopology(i, f.must(t, i, "CLUSTER", "NODES"))
 		if err != nil || !ok {
