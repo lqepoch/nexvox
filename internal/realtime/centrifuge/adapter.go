@@ -245,9 +245,16 @@ func New(cfg Config) (*Adapter, error) {
 			} else {
 				err = authorizeStream(policyCtx, cfg, subject, event)
 			}
-			if err != nil || owner != nil && owner.Err() != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
+			if owner != nil && owner.Err() != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
+				err = upstream.ErrorPermissionDenied
+			}
+			if err != nil {
 				recordAdmission(cfg.Diagnostics, false)
-				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
+				if owner != nil && err == upstream.DisconnectInvalidToken {
+					reply(upstream.SubscribeReply{}, upstream.DisconnectInvalidToken)
+				} else {
+					reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
+				}
 				return
 			}
 			if subscribeBudget != nil {
@@ -377,6 +384,11 @@ func authorizeProtectedWorld(ctx, owner context.Context, protected ProtectedWorl
 		return upstream.ErrorPermissionDenied
 	}
 	active, err := ref.Revalidate(ctx)
+	if errors.Is(err, identity.ErrUnauthenticated) {
+		// Only a definitive sealed revalidation denial invalidates this connection.
+		// 只有密封会话的明确复核拒绝才使当前连接失效。
+		return upstream.DisconnectInvalidToken
+	}
 	if err != nil || owner.Err() != nil || protected.Authorize(ctx, active.Actor, key) != nil {
 		return upstream.ErrorPermissionDenied
 	}
