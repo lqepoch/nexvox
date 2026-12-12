@@ -13,6 +13,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/dispatch"
 	"github.com/lqepoch/nexvox/internal/app/send"
+	"github.com/lqepoch/nexvox/internal/app/systemannouncement"
 	"github.com/lqepoch/nexvox/internal/app/trade"
 	"github.com/lqepoch/nexvox/internal/app/worldbroadcast"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
@@ -51,6 +52,7 @@ type TradeHistoryConfig struct {
 // Provide a loopback listener and HTTP timeouts in the enclosing server.
 // Config 要求为验证租户提供可信的身份验证器和策略。外部宿主需负责回环监听与 HTTP 超时。
 type Config struct {
+	System                      *systemannouncement.Config
 	Verify                      func(context.Context, string) (Identity, error)
 	Check                       func(context.Context, send.VerifiedActor, channel.WorldChannelKey, authorization.Action) error
 	Memory                      memory.Config
@@ -78,6 +80,7 @@ type Chat struct {
 	dispatcher  *dispatch.Dispatcher
 	trade       *trade.Service
 	worldDirect *worldbroadcast.Service
+	system      *systemannouncement.Service
 	closeOnce   sync.Once
 	closeErr    error
 }
@@ -110,6 +113,7 @@ func New(cfg Config) (*Chat, error) {
 		return nil, ErrConfig
 	}
 	var tradeService *trade.Service
+	var systemService *systemannouncement.Service
 	realtimeConfig := centrifuge.Config{
 		Authenticate:                verify.authenticateRealtime,
 		AuthorizeSubscribe:          policy.authorizeSubscribe,
@@ -155,12 +159,33 @@ func New(cfg Config) (*Chat, error) {
 			}
 		}
 	}
+	if cfg.System != nil {
+		systemConfig := *cfg.System
+		if systemConfig.Route.Scope().Tenant() != cfg.Dispatch.Tenant {
+			return nil, ErrConfig
+		}
+		realtimeConfig.AuthorizeSystemSubscribe = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
+			scope := systemConfig.Route.Scope()
+			if systemService == nil || subject.TenantID != scope.Tenant().String() {
+				return authorization.ErrDenied
+			}
+			return systemService.AuthorizeSubscribe(ctx, systemannouncement.Viewer{Scope: scope, Account: subject.UserID, ExpiresAt: subject.ExpiresAt}, key)
+		}
+	}
 	rt, err := centrifuge.New(realtimeConfig)
 	if err != nil {
 		return nil, errors.New("local chat realtime startup failed")
 	}
 	if cfg.Trade != nil {
 		tradeService, err = trade.New(*cfg.Trade, rt)
+		if err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
+		}
+	}
+	if cfg.System != nil {
+		systemService, err = systemannouncement.New(*cfg.System, rt)
 		if err != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
@@ -189,7 +214,7 @@ func New(cfg Config) (*Chat, error) {
 		defer cancel()
 		return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
 	}
-	chat := &Chat{sendHandler: handler, realtime: rt, dispatcher: d, trade: tradeService, worldDirect: worldDirect}
+	chat := &Chat{sendHandler: handler, realtime: rt, dispatcher: d, trade: tradeService, worldDirect: worldDirect, system: systemService}
 	chat.life.MarkReady()
 	return chat, nil
 }
@@ -331,3 +356,7 @@ func (r restSender) SendMessage(ctx context.Context, request httpapi.SendCommand
 		return httpapi.SendReceipt{}, httpapi.ErrUnavailable
 	}
 }
+
+// System exposes the configured ordinary announcement service, or nil.
+// System 返回已配置的普通公告服务，未配置时返回空。
+func (c *Chat) System() *systemannouncement.Service { return c.system }

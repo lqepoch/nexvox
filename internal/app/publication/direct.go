@@ -29,8 +29,11 @@ type DirectConfig struct {
 type DirectHooks struct {
 	Preflight    func(context.Context) (time.Time, error)
 	CheckContent func(context.Context) error
-	Admit        func(context.Context, time.Time) error
-	Publish      func(context.Context, []byte) error
+	// Encode optionally uses an application-owned, versioned frame; it must not perform I/O.
+	// Encode 可选择使用应用拥有的版本化信封，不得执行 I/O。
+	Encode  func(message.Envelope) ([]byte, error)
+	Admit   func(context.Context, time.Time) error
+	Publish func(context.Context, []byte) error
 }
 
 // RunDirect executes Class A publication once without a queue or receipt ledger.
@@ -72,8 +75,12 @@ func RunDirect(parent context.Context, body string, cfg DirectConfig, hooks Dire
 	if err != nil {
 		return message.ID{}, ErrDirectUnavailable
 	}
-	payload, err := Encode(env)
-	if err != nil {
+	encode := hooks.Encode
+	if encode == nil {
+		encode = Encode
+	}
+	payload, err := encode(env)
+	if err != nil || len(payload) == 0 || len(payload) > MaxBytes {
 		return message.ID{}, ErrDirectInvalid
 	}
 	if err := hooks.Admit(ctx, now); err != nil {

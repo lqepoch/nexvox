@@ -72,6 +72,7 @@ type fixtureJSON struct {
 	OwnBlocks      *ownBlocksFixtureJSON      `json:"ownBlocks"`
 	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
 	WorldMute      *worldMuteFixtureJSON      `json:"worldMute"`
+	System         *systemFixtureJSON         `json:"system"`
 }
 
 type fixture struct {
@@ -87,6 +88,7 @@ type fixture struct {
 	ownBlocks             *ownBlocksFixture
 	worldDirectQuota      int
 	worldMute             *worldMuteFixture
+	system                *systemFixture
 }
 
 func input(args []string) (netip.AddrPort, string, error) {
@@ -183,6 +185,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	system, err := loadSystemFixture(parsed, scope)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -191,6 +197,7 @@ func loadFixture(path string) (fixture, error) {
 		}
 	}
 	return fixture{
+		system:           system,
 		worldDirectQuota: worldQuota,
 		worldMute:        optionalWorldMute,
 		alliance:         optionalAlliance,
@@ -279,6 +286,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	expiresAt := time.Now().Add(30 * time.Minute)
 	chatSettings := chatConfig(cfg, expiresAt)
 	cfg.configureTrade(&chatSettings)
+	cfg.configureSystem(&chatSettings)
 	if diagnostics != nil {
 		chatSettings.Diagnostics = diagnostics
 	}
@@ -352,6 +360,23 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 			return errRuntime
 		}
 		mux.Handle("POST "+httpapi.WorldBroadcastPath, commandAdmission(&phase, handler))
+	}
+	if cfg.system != nil {
+		edge := systemHTTP{fixture: cfg.system, expires: expiresAt, owner: chat.System()}
+		if edge.owner == nil {
+			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+			defer cancel()
+			_ = chat.Close(shutdown)
+			return errRuntime
+		}
+		handler, err := httpapi.NewSystemAnnouncementHandler(edge, edge, chatSettings.Send.Timeout, chatSettings.Diagnostics)
+		if err != nil {
+			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+			defer cancel()
+			_ = chat.Close(shutdown)
+			return errRuntime
+		}
+		mux.Handle("POST "+httpapi.SystemAnnouncementPath, commandAdmission(&phase, handler))
 	}
 	if ownBlocksHTTP != nil {
 		mux.Handle("GET "+httpapi.OwnBlocksPath, commandAdmission(&phase, ownBlocksHTTP))

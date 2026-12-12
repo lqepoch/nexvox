@@ -312,3 +312,21 @@ Fresh JSON or Protobuf subscriptions use
 subscriptions to A and permits B; the separate Proximity assignment is
 unchanged. Existing subscriptions are not disconnected, and publishing,
 history, presence, recovery and production mode remain unchanged.
+
+### Optional ordinary System announcements
+
+The owner-only fixture can add
+`system: {writerBearer,writerId,allowView,publicationsPerMinute}`. The writer's
+credential and identity cannot be reused from player, membership, Trade,
+moderation, privacy, or location roles. The writer does not get player access;
+`allowView` separately allows the configured player to view this one channel.
+
+Send only `{body}` to
+`POST /v1/tenants/{tenantId}/worlds/{worldId}/system-channels/{channelId}/announcements`.
+With viewing enabled, the official JSON and Protobuf clients may subscribe to
+`v1:sy:<tenant>:<world>:<channel>`. The server emits a separate version 2
+`system_announcement` with a verified service sender, exact route identity,
+message ID and accepted timestamp. Sender fields are not accepted from the
+request. A positive response confirms broker publication, not delivery; there
+is no idempotent retry or persistence. This local mode does not enable GM or
+important System notifications, history, replay, presence, or production.

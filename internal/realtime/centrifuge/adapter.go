@@ -88,6 +88,7 @@ type Config struct {
 	AuthorizeRaidSubscribe      AuthorizeTypedSubscribe
 	AuthorizeMapSubscribe       AuthorizeTypedSubscribe
 	AuthorizeProximitySubscribe AuthorizeTypedSubscribe
+	AuthorizeSystemSubscribe    AuthorizeTypedSubscribe
 	AttachBroker                BrokerAttachment
 	Diagnostics                 DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
@@ -97,6 +98,7 @@ type Config struct {
 type Adapter struct {
 	node           *upstream.Node
 	tradeEnabled   bool
+	systemEnabled  bool
 	tradeHistory   TradeHistoryConfig
 	protectedWorld bool
 	handler        http.Handler
@@ -132,7 +134,7 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
 			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil ||
 			cfg.AuthorizeGuildSubscribe != nil || cfg.AuthorizePartySubscribe != nil || cfg.AuthorizeRaidSubscribe != nil ||
-			cfg.AuthorizeMapSubscribe != nil || cfg.AuthorizeProximitySubscribe != nil || cfg.AttachBroker != nil {
+			cfg.AuthorizeMapSubscribe != nil || cfg.AuthorizeProximitySubscribe != nil || cfg.AuthorizeSystemSubscribe != nil || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
 	} else if cfg.Authenticate == nil {
@@ -242,6 +244,7 @@ func New(cfg Config) (*Adapter, error) {
 	return &Adapter{
 		node:           node,
 		tradeEnabled:   cfg.AuthorizeTradeSubscribe != nil,
+		systemEnabled:  cfg.AuthorizeSystemSubscribe != nil,
 		tradeHistory:   tradeHistory,
 		protectedWorld: protected.Bind != nil,
 		release:        release,
@@ -359,6 +362,10 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 			if cfg.AuthorizeProximitySubscribe != nil {
 				return cfg.AuthorizeProximitySubscribe(ctx, subject, key)
 			}
+		case channel.KindSystem:
+			if cfg.AuthorizeSystemSubscribe != nil {
+				return cfg.AuthorizeSystemSubscribe(ctx, subject, key)
+			}
 		}
 		return upstream.ErrorPermissionDenied
 	default:
@@ -389,6 +396,17 @@ func (a *Adapter) PublishTrade(ctx context.Context, key channel.RoutingKey, payl
 		return a.publishJSON(ctx, topic, nil, payload, upstream.WithHistory(a.tradeHistory.Size, a.tradeHistory.TTL))
 	}
 	return a.publishJSON(ctx, topic, err, payload)
+}
+
+// PublishSystem forwards the trusted application's original System frame without history.
+// PublishSystem 按原样转发可信应用的系统帧，不保留历史。
+func (a *Adapter) PublishSystem(ctx context.Context, key channel.RoutingKey, payload []byte) error {
+	if !a.systemEnabled || !key.Valid() || key.Kind() != channel.KindSystem {
+		return upstream.ErrorPermissionDenied
+	}
+	scope := key.Scope()
+	topic := "v1:sy:" + scope.Tenant().String() + ":" + scope.World().String() + ":" + key.ID().String()
+	return a.publishJSON(ctx, topic, nil, payload)
 }
 
 func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error, payload []byte, opts ...upstream.PublishOption) error {
@@ -504,6 +522,8 @@ func parseTypedTopic(topic string) (channel.RoutingKey, error) {
 		kind = channel.KindMap
 	case "px":
 		kind = channel.KindProximity
+	case "sy":
+		kind = channel.KindSystem
 	default:
 		return invalid, channel.ErrInvalidID
 	}

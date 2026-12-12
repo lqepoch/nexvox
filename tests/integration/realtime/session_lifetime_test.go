@@ -161,6 +161,11 @@ func TestExistingWebSocketNewSubscribeRechecksRevocation(t *testing.T) {
 			b := openParityPeer(ctx, t, endpoint, codec)
 			expectSessionConnect(ctx, t, b, "tenant-b-token", nil)
 			expectSessionSubscribe(ctx, t, b, 2, bTopic)
+			// Fence subscription setup with a later reply on that same socket.
+			// 通过同一连接上的后续响应确认订阅初始化完成。
+			b.expectDenied(ctx, t, &protocol.Command{Id: 3, Publish: &protocol.PublishRequest{
+				Channel: bTopic, Data: []byte(`{"via":"client"}`),
+			}})
 			data := []byte(`{"checked":"unrelated-tenant-still-live"}`)
 			if err := host.Publish(ctx, bKey, data); err != nil {
 				t.Fatal(err)
