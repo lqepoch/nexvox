@@ -133,6 +133,10 @@ func TestProtectedWorldRejectsEachTypedSubscribeSlot(t *testing.T) {
 		return identity.SessionReference{}, errors.New("unexpected bind")
 	}
 	protected := &ProtectedWorldConfig{
+		Admit: func() (context.Context, func(), bool) {
+			t.Error("constructor acquired a protected admission lease")
+			return nil, nil, false
+		},
 		Bind: bind,
 		Authorize: func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error {
 			t.Error("constructor invoked the protected World authorizer")

@@ -92,9 +92,16 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if err != nil {
 		return nil, ErrConfig
 	}
+	var phase lifecycle.Lifecycle
 	rt, err := centrifuge.New(centrifuge.Config{
-		ProtectedWorld: &centrifuge.ProtectedWorldConfig{Bind: sessions.Bind, Authorize: cfg.Authorize},
-		Diagnostics:    cfg.Diagnostics,
+		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
+			Bind: sessions.Bind, Authorize: cfg.Authorize,
+			Admit: func() (context.Context, func(), bool) {
+				complete, accepted := phase.Admit()
+				return authority, complete, accepted
+			},
+		},
+		Diagnostics: cfg.Diagnostics,
 	})
 	if err != nil {
 		return nil, ErrConfig
@@ -106,7 +113,6 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			_ = rt.Shutdown(cleanup)
 		}
 	}()
-	var phase lifecycle.Lifecycle
 	mux := http.NewServeMux()
 	mux.Handle(httpapi.ProtectedExchangePath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
@@ -178,12 +184,12 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 func (h *Host) Addr() netip.AddrPort { return h.addr }
 
 // Wait waits for the existing owner to cancel or Serve to finish, plus bounded cleanup.
-// Success confirms admitted HTTP exchanges drained and the realtime node shut down.
-// It does not prove independently owned WSS providers have stopped; an error also
-// leaves HTTP exchange drain unconfirmed.
+// Success confirms admitted HTTPS and synchronous WSS authority operations drained
+// and the realtime node shut down. An error is not proof of drain, and provider-owned
+// asynchronous work is outside the contract.
 // Wait 等待现有所有者取消或 Serve 结束，以及有界清理。
-// 成功确认已准入的 HTTP 交换排空且实时节点关闭，但不证明独立管理的
-// WSS 提供方已停止；返回错误也不能确认 HTTP 交换已排空。
+// 成功确认已准入的 HTTPS 及同步 WSS 权威操作排空、实时节点关闭。
+// 错误不能证明排空，也不涵盖提供方自有的异步任务。
 func (h *Host) Wait() error { <-h.done; return h.result }
 
 // ownedExchange cancels only provider work, preserving HTTP response and WSS drain ownership.
