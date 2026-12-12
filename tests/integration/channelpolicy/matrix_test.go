@@ -183,7 +183,7 @@ func TestSyntheticChannelScenarioMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		store, err := memory.NewPrivateMessageFixture(2, 2, clock)
+		store, err := memory.NewPrivateMessageFixture(2, 3, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -213,24 +213,30 @@ func TestSyntheticChannelScenarioMatrix(t *testing.T) {
 				t.Fatalf("moderation change: %d %v", rev, err)
 			}
 		}
-		denyRetries := func() {
+		unused, err := message.ParseID("matrix-unused-key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		freshForward, freshBackward := forward, backward
+		freshForward.RetryKey, freshBackward.RetryKey = unused, unused
+		denyBlocked := func() {
 			t.Helper()
-			for _, command := range []privatemessage.Request{forward, backward} {
+			for _, command := range []privatemessage.Request{forward, backward, freshForward, freshBackward} {
 				if got, err := svc.Send(ctx, command); got != (privatemessage.Receipt{}) || err != privatemessage.ErrDenied {
-					t.Fatalf("blocked exact retry obtained any acceptance: %v", err)
+					t.Fatalf("blocked send obtained any acceptance: %v", err)
 				}
 			}
 			if appender.calls != 2 {
-				t.Fatal("blocked retries consulted underlying receipt/append")
+				t.Fatal("blocked sends consulted underlying receipt/append")
 			}
 		}
 		// Sequenced local composition only: this does not prove that the distinct
 		// moderation store and private append writer share a commit-time fence.
 		// 仅验证有序本地组装，不证明独立审核存储与私信写入共享提交时栅栏。
 		change(ap, bp, moderation.Block, 0)
-		denyRetries()
+		denyBlocked()
 		change(bp, ap, moderation.Unblock, 0)
-		denyRetries()
+		denyBlocked()
 		check(t, trade, authorization.Publish, nil)
 		change(ap, bp, moderation.Unblock, 1)
 		for _, want := range []struct {
@@ -240,6 +246,18 @@ func TestSyntheticChannelScenarioMatrix(t *testing.T) {
 			if got, err := svc.Send(ctx, want.command); err != nil || got != want.receipt {
 				t.Fatalf("owner lift did not permit exact original retry: %v", err)
 			}
+		}
+		// An unused retry key denied under the block was never submitted to the writer.
+		// 封锁期间拒绝的未使用重试键从未提交给写入层。
+		fresh, err := svc.Send(ctx, freshForward)
+		if err != nil || fresh.ID.String() == "" || fresh.ID == first.ID || fresh.ID == second.ID {
+			t.Fatalf("formerly denied unused key did not yield a new receipt: %v", err)
+		}
+		if got, err := svc.Send(ctx, freshForward); err != nil || got != fresh {
+			t.Fatalf("newly accepted send did not replay the same receipt: %v", err)
+		}
+		if appender.calls != 6 {
+			t.Fatalf("unexpected total append calls: %d", appender.calls)
 		}
 	})
 }
