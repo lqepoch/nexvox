@@ -4,7 +4,6 @@ package systemannouncement
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -166,34 +165,13 @@ func (s *Service) Announce(ctx context.Context, actor Writer, route channel.Rout
 				return ErrUnavailable
 			}
 		},
-		Encode: s.encode,
+		Encode: func(envelope message.Envelope) ([]byte, error) {
+			return publication.EncodeSystemAnnouncementV2(route, s.cfg.SenderID, envelope)
+		},
 		Admit: func(op context.Context, encodedAt time.Time) error {
 			_, err := s.admit(op, actor, route, encodedAt)
 			return err
 		},
 		Publish: func(op context.Context, payload []byte) error { return s.publisher.PublishSystem(op, route, payload) },
-	})
-}
-
-type frame struct {
-	ProtocolVersion int       `json:"protocol_version"`
-	MessageType     string    `json:"message_type"`
-	SenderKind      string    `json:"sender_kind"`
-	SenderID        string    `json:"sender_id"`
-	TenantID        string    `json:"tenant_id"`
-	WorldID         string    `json:"world_id"`
-	ChannelKind     string    `json:"channel_kind"`
-	ChannelID       string    `json:"channel_id"`
-	MessageID       string    `json:"message_id"`
-	Body            string    `json:"body"`
-	AcceptedAt      time.Time `json:"accepted_at"`
-}
-
-func (s *Service) encode(m message.Envelope) ([]byte, error) {
-	route := s.cfg.Route
-	return json.Marshal(frame{
-		ProtocolVersion: 2, MessageType: "system_announcement", SenderKind: "service", SenderID: s.cfg.SenderID,
-		TenantID: route.Scope().Tenant().String(), WorldID: route.Scope().World().String(), ChannelKind: "system",
-		ChannelID: route.ID().String(), MessageID: m.ID().String(), Body: m.Body(), AcceptedAt: m.AcceptedAt().UTC(),
 	})
 }
