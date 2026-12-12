@@ -108,6 +108,17 @@ func checkSource(path string, source []byte) ([]string, error) {
 							isLiteral(n.Args[1], token.STRING, `"runtime mode unavailable; currently supported: local"`):
 							exempt[n.Fun] = true
 						}
+					case path == "cmd/nexvox/main.go" && f.Name.Name == "verifyDeployment":
+						// This offline protocol may emit only its fixed status and usage results.
+						// 此离线协议仅允许输出固定状态和用法结果。
+						switch {
+						case isParameter(n.Args[0], f, "out") &&
+							isLiteral(n.Args[1], token.STRING, `"matches trusted signed approval bytes; production not started"`),
+							isParameter(n.Args[0], f, "errOut") &&
+								(isLiteral(n.Args[1], token.STRING, `"use verify-deployment <candidate-file> <approval-manifest> <detached-signature>"`) ||
+									isLiteral(n.Args[1], token.STRING, `"deployment artifact verification failed"`)):
+							exempt[n.Fun] = true
+						}
 					case path == "internal/platform/devhost/main.go" && f.Name.Name == "run" && isName(n.Args[0], "output"):
 						if add, ok := n.Args[1].(*ast.BinaryExpr); ok && add.Op == token.ADD &&
 							(isLiteral(add.X, token.STRING, `"http://"`) || isLiteral(add.X, token.STRING, `"https://"`)) &&
@@ -180,6 +191,21 @@ func isLiteral(expr ast.Expr, kind token.Token, value string) bool {
 	return ok && lit.Kind == kind && lit.Value == value
 }
 
+func isParameter(expr ast.Expr, f *ast.FuncDecl, name string) bool {
+	id, ok := expr.(*ast.Ident)
+	if !ok || id.Name != name || id.Obj == nil || f.Type.Params == nil {
+		return false
+	}
+	for _, field := range f.Type.Params.List {
+		for _, param := range field.Names {
+			if param.Name == name && param.Obj == id.Obj {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // TestLocalTLSReadinessDoesNotBroadenOutput ensures the exemption is only for
 // the literal schemes on the existing readiness writer and address variable.
 // TestLocalTLSReadinessDoesNotBroadenOutput 确保例外仅限现有就绪写出及地址变量的字面协议。
@@ -200,6 +226,40 @@ func TestLocalTLSReadinessDoesNotBroadenOutput(t *testing.T) {
 			issues, err := checkSource("internal/platform/devhost/main.go", source)
 			if err != nil || (len(issues) == 0) != test.allowed {
 				t.Fatalf("unexpected readiness exemption: %v %v", err, issues)
+			}
+		})
+	}
+}
+
+func TestOfflineDeploymentOutputDoesNotBroadenDiagnosticBoundary(t *testing.T) {
+	const (
+		usage   = `"use verify-deployment <candidate-file> <approval-manifest> <detached-signature>"`
+		failure = `"deployment artifact verification failed"`
+		success = `"matches trusted signed approval bytes; production not started"`
+	)
+	for _, test := range []struct {
+		name, file, function, statement string
+		allowed                         bool
+	}{
+		{"fixed usage", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(errOut, ` + usage + `)`, true},
+		{"fixed failure", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(errOut, ` + failure + `)`, true},
+		{"fixed success", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(out, ` + success + `)`, true},
+		{"raw error", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(errOut, err)`, false},
+		{"raw path", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(errOut, candidate)`, false},
+		{"dynamic success", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(out, result)`, false},
+		{"different literal", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(out, "deployment started")`, false},
+		{"concatenated input", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(errOut, ` + failure + `+candidate)`, false},
+		{"wrong writer", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(out, ` + failure + `)`, false},
+		{"wrong writer reversed", "cmd/nexvox/main.go", "verifyDeployment", `fmt.Fprintln(errOut, ` + success + `)`, false},
+		{"shadow writer", "cmd/nexvox/main.go", "verifyDeployment", `{ out := alternate; fmt.Fprintln(out, ` + success + `) }`, false},
+		{"different function", "cmd/nexvox/main.go", "other", `fmt.Fprintln(out, ` + success + `)`, false},
+		{"different file", "cmd/nexvox/other.go", "verifyDeployment", `fmt.Fprintln(out, ` + success + `)`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := []byte("package main\nimport \"fmt\"\nfunc " + test.function + "(out, errOut any){ " + test.statement + " }")
+			issues, err := checkSource(test.file, source)
+			if err != nil || (len(issues) == 0) != test.allowed {
+				t.Fatalf("unexpected offline-deployment exemption: %v %v", err, issues)
 			}
 		})
 	}
