@@ -31,6 +31,8 @@ import (
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
+	"github.com/lqepoch/nexvox/internal/app/sessionrevocation"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
@@ -178,6 +180,22 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 	if err := seed(ctx, bound); err != nil {
 		t.Fatal(err)
 	}
+	writer, err := NewProtectedGeneration(table, client, bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal, err := sessionregistry.NewPrincipal(tenant, account.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoker, err := sessionrevocation.New(writer, sessionrevocation.Config{
+		AuthorityTimeout: time.Second, ReconcileTimeout: time.Second,
+		Registry: sessionregistry.Config{GlobalLimit: 1, PerUserLimit: 1, ConcurrentNotify: 1,
+			Timeout: time.Second, RetryDelay: time.Second, Now: time.Now},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var rotateOnRead, cutover atomic.Bool
 	var reads, policyCalls atomic.Int64
 	barrier := &protectedWriteBarrier{
@@ -187,10 +205,9 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 			if !rotateOnRead.CompareAndSwap(true, false) {
 				return nil
 			}
-			next := bound
-			next.Generation++
-			err := seed(ctx, next)
-			cutover.Store(err == nil)
+			result, err := revoker.Revoke(ctx, principal, bound.Generation)
+			cutover.Store(err == nil && result.Evidence == sessionrevocation.AdvancedByThisCall &&
+				result.Generation == bound.Generation+1)
 			return err
 		},
 	}
