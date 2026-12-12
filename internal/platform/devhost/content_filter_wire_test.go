@@ -22,6 +22,7 @@ func TestActualLocalContentFilterRejectsEveryMountedPublishPath(t *testing.T) {
 	doc := fixtureWithAllRoles(t)
 	doc.Tenant, doc.World, doc.Channel = "test-tenant", "test-world", "test-chat"
 	doc.SensitiveTerms = jsontext.Value(`["` + blocked + `"]`)
+	doc.MaxTextBytes = jsontext.Value(`32`)
 	file := filepath.Join(t.TempDir(), "owned.json")
 	fixtureData, err := json.Marshal(doc)
 	if err != nil || os.WriteFile(file, fixtureData, 0600) != nil {
@@ -90,22 +91,32 @@ func TestActualLocalContentFilterRejectsEveryMountedPublishPath(t *testing.T) {
 		return reply
 	}
 	const syPath = "/v1/tenants/test-tenant/worlds/test-world/system-channels/test-chat/announcements"
+	asciiLimit := strings.Repeat("a", 32)
+	utf8Limit := strings.Repeat("界", 10) + "ab"
+	asciiTooLong := asciiLimit + "a"
+	utf8TooLong := utf8Limit + "a"
 	legacy(blocked, http.StatusForbidden)
 	direct(worldDirectPath, doc.Bearer, blocked, http.StatusNotFound)
 	direct(tradeBase+"/broadcasts", doc.Bearer, blocked, http.StatusNotFound)
 	direct(syPath, doc.System.WriterBearer, blocked, http.StatusNotFound)
-	corrected := legacy("legacy allowed", http.StatusAccepted)
-	requireTradeFrame(t, world, topic, corrected.ID, "legacy allowed")
+	for _, over := range []string{asciiTooLong, utf8TooLong} {
+		legacy(over, http.StatusForbidden)
+		direct(worldDirectPath, doc.Bearer, over, http.StatusNotFound)
+		direct(tradeBase+"/broadcasts", doc.Bearer, over, http.StatusNotFound)
+		direct(syPath, doc.System.WriterBearer, over, http.StatusNotFound)
+	}
+	corrected := legacy(utf8Limit, http.StatusAccepted)
+	requireTradeFrame(t, world, topic, corrected.ID, utf8Limit)
 	legacy(blocked, http.StatusForbidden)
-	if replay := legacy("legacy allowed", http.StatusAccepted); replay.ID != corrected.ID {
+	if replay := legacy(utf8Limit, http.StatusAccepted); replay.ID != corrected.ID {
 		t.Fatal("exact corrected replay lost original ID")
 	}
-	worldAck := direct(worldDirectPath, doc.Bearer, "world allowed", http.StatusOK)
-	tradeAck := direct(tradeBase+"/broadcasts", doc.Bearer, "trade allowed", http.StatusOK)
-	systemAck := direct(syPath, doc.System.WriterBearer, "system allowed", http.StatusOK)
-	requireTradeFrame(t, world, topic, worldAck.ID, "world allowed")
-	requireTradeFrame(t, tradePeer, tradeSocketTopic, tradeAck.ID, "trade allowed")
-	requireTradeFrame(t, system, systopic, systemAck.ID, "system allowed")
+	worldAck := direct(worldDirectPath, doc.Bearer, asciiLimit, http.StatusOK)
+	tradeAck := direct(tradeBase+"/broadcasts", doc.Bearer, utf8Limit, http.StatusOK)
+	systemAck := direct(syPath, doc.System.WriterBearer, asciiLimit, http.StatusOK)
+	requireTradeFrame(t, world, topic, worldAck.ID, asciiLimit)
+	requireTradeFrame(t, tradePeer, tradeSocketTopic, tradeAck.ID, utf8Limit)
+	requireTradeFrame(t, system, systopic, systemAck.ID, asciiLimit)
 
 	_ = system.Close()
 	_ = tradePeer.Close()
@@ -122,11 +133,12 @@ func TestActualLocalContentFilterRejectsEveryMountedPublishPath(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("host did not exit")
 	}
-	if started.String() != origin+"\n" || stderr.Len() == 0 || strings.Contains(stderr.String(), blocked) || strings.Contains(stderr.String(), " allowed") ||
+	if started.String() != origin+"\n" || stderr.Len() == 0 || strings.Contains(stderr.String(), blocked) || strings.Contains(stderr.String(), asciiLimit) || strings.Contains(stderr.String(), utf8Limit) ||
 		strings.Contains(stderr.String(), doc.Bearer) || strings.Contains(stderr.String(), doc.System.WriterBearer) {
 		t.Fatal("diagnostics missed or leaked content/credentials")
 	}
 	doc.SensitiveTerms = nil
+	doc.MaxTextBytes = nil
 	disabled, err := json.Marshal(doc)
 	if err != nil || os.WriteFile(file, disabled, 0600) != nil {
 		t.Fatal("write filter-disabled fixture")
@@ -137,5 +149,8 @@ func TestActualLocalContentFilterRejectsEveryMountedPublishPath(t *testing.T) {
 	if code != http.StatusAccepted || reply.ID == "" {
 		t.Fatalf("disabled filter changed legacy admission: %d", code)
 	}
-
+	code, reply = testPost(t, client, disabledOrigin, restPath, doc.Bearer, "disabled-cap", utf8TooLong, false, false)
+	if code != http.StatusAccepted || reply.ID == "" {
+		t.Fatalf("disabled byte limit changed legacy admission: %d", code)
+	}
 }

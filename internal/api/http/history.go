@@ -27,6 +27,9 @@ const (
 // HistoryConfig sets the default page size, absolute per-request cap, and dependency time budget.
 // HistoryConfig 设置默认分页大小、单次请求上限和依赖调用时限。
 type HistoryConfig struct {
+	// OnlyRoute optionally conceals all other routes before inspecting the query.
+	// OnlyRoute 可选地在检查查询前隐藏所有其他路由。
+	OnlyRoute       channel.WorldChannelKey
 	DefaultPageSize uint32
 	MaxPageSize     uint32
 	Timeout         time.Duration
@@ -68,7 +71,8 @@ type historyHandler struct {
 // NewHistoryHandler 按明确的分页和时限构造 GET 历史处理器。
 func NewHistoryHandler(auth Authenticator, history Historian, config HistoryConfig) (http.Handler, error) {
 	if auth == nil || history == nil || config.Timeout <= 0 || config.DefaultPageSize == 0 ||
-		config.DefaultPageSize > config.MaxPageSize || config.MaxPageSize > maxHistoryPageSize {
+		config.DefaultPageSize > config.MaxPageSize || config.MaxPageSize > maxHistoryPageSize ||
+		(config.OnlyRoute != (channel.WorldChannelKey{}) && !config.OnlyRoute.Valid()) {
 		return nil, ErrUnavailable
 	}
 	return &historyHandler{auth: auth, history: history, config: config}, nil
@@ -118,8 +122,13 @@ func (h *historyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, err)
 		return
 	}
-	if key.Tenant() != actor.Tenant {
+	if key.Tenant() != actor.Tenant || (h.config.OnlyRoute != (channel.WorldChannelKey{}) && key != h.config.OnlyRoute) {
 		writeFailure(w, ErrNotFound)
+		return
+	}
+	if h.config.OnlyRoute != (channel.WorldChannelKey{}) &&
+		(r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(r.Header.Values("Idempotency-Key")) != 0) {
+		writeFailure(w, ErrInvalidRequest)
 		return
 	}
 	size, cursor, err := parseHistoryQuery(r.URL.RawQuery, h.config)
