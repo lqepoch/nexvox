@@ -67,7 +67,7 @@ type Repository struct {
 	table       string
 	layout      OutboxLayout
 	diagnostics *logging.Pump
-	legacyFence *legacyWriteFence
+	writeFence  *routeWriteFence
 }
 
 // Receipt is the confirmed original message for a logical write request.
@@ -93,11 +93,12 @@ func NewRepositoryWithLayout(client Client, table string, layout OutboxLayout) (
 	return &Repository{client: client, table: table, layout: layout}, nil
 }
 
-// Append commits three conditional puts and optionally checks the writer epoch.
+// Append commits the three stock conditional puts. An explicitly selected mode
+// can also check the writer epoch and write a history pointer.
 // If the write may have succeeded, it
 // reads the authoritative receipt with strong consistency. An absent receipt
 // cannot disprove an ambiguous write still in flight.
-// Append 提交三个条件写入，可选校验写入代次。如写入可能成功，则强一致读取权威回执。
+// Append 提交三个原有条件写入。显式模式还可校验代次并写入历史指针。如写入可能成功，则强一致读取权威回执。
 // 没有读到回执，并不证明尚在途中的写入一定失败。
 func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
 	receipt, err := r.append(ctx, route, actor, idempotencyKey, envelope)
@@ -110,7 +111,7 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
 	body := envelope.Body()
 	accepted, err := envelope.AcceptedAt().MarshalText()
-	if err != nil || !route.Valid() || (r.legacyFence != nil && route != r.legacyFence.route) || !validID(actor) || !validID(idempotencyKey) ||
+	if err != nil || !route.Valid() || (r.writeFence != nil && route != r.writeFence.route) || !validID(actor) || !validID(idempotencyKey) ||
 		envelope.ID().String() == "" || envelope.AcceptedAt().IsZero() || len(body) > maxBodyBytes || !utf8.ValidString(body) {
 		return Receipt{}, ErrInvalid
 	}
@@ -137,11 +138,25 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	receipt["body_hash"] = str(hash(body))
 
 	items := []types.TransactWriteItem{r.put(msg), r.put(outbox), r.put(receipt)}
-	if r.legacyFence != nil {
+	if r.writeFence != nil {
 		// Version the SDK request, not its logical receipt key or intent.
 		// 对 SDK 请求分版本，不更改逻辑回执键或意图。
-		items = append([]types.TransactWriteItem{r.legacyFence.condition(r.table)}, items...)
-		token = r.legacyFence.writeToken(token)
+		items = append([]types.TransactWriteItem{r.writeFence.condition(r.table)}, items...)
+		if layout := r.writeFence.history; layout != nil {
+			pointer, err := PlanHistoryPointerPut(r.table, *layout, route, r.writeFence.epoch, envelope)
+			if err != nil {
+				return Receipt{}, ErrInvalid
+			}
+			// These immutable attributes describe only this committed write.
+			// They do not change logical reconciliation or establish route coverage.
+			// 这些不可变字段只描述本次提交，不改变逻辑对账，也不证明路由覆盖。
+			receipt["write_profile"] = str(indexedWriterProfile)
+			receipt["writer_epoch"] = number(int64(r.writeFence.epoch))
+			token = r.writeFence.historyWriteToken(token, pointer.Put.Item)
+			items = append(items, pointer)
+		} else {
+			token = r.writeFence.writeToken(token)
+		}
 	}
 	_, writeErr := r.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		ClientRequestToken: &token,
