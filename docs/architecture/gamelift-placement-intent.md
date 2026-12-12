@@ -1,7 +1,10 @@
-# Dormant GameLift placement intent contract
+# GameLift placement design record
 
-**Proposed; not a deployment or authorization.** Extends the durable
-placement-ID rule in [AWS integration](aws-integration.md), not the native
+**Outside the NexVox chat runtime.** The unused pure prototype and its tests
+were removed because neither executable nor any supported caller used them.
+The rules below remain proposed requirements for a separately owned gameplay
+control plane, not implemented capabilities or evidence of deployment. They
+extend the durable placement-ID rule in [AWS integration](aws-integration.md), not the native
 Server SDK's process lifecycle. Game placement belongs to a gameplay control
 plane, not a prerequisite for NexVox chat. WebSocket connect, reconnect and
 subscribe neither initiate a placement nor consume a GameLift PlayerSession.
@@ -22,8 +25,8 @@ The Managed EC2 topology alone does not confer authority over a gameplay queue.
   caller-supplied placement ID is globally unique across Regions, may not
   be reused, and accepts 1–48 ASCII letters, digits and hyphens.
   [AWS StartGameSessionPlacement](https://docs.aws.amazon.com/gameliftservers/latest/apireference/API_StartGameSessionPlacement.html)
-- Model in standard Go types in the application layer (near send and its
-  trusted actor/port split), without SDK or transport dependencies. A verified
+- Model the intent contract in the separate gameplay owner, not in chat or a
+  transport adapter. A verified
   actor enters an explicit tenant/intent authorization check before any store
   read or write; foreign, unknown or concealed requests must not disclose an
   ID or state. A separately trusted worker can only dispatch to the immutable
@@ -33,9 +36,8 @@ The Managed EC2 topology alone does not confer authority over a gameplay queue.
   intent key. It holds an immutable fingerprint of the canonical gameplay
   command, principal and trusted target ID/config epoch, an assigned provider
   ID, status and revision. A separate uniqueness invariant rejects collisions
-  across tenant keys before sending. The initial slice uses an injected
-  allocator and compare-and-swap store; a fake proves neither durability nor
-  global uniqueness. Persist no raw provider errors, endpoints, secrets,
+  across tenant keys before sending. A future implementation needs an allocator and a durable compare-and-swap
+  store; a fake proves neither durability nor global uniqueness. Persist no raw provider errors, endpoints, secrets,
   player tokens, or personal information.
 
 | State | Event | Proposed decision |
@@ -58,17 +60,16 @@ proves none of them. Resume
 from current committed revision after CAS contention within the same
 budget. Exhaustion enters reconcile-held: pause active Describe without
 implying provider failure. Only matched authoritative terminal evidence
-may resolve the held record; duplicates or PENDING do not unpause it. The
-first pure slice models neither persisted hold state nor event admission. Conservatively,
+may resolve the held record; duplicates or PENDING do not unpause it. Conservatively,
 a crash after the CAS but before dispatch can leave the intent held despite
-no actual request. The first slice intentionally trades liveness for
-preventing duplicate submissions, not exactly-once transport. A proven
+no actual request. This proposal trades liveness for preventing duplicate submissions; it does
+not provide exactly-once transport. A proven
 pre-transmission error classification or a separate withdrawal design
 would require review before allowing another path.
 
 AWS exposes PENDING and four terminal statuses. FULFILLED is not chat
 readiness, client delivery or permission to reveal connect details. A local
-deadline is not provider TIMED_OUT, and the first slice never calls Stop.
+deadline is not provider TIMED_OUT. Stop is not part of this design record.
 An eventual Stop design must distinguish canceling a pending placement from
 terminating an already-running game that races cancellation.
 [AWS placement status](https://docs.aws.amazon.com/gameliftservers/latest/apireference/API_GameSessionPlacement.html),
@@ -92,8 +93,7 @@ about provider retention, event order, or when not-found is permanent.
 
 ## Unresolved decisions before activation
 
-- Which gameplay service owns placement and what actor or event may submit;
-  whether NexVox's first production rollout requires placement at all.
+- Which separate gameplay service owns placement and what actor or event may submit.
 - Canonical gameplay inputs; account/Region/queue approval, durable store and
   globally safe allocation and tombstone retention. Provider ID is never
   reusable merely because an application key expired.

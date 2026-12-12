@@ -6,4 +6,10 @@
 
 **Valkey:** verify Redis-compatible commands, TLS and slot behavior with real failover; [IAM authentication](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/auth-iam.html) uses 15-minute tokens and a 12-hour connection limit. Upstream credential callback on new connections alone does not prove live reauthentication. No managed compatibility claim without network/TLS/failover evidence. [GameLift networks](https://docs.aws.amazon.com/gameliftservers/latest/developerguide/gamelift-sdk-server-resources.html) do not support VPC peering for managed containers; choose customer-VPC chat by default. Prove adjunct, sidecar and independent topology one at a time using approved sandbox resources.
 
-Store a unique placement ID before submit; on timeout reconcile the same placement, never start a replacement without knowing prior state. Keep durable application idempotency beyond the SDK transaction token window. Budget alerts are not hard ceilings; an approved sandbox needs bounded sizes, expiry/cleanup watchdog, and post-run inventory evidence.
+Game-session placement is not part of chat. If a separate gameplay service
+needs it, follow the [placement design record](gamelift-placement-intent.md).
+Neither chat executable starts placement. The GameLift Server SDK lifecycle
+bridge is independent of that control-plane design.
+
+Budget alerts are not hard ceilings; an approved sandbox needs bounded sizes,
+an expiry/cleanup watchdog, and post-run inventory evidence.
