@@ -14,6 +14,7 @@ import (
 
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/gorilla/websocket"
+	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
@@ -384,5 +385,35 @@ func checkPush(t *testing.T, conn *fixtureConn, topic, data string) {
 	msg := readMessage(t, conn)
 	if msg.Push == nil || msg.Push.Channel != topic || string(msg.Push.Pub.Data) != data {
 		t.Fatalf("unexpected push: %+v", msg.Push)
+	}
+}
+
+func TestProtectedWorldHasNoLegacyOrUnsealedFallback(t *testing.T) {
+	bind := func(context.Context, string) (identity.SessionReference, error) {
+		return identity.SessionReference{}, nil
+	}
+	policy := func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error { return nil }
+	guard := &ProtectedWorldConfig{Bind: bind, Authorize: policy}
+	for _, cfg := range []Config{
+		{ProtectedWorld: &ProtectedWorldConfig{Bind: bind}},
+		{ProtectedWorld: &ProtectedWorldConfig{Authorize: policy}},
+		{ProtectedWorld: guard, Authenticate: trustedFixture},
+		{ProtectedWorld: guard, AttachBroker: func(*upstream.Node) (func(), error) { return func() {}, nil }},
+		{ProtectedWorld: guard, AuthorizeSubscribe: func(context.Context, Subject, channel.WorldChannelKey) error { return nil }},
+		{ProtectedWorld: guard, AuthorizeTradeSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
+		{ProtectedWorld: guard, AuthorizeAllianceSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
+	} {
+		if a, err := New(cfg); err == nil || a != nil {
+			t.Fatal("ambiguous or incomplete protected world configuration")
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	legacy := func(context.Context, string) (Subject, error) {
+		t.Fatal("unsealed protected reference fell back to legacy authentication")
+		return Subject{}, nil
+	}
+	if _, err := authenticateConnection(ctx, legacy, *guard, "synthetic"); err != upstream.ErrorPermissionDenied {
+		t.Fatal("protected mode accepted an unsealed reference")
 	}
 }

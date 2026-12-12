@@ -166,3 +166,57 @@ func TestProtectedSessionEffectiveDeadlineDoesNotWaitForCancellation(t *testing.
 		t.Fatal("separate authority clock contaminated the live operation budget")
 	}
 }
+
+func TestSealedSessionReferencePinsExactRowAndDeadline(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	tenant, _ := channel.ParseTenantID("tenant")
+	world, _ := channel.ParseWorldID("world")
+	account, _ := ParseUserID("account")
+	character, _ := message.ParseID("character")
+	issuer, _ := message.ParseID("issuer")
+	audience, _ := message.ParseID("audience")
+	actor := ProtectedActor{Tenant: tenant, Account: account, Character: character, World: world, Generation: 5, Revision: 6}
+	store := &protectedStoreFixture{binding: SessionBinding{Actor: actor, Active: true, ValidUntil: now.Add(time.Hour)}}
+	auth := protectedAccountFunc(func(context.Context, string) (Authenticated, error) {
+		return Authenticated{Tenant: tenant, User: account, ExpiresAt: now.Add(time.Hour)}, nil
+	})
+	s, err := NewProtectedSessions(auth, store, SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: time.Minute, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return now }
+	token, expiry, err := s.Exchange(t.Context(), "synthetic", character)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.binding.ValidUntil = now.Add(30 * time.Second)
+	ref, err := s.Bind(t.Context(), token.Reveal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, ok := ref.Initial()
+	if !ok || initial.Actor != actor || !initial.ExpiresAt.Equal(store.binding.ValidUntil) || !initial.ExpiresAt.Before(expiry) {
+		t.Fatal("connection did not seal the observed exclusive deadline")
+	}
+	before := store.reads
+	store.binding.ValidUntil = now.Add(time.Hour)
+	if got, err := ref.Revalidate(t.Context()); err != nil || got != initial || store.reads != before+1 {
+		t.Fatal("renewal extended sealed connection or skipped current authority")
+	}
+	old := store.row
+	store.row.ExpiresAt = old.ExpiresAt.Add(time.Second)
+	if _, err := s.Validate(t.Context(), token.Reveal()); err != nil {
+		t.Fatal("fixture replacement is not independently admissible")
+	}
+	if _, err := ref.Revalidate(t.Context()); err != ErrUnauthenticated {
+		t.Fatal("sealed connection accepted a different issued row")
+	}
+	store.row = old
+	now = initial.ExpiresAt
+	if _, err := ref.Revalidate(t.Context()); err != ErrUnauthenticated {
+		t.Fatal("sealed deadline boundary was not exclusive")
+	}
+	if _, err := (SessionReference{}).Revalidate(t.Context()); err != ErrUnauthenticated {
+		t.Fatal("unsealed reference unexpectedly admitted work")
+	}
+}
