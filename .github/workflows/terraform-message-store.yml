@@ -5,11 +5,15 @@ on:
     paths:
       - '.github/workflows/terraform-message-store.yml'
       - 'deploy/terraform/modules/message-store/**'
+      - 'deploy/terraform/modules/identity-store/**'
+      - 'deploy/terraform/modules/identity-table-shape/**'
   push:
     branches: [main]
     paths:
       - '.github/workflows/terraform-message-store.yml'
       - 'deploy/terraform/modules/message-store/**'
+      - 'deploy/terraform/modules/identity-store/**'
+      - 'deploy/terraform/modules/identity-table-shape/**'
 
 permissions:
   contents: read
@@ -63,10 +67,12 @@ jobs:
         run: |
           set -euo pipefail
           tools="$RUNNER_TEMP/nexvox-terraform-tools"
-          work="$RUNNER_TEMP/nexvox-message-store-check"
-          mkdir -p "$work/home" "$work/tmp"
-          cp -R "$GITHUB_WORKSPACE/deploy/terraform/modules/message-store" "$work/module"
-          cd "$work/module"
+          work="$(mktemp -d "$RUNNER_TEMP/nexvox-dynamo-check.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/home" "$work/tmp" "$work/modules"
+          source_modules="$GITHUB_WORKSPACE/deploy/terraform/modules"
+          cp -R -- "$source_modules/message-store" "$source_modules/identity-store" \
+            "$source_modules/identity-table-shape" "$work/modules/"
 
           # The provider's local Unix socket still works in an isolated network namespace.
           # 独立网络命名空间不影响提供程序通过本地 Unix 套接字通信。
@@ -83,8 +89,22 @@ jobs:
                 "$tools/terraform" "$@"
           }
 
-          terraform_offline "$work/module-data" fmt -check -recursive
-          terraform_offline "$work/module-data" init -backend=false -input=false -no-color
-          terraform_offline "$work/module-data" test -no-color
-          terraform_offline "$work/fixture-data" -chdir=tests/fixtures/validate init -backend=false -input=false -no-color
-          terraform_offline "$work/fixture-data" -chdir=tests/fixtures/validate validate -no-color
+          verify_provider_module() {
+            local module="$1"
+            local dir="$work/modules/$module"
+            terraform_offline "$work/$module-data" -chdir="$dir" fmt -check -recursive
+            terraform_offline "$work/$module-data" -chdir="$dir" init -backend=false -input=false -no-color
+            terraform_offline "$work/$module-data" -chdir="$dir" test -no-color
+            rm -rf -- "$work/$module-data"
+            terraform_offline "$work/$module-fixture-data" -chdir="$dir/tests/fixtures/validate" init -backend=false -input=false -no-color
+            terraform_offline "$work/$module-fixture-data" -chdir="$dir/tests/fixtures/validate" validate -no-color
+            rm -rf -- "$work/$module-fixture-data"
+          }
+          verify_provider_module message-store
+          verify_provider_module identity-store
+
+          shape="$work/modules/identity-table-shape"
+          terraform_offline "$work/identity-shape-data" -chdir="$shape" fmt -check -recursive
+          terraform_offline "$work/identity-shape-data" -chdir="$shape" init -backend=false -input=false -no-color
+          terraform_offline "$work/identity-shape-data" -chdir="$shape" validate -no-color
+          terraform_offline "$work/identity-shape-data" -chdir="$shape" test -no-color
