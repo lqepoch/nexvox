@@ -13,11 +13,11 @@ import (
 // planScheduledV2ClaimFromSnapshot bridges a validated due hint and a supplied
 // exact-key pending job snapshot. The caller must independently authorize the
 // route and source; this performs no read and does not prove freshness. The
-// resulting atomic request compares the expected state/lease fields and marker
+// resulting atomic request compares the acceptance time, state/lease fields and marker
 // revision at the two keys; it does not compare every observed field.
 // planScheduledV2ClaimFromSnapshot 将已校验的到期提示与给定的精确键待处理任务快照关联。
 // 调用方须独立授权路由及来源；此处不读取数据，也不证明快照仍然最新。原子请求仍比较两条记录，
-// 用于防范读写并发变化；它只比较预期状态、租约字段和提示版本，不比较快照中的所有字段。
+// 用于防范读写并发变化；它比较接收时刻、预期状态、租约字段和提示版本，而非快照中的所有字段。
 func planScheduledV2ClaimFromSnapshot(
 	p *duePlanner, table string, lane dueLane, route channel.WorldChannelKey, hint dueHint,
 	row map[string]types.AttributeValue, owner string, now time.Time, duration time.Duration,
@@ -84,7 +84,7 @@ func planScheduledV2ClaimFromSnapshot(
 	} else if len(row) != 14 || hint.revision != 1 || !hint.when.Equal(at) {
 		return nil, errDuePlan
 	}
-	return planScheduledV2Claim(p, table, lane.config, scheduledPending{route, hint.id, hint.when, generation, hint.revision}, owner, now, duration)
+	return planScheduledV2PendingClaim(p, table, lane.config, scheduledPending{route, hint.id, hint.when, generation, hint.revision}, owner, now, duration, accepted)
 }
 
 func dueSnapshotNumber(row map[string]types.AttributeValue, key string, expected uint64) bool {

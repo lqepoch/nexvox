@@ -30,6 +30,14 @@ type scheduledPending struct {
 func planScheduledV2Claim(
 	p *duePlanner, table string, c dueConfig, f scheduledPending, owner string, now time.Time, duration time.Duration,
 ) (*dynamodb.TransactWriteItemsInput, error) {
+	return planScheduledV2PendingClaim(p, table, c, f, owner, now, duration, "")
+}
+
+// The snapshot caller passes the exact canonical acceptance time from its validated row.
+// 快照调用方传入经过校验的数据项中的确切规范接收时刻。
+func planScheduledV2PendingClaim(
+	p *duePlanner, table string, c dueConfig, f scheduledPending, owner string, now time.Time, duration time.Duration, accepted string,
+) (*dynamodb.TransactWriteItemsInput, error) {
 	if p == nil || !validTable(table) || !f.route.Valid() || c.tenant != f.route.Tenant() ||
 		f.id.String() == "" || !validID(owner) || f.generation < 0 || f.generation >= maxLeaseAttempts ||
 		f.revision <= uint64(f.generation) || f.revision == ^uint64(0) ||
@@ -82,6 +90,11 @@ func planScheduledV2Claim(
 		compare += " AND #generation = :oldgen"
 		values[":oldgen"] = number(f.generation)
 	}
+	if accepted != "" {
+		compare += " AND #accepted = :accepted"
+		names["#accepted"] = "accepted_at"
+		values[":accepted"] = str(accepted)
+	}
 	items := []types.TransactWriteItem{{Update: &types.Update{
 		TableName: &table, Key: map[string]types.AttributeValue{"pk": str(pk), "sk": str(outboxSK)},
 		ConditionExpression: aws.String(compare), UpdateExpression: aws.String(update),
@@ -89,8 +102,13 @@ func planScheduledV2Claim(
 		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureNone,
 	}}}
 	items = append(items, markers...)
-	token := hash("nexvox-v2-due-claim-v1", table, pk, f.route.World().String(), f.route.Channel().String(), owner,
+	parts := []string{"nexvox-v2-due-claim-v1", table, pk, f.route.World().String(), f.route.Channel().String(), owner,
 		strconv.FormatInt(f.generation, 10), strconv.FormatUint(f.revision, 10), duePK(dueLane{c, shard}),
-		strconv.Itoa(int(c.shards)), strconv.FormatInt(nsDue, 10), strconv.FormatInt(nsNow, 10), strconv.FormatInt(nsExpiry, 10))[:32]
+		strconv.Itoa(int(c.shards)), strconv.FormatInt(nsDue, 10), strconv.FormatInt(nsNow, 10), strconv.FormatInt(nsExpiry, 10)}
+	if accepted != "" {
+		parts[0] = "nexvox-v2-due-claim-snapshot-v1"
+		parts = append(parts, accepted)
+	}
+	token := hash(parts...)[:32]
 	return &dynamodb.TransactWriteItemsInput{ClientRequestToken: &token, TransactItems: items}, nil
 }
