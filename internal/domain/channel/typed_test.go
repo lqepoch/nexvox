@@ -1,6 +1,9 @@
 package channel
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestTypedWorldAndTradeKeepExactIdentity(t *testing.T) {
 	tenant, _ := ParseTenantID("tenant-a")
@@ -102,6 +105,36 @@ func TestLocationRouteKindsAreDistinctAndAppended(t *testing.T) {
 		key, ok := NewRoutingKey(kind, scope, id)
 		if !ok || !key.Valid() || key.Kind() != kind || kind != ChannelKind(i+1) {
 			t.Fatalf("invalid or renumbered kind %v", kind)
+		}
+	}
+}
+
+func TestParseWorldRoutingKeyExactComponents(t *testing.T) {
+	seen := make(map[RoutingKey]bool)
+	for _, kind := range []ChannelKind{KindTrade, KindSystem} {
+		for _, alias := range []string{"general", "General"} {
+			key, err := ParseWorldRoutingKey(kind, "Tenant-A", "World-A", alias)
+			if err != nil || key.Kind() != kind || key.Scope().Tenant().String() != "Tenant-A" ||
+				key.Scope().World().String() != "World-A" || key.ID().String() != alias || seen[key] {
+				t.Fatalf("exact tuple did not survive: kind=%v alias=%q error=%v", kind, alias, err)
+			}
+			seen[key] = true
+		}
+	}
+	for _, bad := range []struct {
+		kind              ChannelKind
+		tenant, world, id string
+	}{
+		{0, "tenant", "world", "general"},
+		{255, "tenant", "world", "general"},
+		{KindTrade, "", "world", "general"},
+		{KindTrade, "tenant:foreign", "world", "general"},
+		{KindTrade, "tenant", "world/foreign", "general"},
+		{KindSystem, "tenant", "world", "general:extra"},
+		{KindSystem, "tenant", "world", " general"},
+	} {
+		if key, err := ParseWorldRoutingKey(bad.kind, bad.tenant, bad.world, bad.id); key != (RoutingKey{}) || !errors.Is(err, ErrInvalidID) {
+			t.Fatalf("invalid tuple accepted: %+v", bad)
 		}
 	}
 }

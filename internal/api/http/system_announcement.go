@@ -64,12 +64,8 @@ func parseSystemRoute(r *http.Request) (channel.RoutingKey, error) {
 		p[6] != "system-channels" || p[8] != "announcements" {
 		return channel.RoutingKey{}, ErrNotFound
 	}
-	tenant, terr := channel.ParseTenantID(p[3])
-	world, werr := channel.ParseWorldID(p[5])
-	id, ierr := channel.ParseChannelID(p[7])
-	scope, sok := channel.NewWorldScope(tenant, world)
-	key, kok := channel.NewRoutingKey(channel.KindSystem, scope, id)
-	if terr != nil || werr != nil || ierr != nil || !sok || !kok || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	key, err := channel.ParseWorldRoutingKey(channel.KindSystem, p[3], p[5], p[7])
+	if err != nil || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		return channel.RoutingKey{}, ErrInvalidRequest
 	}
 	return key, nil
