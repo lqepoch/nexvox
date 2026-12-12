@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package devhost
 
 import (
 	"bytes"
@@ -25,7 +25,7 @@ func TestActualLocalDiagnosticsPreserveCLI(t *testing.T) {
 	file, token := writeFixture(t, true, true)
 	binary := filepath.Join(t.TempDir(), "nexvox-local")
 	buildCtx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	build := exec.CommandContext(buildCtx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", binary, ".")
+	build := exec.CommandContext(buildCtx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", binary, "../../../cmd/nexvox-local")
 	output, err := build.CombinedOutput()
 	cancel()
 	if err != nil {
@@ -196,7 +196,7 @@ func TestBlockedDiagnosticSinkDoesNotPreventOwnedLocalDrain(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	go func() {
-		done <- runCommand(ctx, []string{"--fixture", file}, stdout, stderr, func(string) (string, bool) { return "Full", true })
+		done <- Run(ctx, []string{"--fixture", file}, stdout, stderr, func(string) (string, bool) { return "Full", true })
 	}()
 	select {
 	case <-stdout.ready:

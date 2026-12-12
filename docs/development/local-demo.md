@@ -112,6 +112,19 @@ Do not post the fixture or its bearer to chat, an issue, or a shell command. The
 
 ## What is verified and what is separate
 
-- **On this command:** REST POST and Centrifuge WebSocket at `/connection/websocket`. The demo topic is `world:demo-tenant:demo-world:demo-chat`. The executable smoke uses the actual binary, verifies REST replay and a matching WebSocket publication, rejects nonliteral binds, proxy headers, and out-of-scope requests, and exercises signal shutdown. Run `go test -race -v ./cmd/nexvox-local`; a runner without IPv6 loopback cannot prove IPv6. For a manual IPv6 REST check use the same recipe above and verify its printed origin starts with `http://[::1]:`. The exact recipe was exercised on Linux with Go 1.27.5 over both literal loopback families.
+- **On this command:** REST POST and Centrifuge WebSocket at `/connection/websocket`. The demo topic is `world:demo-tenant:demo-world:demo-chat`. The executable smoke uses the actual binary, verifies REST replay and a matching WebSocket publication, rejects nonliteral binds, proxy headers, and out-of-scope requests, and exercises signal shutdown. Run `go test -race -v ./internal/platform/devhost`; a runner without IPv6 loopback cannot prove IPv6. For a manual IPv6 REST check use the same recipe above and verify its printed origin starts with `http://[::1]:`. The exact recipe was exercised on Linux with Go 1.27.5 over both literal loopback families.
 - **Not served by this command:** REST history, gRPC, admin APIs, live identity, durable stores, and hosted network or CORS behavior. The repository has separate [history composition tests](../../internal/app/historyroute/historyroute_test.go) and [gRPC application interop](../../tests/interop/grpc/README.md).
 - **Separate client evidence:** the [three-SDK interop](../../tests/interop/rest/README.md) exercises Node Fetch/TypeScript, .NET HttpClient/C#, and native C++ against a real local Go host. That does not constitute actual browser execution, deployed CORS, Unity, or Unreal verification.
+
+## One runtime command, explicit local mode
+
+The same local composition (not a second chat core) can be reached with:
+
+```sh
+go build -mod=readonly -o "$work/nexvox" ./cmd/nexvox
+"$work/nexvox" --mode local --fixture "$work/fixture.json" --bind 127.0.0.1:0
+```
+
+An omitted or unsupported mode exits without a listener. Standalone AWS and
+GameLift modes are not enabled; local readiness does not attest to Cognito,
+Valkey, DynamoDB, gRPC, public WSS or deployment.

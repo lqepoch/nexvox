@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package devhost
 
 import (
 	"bytes"
@@ -97,7 +97,7 @@ func TestActualLocalCLIProbeMountAndWitnessedPublication(t *testing.T) {
 	file, token := writeFixture(t, true, true)
 	binary := filepath.Join(t.TempDir(), "nexvox-local")
 	buildCtx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	build := exec.CommandContext(buildCtx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", binary, ".")
+	build := exec.CommandContext(buildCtx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", binary, "../../../cmd/nexvox-local")
 	log, err := build.CombinedOutput()
 	cancel()
 	if err != nil {
