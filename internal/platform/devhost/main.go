@@ -674,15 +674,7 @@ func literalHost(address string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Match the bound literal Host and never accept forwarded authority.
 		// 要求 Host 与绑定的字面地址一致；不接受代理转发的权限信息。
-		for header := range r.Header {
-			key := strings.ToLower(header)
-			if key == "forwarded" || strings.HasPrefix(key, "x-forwarded-") {
-				w.Header().Set("Cache-Control", "private, no-store")
-				http.Error(w, "local requests only", http.StatusForbidden)
-				return
-			}
-		}
-		if r.Host != address {
+		if !transporthost.MatchesDirectAuthority(r, address) {
 			w.Header().Set("Cache-Control", "private, no-store")
 			http.Error(w, "local requests only", http.StatusForbidden)
 			return

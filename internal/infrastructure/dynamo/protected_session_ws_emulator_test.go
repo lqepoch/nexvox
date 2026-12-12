@@ -322,7 +322,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		Token  string    `json:"sessionToken"`
 		Expiry time.Time `json:"expiresAt"`
 	}
-	exchangeHTTP := func(token, body string, want int) exchangeReply {
+	exchangeHTTP := func(token, body string, want int, forwarded ...string) exchangeReply {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+httpapi.ProtectedExchangePath, strings.NewReader(body))
 		if err != nil {
@@ -330,6 +330,9 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
+		for _, header := range forwarded {
+			req.Header.Set(header, "local-fixture")
+		}
 		res, err := httpClient.Do(req)
 		if err != nil {
 			t.Fatal("perform protected exchange")
@@ -362,6 +365,8 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		return value
 	}
 	validBody := `{"characterId":"` + character.String() + `"}`
+	exchangeHTTP(credential, validBody, http.StatusForbidden, "Forwarded")
+	exchangeHTTP(credential, validBody, http.StatusForbidden, "x-fOrWaRdEd-fixture")
 	exchangeHTTP(credential, `{"characterId":"authority-character","tenant":"override"}`, http.StatusBadRequest)
 	exchangeHTTP(wrongSignature, validBody, http.StatusUnauthorized)
 	if directoryReads.reads.Load() != 0 || wireReads.point.Load() != 0 || wireReads.issued.Load() != 0 {
