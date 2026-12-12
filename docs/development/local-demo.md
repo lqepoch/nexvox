@@ -556,3 +556,29 @@ cutoff. History GET pages and continuation tokens still use timestamp and
 message-ID order. Do not infer that a later commit also appears later on those
 pages. No conversion from an older bookmark is performed, and process restart
 resets the position. This is not durable unread, delivery, or read tracking.
+
+### Optional author correction overlay
+
+Set `"allowWorldHistoryEdit":true` in the owner-only fixture with World
+history, bookmark, and a dedicated history viewer. The primary author can
+`PUT /messages/history-edit` on the canonical World route with
+`{"messageId":"…","expectedRevision":0,"body":"…"}`, receiving
+`{"revision":1}`. The dedicated viewer, not the author, can
+`GET /messages/history-edit?messageId=…`. The result is
+`{"revision":0,"body":null}` for a visible settled message with no correction,
+or the latest replacement body and its revision. Both responses are no-store.
+
+Only exact settled original records are eligible; absent, foreign, and hidden
+records are concealed. Existing World publish permission (including timed mute),
+text size, and literal-term checks still apply.
+The replacement is bounded to 4,096 decoded UTF-8 bytes, within the existing
+16 KiB JSON request cap. Use the returned revision to make another correction
+(up to 256 per record). An exact repeat of the latest correction can replay its
+revision, but stale corrections never replace newer ones. There is no
+Idempotency-Key on this route.
+
+Standard history continues returning the immutable original body; clients
+choose whether to display a correction by exact message ID. Original receipts,
+bookmarks, and previously published frames are unchanged. There is no edit
+broadcast, recall, moderation edit, erasure, or durability; restarting the
+local host discards the overlay.

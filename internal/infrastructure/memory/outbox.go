@@ -129,9 +129,10 @@ type record struct {
 	// Leases may update only the disjoint State and Attempts fields of entry.
 	// 记录加入 order 后，Route 与 Envelope 保持不可变；租约只能修改独立的 State 与 Attempts 字段。
 	entry     Entry
-	author    string // Immutable verified append principal. 不可变的已验证追加主体。
-	ordinal   uint64 // Immutable, nonzero only for the opted-in route. 仅启用的路由拥有非零且不可变的序号。
-	hidden    bool   // Access only while Repository.mu is held. 仅持有仓储锁时访问。
+	author    string       // Immutable verified append principal. 不可变的已验证追加主体。
+	ordinal   uint64       // Immutable, nonzero only for the opted-in route. 仅启用的路由拥有非零且不可变的序号。
+	hidden    bool         // Access only while Repository.mu is held. 仅持有仓储锁时访问。
+	edit      *historyEdit // Only while Repository.mu is held. 仅持有仓储锁时访问。
 	digest    [sha256.Size]byte
 	owner     string
 	due       time.Time
@@ -156,6 +157,7 @@ type Repository struct {
 	order       map[channel.TenantID][]*record
 	bookmark    *WorldBookmark
 	historyHide bool
+	historyEdit bool
 }
 
 // NewRepository creates a bounded, empty in-memory adapter.

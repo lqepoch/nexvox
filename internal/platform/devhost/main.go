@@ -85,6 +85,7 @@ type fixtureJSON struct {
 	AllowWorldBookmark    bool                    `json:"allowWorldBookmark,omitempty"`
 	WorldHistoryViewer    *worldHistoryViewerJSON `json:"worldHistoryViewer,omitempty"`
 	AllowWorldHistoryHide bool                    `json:"allowWorldHistoryHide,omitempty"`
+	AllowWorldHistoryEdit bool                    `json:"allowWorldHistoryEdit,omitempty"`
 }
 
 type legacyQuotaFixtureJSON struct {
@@ -102,6 +103,7 @@ type fixture struct {
 	allowWorldBookmark       bool
 	worldBookmarkCommitOrder bool
 	allowWorldHistoryHide    bool
+	allowWorldHistoryEdit    bool
 	worldHistoryViewer       *worldHistoryViewer
 	trade                    *tradeFixture
 	alliance                 *allianceFixture
@@ -199,7 +201,7 @@ func loadFixture(path string) (fixture, error) {
 	if errors.Join(tErr, wErr, cErr, aErr) != nil {
 		return fixture{}, errFixture
 	}
-	if parsed.AllowWorldBookmark && !parsed.AllowWorldHistory || parsed.AllowWorldHistoryHide && parsed.WorldHistoryViewer == nil {
+	if parsed.AllowWorldBookmark && !parsed.AllowWorldHistory || (parsed.AllowWorldHistoryHide || parsed.AllowWorldHistoryEdit) && parsed.WorldHistoryViewer == nil {
 		return fixture{}, errFixture
 	}
 	commitOrder := len(parsed.WorldBookmarkOrder) != 0
@@ -304,6 +306,7 @@ func loadFixture(path string) (fixture, error) {
 		allowWorldHistory:        parsed.AllowWorldHistory,
 		allowWorldBookmark:       parsed.AllowWorldBookmark,
 		allowWorldHistoryHide:    parsed.AllowWorldHistoryHide,
+		allowWorldHistoryEdit:    parsed.AllowWorldHistoryEdit,
 		worldHistoryViewer:       viewer,
 		worldBookmarkCommitOrder: commitOrder,
 	}, nil
@@ -459,6 +462,10 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if hide := chat.WorldHistoryHideHandler(); hide != nil {
 		mux.Handle("PUT "+httpapi.WorldHistoryHidePath, commandAdmission(&phase, hide))
 	}
+	if edit := chat.WorldHistoryEditHandler(); edit != nil {
+		mux.Handle(httpapi.WorldHistoryEditPath, commandAdmission(&phase, edit))
+	}
+
 	mux.Handle("GET "+socketPath, socketAdmission(&phase, chat.WebSocketHandler()))
 	if cfg.trade != nil {
 		tradeHTTP, err := cfg.newTradeHTTP(chat, expiresAt, chatSettings.Send.Timeout, chatSettings.Diagnostics)
