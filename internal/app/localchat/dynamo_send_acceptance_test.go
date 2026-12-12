@@ -19,6 +19,7 @@ import (
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/send"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
 	"github.com/lqepoch/nexvox/internal/service/authorization"
@@ -99,17 +100,13 @@ func TestDynamoDBLocalAuthorizedSendAcceptance(t *testing.T) {
 		return send.ErrDenied
 	}}
 	cfg.Send.Timeout = 2 * time.Second
-	core, err := send.New(policy, appender, cfg.Send)
-	if err != nil {
-		t.Fatal(err)
-	}
 	auth := verifier{tenant: scope.Tenant(), verify: func(_ context.Context, token string) (Identity, error) {
 		if token != "synthetic-durable-token" {
 			return Identity{}, send.ErrDenied
 		}
 		return Identity{Actor: actor, ExpiresAt: time.Now().Add(time.Minute)}, nil
 	}}
-	handler, err := httpapi.NewSendHandler(auth, restSender{service: core}, 3*time.Second)
+	handler, err := worldruntime.NewIngress(auth, policy, appender, cfg.Send, 3*time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
