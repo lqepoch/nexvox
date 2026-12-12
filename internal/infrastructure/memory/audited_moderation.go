@@ -194,6 +194,12 @@ func (c localAuditCommitter[P]) CommitAuthorized(ctx context.Context, p moderati
 
 	// No fallible step follows the first write; visibility changes together.
 	// 首次写入后没有可失败步骤，记录在同一边界变为可见。
+	if send := a.privateSend; send != nil && send.profile.pair == pair && p.Mutation().Change == moderation.Block &&
+		!current.First.Blocked && !current.Second.Blocked && (next.First.Blocked || next.Second.Blocked) {
+		// Only the first effective committed block cuts the accepted-visibility epoch.
+		// 只有首次生效并提交的阻止操作才切断已接收消息的可见范围。
+		send.hiddenThrough = len(send.order)
+	}
 	a.moderation.rows[pair] = next
 	a.records[event.Operation] = auditRecord{event: event, digest: p.ReplayDigest()}
 	return event.OwnerSequence, nil

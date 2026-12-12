@@ -16,16 +16,18 @@ import (
 
 const (
 	privateSendGrantSlots = 2
-	privateSendRowSlots   = 3
+	privateSendRowSlots   = 4
 	maxLocalPrivateSends  = 128
 	privateSendLifetime   = time.Second
 )
 
 type privatePairSendState struct {
-	profile *localBlockProfile
-	grants  [2]auditGrant
-	limit   int
-	rows    map[[32]byte]privatePairAccepted
+	profile       *localBlockProfile
+	grants        [2]auditGrant
+	limit         int
+	rows          map[[32]byte]privatePairAccepted
+	order         [][32]byte
+	hiddenThrough int
 }
 
 type privatePairAccepted struct {
@@ -72,7 +74,7 @@ func (l *LocalOwnBlocks[P]) EnablePrivatePairSend(ctx context.Context, allowed [
 		return nil, moderation.ErrUnavailable
 	}
 	s := &privatePairSendState{profile: l.profile, grants: [2]auditGrant{{version: 1, allowed: allowed[0]}, {version: 1, allowed: allowed[1]}},
-		limit: limit, rows: make(map[[32]byte]privatePairAccepted)}
+		limit: limit, rows: make(map[[32]byte]privatePairAccepted, limit), order: make([][32]byte, 0, limit)}
 	a.privateSend = s
 	return &PrivatePairSend[P]{owner: a, state: s}, nil
 }
@@ -205,6 +207,9 @@ func (a *pairSendAttempt[P]) AppendPrivate(ctx context.Context, record privateme
 		}
 		return prior.receipt, nil
 	}
+	if len(store.rows) != len(store.order) {
+		return privatemessage.Receipt{}, privatemessage.ErrUnconfirmed
+	}
 	if len(store.rows) >= store.limit {
 		return privatemessage.Receipt{}, ErrPrivateMemoryFull
 	}
@@ -219,6 +224,7 @@ func (a *pairSendAttempt[P]) AppendPrivate(ctx context.Context, record privateme
 		return privatemessage.Receipt{}, err
 	}
 	store.rows[key] = row
+	store.order = append(store.order, key)
 	return row.receipt, nil
 }
 
