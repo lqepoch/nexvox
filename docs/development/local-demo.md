@@ -226,3 +226,27 @@ checked by the same local owner before data, replay or mutation.
 This feature is in-memory and lost on restart. It does not filter World or
 Trade traffic, enable private messages/history, expose an admin ban route,
 or establish managed authentication, persistence or production entitlement.
+
+### Optional timed World-channel mute
+
+An owner-only fixture with `allowSend` can add
+`worldMute: {operatorBearer, operatorActor}` for its exact configured World route
+and existing local account. The operator identity and bearer must be distinct from
+the player, settings-only account, Trade manager, and Alliance and Guild writers.
+The operator credential does not give World subscription or send access.
+
+POST to
+`/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/moderation/mute`
+with exactly one `Idempotency-Key` and
+`{targetId,durationSeconds,expectedRevision}`. Use the configured local
+`actor` (account subject) as `targetId`, not a character or GameLift ID. The
+duration must be 1–3600 seconds. The reply contains the revision and UTC `mutedUntil`. The first
+revision check uses 0; use the returned revision for a new command. Replaying
+the same authorized command returns the original receipt without restarting
+the timer. Zero does not clear a mute; it expires on its own.
+
+While muted, a fresh send is rejected on both World `/broadcasts` and legacy
+`/messages`, with their existing denial formats. The mute does not disconnect
+subscribers, retract accepted messages, or affect other channels. The policy
+and receipts are process-local and do not survive a restart. This fixture
+does not enable production moderation.
