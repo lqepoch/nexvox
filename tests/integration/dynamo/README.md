@@ -1,10 +1,13 @@
 # DynamoDB Local outbox proof
 
 This opt-in test uses the official **DynamoDB Local 3.3.2** Amazon distribution,
-not a mock and not the hosted AWS service. Use Linux x86-64, Java 21, Go 1.27.5
-and a warmed Go module cache. No admin permissions or real AWS credentials
-are needed. Ordinary `go test ./...` runs the endpoint-guard tests but skips
-the emulator-dependent tests.
+not a mock and not the hosted AWS service. From the repo root, use Java 21,
+Go 1.27.5, the target's C toolchain for Go race builds, and warmed Go caches.
+The pinned archive contains native libraries for Linux and macOS amd64/arm64
+and Windows amd64. The same Go command is used on every supported host; Linux
+amd64 has native fixture evidence, and a cross-build alone does not qualify
+Windows or macOS. No admin permissions or real AWS credentials are needed.
+Ordinary `go test ./...` skips the emulator-dependent tests.
 
 [AWS download and checksum links](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.DownloadingAndRunning.html)
 point to a rolling release URL. The runner pins SHA-256
@@ -13,10 +16,8 @@ both the AWS checksum link and a local download reporting version 3.3.2.
 It refuses a changed archive; do not repin until the official digest and
 loopback launcher have been reverified.
 
-```sh
-curl --fail --location 'https://d1ni2b6xgvw0s0.cloudfront.net/v2.x/dynamodb_local_latest.tar.gz' \
-  -o /tmp/dynamodb-local.tar.gz
-NEXVOX_DYNAMO_LOCAL_ARCHIVE=/tmp/dynamodb-local.tar.gz tests/integration/dynamo/verify.sh
+```text
+go run ./tools/local-test dynamodb --archive "/path/to/dynamodb-local.tar.gz"
 ```
 
 The stock CLI has no documented bind-address flag. The digest-specific
@@ -26,7 +27,9 @@ socket before exposing the chosen port. It fails on any unexpected server
 shape, never starts the wildcard CLI, disables telemetry, and runs in memory.
 The Go SDK v2 client uses an explicit fixed loopback resolver, dummy
 credentials, no proxy or redirects, and a second check at TCP dial time.
-The runner stops its child and scrubs its temporary directory on exit.
+The Go launcher starts children directly, scrubs ambient credentials and
+proxy options, and removes its owned temporary directory on exit.
+`Loopback.java` is the in-JVM provider shim, not a separate test entrypoint.
 
 The proof covers a real transaction, idempotent replay without a partial
 write, conflicting intent, tenant point-key separation, exclusive concurrent
@@ -49,12 +52,10 @@ any runtime/hosted capabilities.
 
 ## Opt-in DynamoDB Local → Valkey → cross-node WebSocket
 
-Set both official archive paths to run the two owned local services together:
+On Linux amd64 only, pass the absolute path of the optional pinned Valkey binary archive:
 
-```sh
-NEXVOX_DYNAMO_LOCAL_ARCHIVE=/absolute/path/to/dynamodb-local.tar.gz \
-NEXVOX_DYNAMO_VALKEY_ARCHIVE=/absolute/path/to/valkey-9.2.2-jammy-x86_64.tar.gz \
-  tests/integration/dynamo/verify.sh
+```text
+go run ./tools/local-test dynamodb --archive "/path/to/dynamodb-local.tar.gz" --valkey-archive "/absolute/path/to/valkey-9.2.2-jammy-x86_64.tar.gz"
 ```
 
 The optional launcher checks the same Valkey 9.2.2 archive digest pinned in

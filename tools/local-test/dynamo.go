@@ -1,0 +1,218 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	dynamoDigest = "7a94eb65f81aee270738751a4e5e3e6a7ad02a5d25194f55b83e08ec2ba6342b"
+	valkeyDigest = "b6c293fe97ca05fc189258ae5ebe8ff3efddfb68d4060305b2be024884ec7c73"
+	valkeyMember = "valkey-9.2.2-jammy-x86_64/bin/valkey-server"
+	portMarker   = "NEXVOX_DYNAMO_LOCAL_PORT="
+)
+
+func runDynamo(ctx context.Context, root, archive, valkey string, output io.Writer) (result error) {
+	if !dynamoPlatform(runtime.GOOS, runtime.GOARCH) {
+		return errors.New("no pinned DynamoDB Local native library for this platform")
+	}
+	if valkey != "" && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || !filepath.IsAbs(valkey)) {
+		return errors.New("optional Valkey archive requires Linux amd64 and an absolute archive path")
+	}
+	goPath := filepath.Join(runtime.GOROOT(), "bin", "go")
+	if runtime.GOOS == "windows" {
+		goPath += ".exe"
+	}
+	javaPath, err := exec.LookPath("java")
+	if err != nil || !filepath.IsAbs(javaPath) {
+		return errors.New("Java 21 is required on PATH")
+	}
+	caches, err := goCaches(ctx, root, goPath)
+	if err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp("", "nexvox-dynamo-local-")
+	if err != nil {
+		return errors.New("cannot create a private fixture directory")
+	}
+	defer func() {
+		if os.RemoveAll(work) != nil {
+			result = errors.Join(result, errors.New("cannot remove the fixture directory"))
+		}
+	}()
+	home, tmp, dist := filepath.Join(work, "home"), filepath.Join(work, "tmp"), filepath.Join(work, "dist")
+	for _, dir := range []string{home, tmp, dist} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			return errors.New("cannot prepare private fixture directories")
+		}
+	}
+	snapshot := filepath.Join(work, "emulator.tar.gz")
+	if err := pinnedArchive(ctx, archive, snapshot, dynamoDigest); err != nil {
+		return err
+	}
+	if err := unpack(ctx, snapshot, dist, ""); err != nil {
+		return errors.New("cannot unpack the pinned DynamoDB Local archive")
+	}
+	valkeyPath := ""
+	if valkey != "" {
+		snapshot := filepath.Join(work, "valkey.tar.gz")
+		if err := pinnedArchive(ctx, valkey, snapshot, valkeyDigest); err != nil {
+			return err
+		}
+		if err := unpack(ctx, snapshot, work, valkeyMember); err != nil {
+			return errors.New("cannot unpack the pinned Valkey server member")
+		}
+		valkeyPath = filepath.Join(work, "valkey-server")
+	}
+	env := append(systemEnv(), "HOME="+home, "USERPROFILE="+home, "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
+	dest := &readyPort{port: make(chan int, 1)}
+	cl := filepath.Join(dist, "DynamoDBLocal.jar") + string(os.PathListSeparator) + filepath.Join(dist, "DynamoDBLocal_lib", "*")
+	jvm := exec.Command(javaPath, "-Duser.home="+home, "-Djava.io.tmpdir="+tmp,
+		"-Djava.library.path="+filepath.Join(dist, "DynamoDBLocal_lib"), "-cp", cl,
+		filepath.Join(root, "tests", "integration", "dynamo", "Loopback.java"))
+	jvm.Dir, jvm.Env, jvm.Stdout, jvm.Stderr = work, env, dest, io.Discard
+	server, err := startOwned(jvm)
+	if err != nil {
+		return errors.New("cannot start the official local emulator")
+	}
+	defer func() {
+		if !server.stop() {
+			result = errors.Join(result, errors.New("cannot stop the owned local emulator"))
+		}
+	}()
+	ready, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	port, err := awaitPort(ready, dest.port, server.done)
+	if err != nil {
+		return err
+	}
+
+	tests, stopTests := context.WithCancel(ctx)
+	defer stopTests()
+	go func() {
+		select {
+		case <-server.done:
+			stopTests()
+		case <-tests.Done():
+		}
+	}()
+	env = append(env, "GOCACHE="+caches.GOCACHE, "GOMODCACHE="+caches.GOMODCACHE, "GOTOOLCHAIN=local",
+		"GOPROXY=off", "GOSUMDB=off", "GOWORK=off", "GOENV=off",
+		"NEXVOX_DYNAMO_LOCAL_TEST=1", portMarker+strconv.Itoa(port))
+	steps := [][]string{
+		{"-timeout=45s", "./tests/integration/dynamo/...", "./internal/infrastructure/dynamo"},
+		{"-timeout=25s", "./internal/app/localchat", "-run", "^TestDynamoDBLocalAuthorizedSendAcceptance$"},
+	}
+	if valkeyPath != "" {
+		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath)
+		steps = append(steps, []string{"-timeout=30s", "./tests/integration/broker", "-run", "^TestDynamoDBLocalV2ToValkeyCrossNode$"})
+	}
+	for _, step := range steps {
+		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)
+		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = root, env, output, output
+		if err := runOwned(tests, cmd); err != nil {
+			return errors.New("owned DynamoDB Local integration suite failed or was canceled")
+		}
+	}
+	return tests.Err()
+}
+
+func dynamoPlatform(osName, arch string) bool {
+	return arch == "amd64" && (osName == "linux" || osName == "darwin" || osName == "windows") ||
+		arch == "arm64" && (osName == "linux" || osName == "darwin")
+}
+
+func envEntries(keys ...string) []string {
+	var result []string
+	for _, key := range keys {
+		if value, ok := os.LookupEnv(key); ok {
+			result = append(result, key+"="+value)
+		}
+	}
+	return result
+}
+
+func systemEnv() []string {
+	return envEntries("PATH", "SystemRoot", "WINDIR")
+}
+
+type caches struct{ GOCACHE, GOMODCACHE string }
+
+func goCaches(ctx context.Context, root, goPath string) (caches, error) {
+	var out bytes.Buffer
+	cmd := exec.Command(goPath, "env", "-json", "GOCACHE", "GOMODCACHE")
+	cmd.Dir = root
+	cmd.Env = append(systemEnv(), envEntries("HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CACHE_HOME", "GOPATH", "GOCACHE", "GOMODCACHE")...)
+	cmd.Env = append(cmd.Env, "GOTOOLCHAIN=local", "GOWORK=off", "GOENV=off", "GOPROXY=off", "GOSUMDB=off")
+	cmd.Stdout, cmd.Stderr = &out, io.Discard
+	var result caches
+	if err := runOwned(ctx, cmd); err != nil || json.Unmarshal(out.Bytes(), &result) != nil ||
+		!filepath.IsAbs(result.GOCACHE) || !filepath.IsAbs(result.GOMODCACHE) {
+		return caches{}, errors.New("cannot determine local Go module and build cache paths")
+	}
+	return result, nil
+}
+
+// readyPort scans bounded lines without relaying provider output.
+// readyPort 扫描有界行，不转发提供方输出。
+type readyPort struct {
+	port     chan int
+	line     [128]byte
+	n        int
+	skip     bool
+	finished bool
+}
+
+func (p *readyPort) Write(data []byte) (int, error) {
+	for _, b := range data {
+		if p.finished {
+			break
+		}
+		if b == '\n' {
+			if !p.skip {
+				line := strings.TrimSuffix(string(p.line[:p.n]), "\r")
+				if raw, present := strings.CutPrefix(line, portMarker); present {
+					number, err := strconv.Atoi(raw)
+					if err != nil || number < 1 || number > 65535 || strconv.Itoa(number) != raw {
+						number = 0
+					}
+					p.port <- number
+					p.finished = true
+				}
+			}
+			p.n, p.skip = 0, false
+		} else if p.n < len(p.line) {
+			p.line[p.n] = b
+			p.n++
+		} else {
+			p.skip = true
+		}
+	}
+	return len(data), nil
+}
+
+func awaitPort(ctx context.Context, ports <-chan int, exited <-chan struct{}) (int, error) {
+	select {
+	case port := <-ports:
+		if port > 0 && ctx.Err() == nil {
+			select {
+			case <-exited:
+			default:
+				return port, nil
+			}
+		}
+	case <-exited:
+	case <-ctx.Done():
+	}
+	return 0, errors.New("no verified live loopback emulator listener")
+}
