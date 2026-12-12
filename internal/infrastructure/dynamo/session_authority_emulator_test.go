@@ -33,6 +33,33 @@ import (
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
+const protectedFixtureIssuer = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Example"
+const protectedFixtureSubject = "authority-bound-subject"
+
+type durableProtectedAccountFixture struct {
+	verifier *cognito.Verifier
+	resolver identity.Resolver
+}
+
+func (f durableProtectedAccountFixture) Authenticate(ctx context.Context, credential string) (identity.Authenticated, error) {
+	external, err := f.verifier.Verify(ctx, credential, time.Now())
+	if err != nil {
+		return identity.Authenticated{}, identity.ErrUnauthenticated
+	}
+	binding, err := f.resolver.ResolveBinding(ctx, identity.IssuerSubject{Issuer: external.Issuer, Subject: external.Subject})
+	if errors.Is(err, identity.ErrNoBinding) {
+		return identity.Authenticated{}, identity.ErrUnauthenticated
+	}
+	if err != nil {
+		return identity.Authenticated{}, identity.ErrUnavailable
+	}
+	expiry := external.ExpiresAt
+	if binding.ValidUntil.Before(expiry) {
+		expiry = binding.ValidUntil
+	}
+	return identity.Authenticated{Tenant: binding.Tenant, User: binding.User, ExpiresAt: expiry}, nil
+}
+
 type protectedAccountFixture struct {
 	verifier *cognito.Verifier
 	tenant   channel.TenantID
@@ -41,7 +68,7 @@ type protectedAccountFixture struct {
 
 func (f protectedAccountFixture) Authenticate(ctx context.Context, credential string) (identity.Authenticated, error) {
 	got, err := f.verifier.Verify(ctx, credential, time.Now())
-	if err != nil || got.Subject != "authority-bound-subject" {
+	if err != nil || got.Subject != protectedFixtureSubject {
 		return identity.Authenticated{}, identity.ErrUnauthenticated
 	}
 	return identity.Authenticated{Tenant: f.tenant, User: f.account, ExpiresAt: got.ExpiresAt}, nil
@@ -75,7 +102,6 @@ func (b *protectedWriteBarrier) TransactGetItems(ctx context.Context, input *dyn
 
 func signedProtectedCredential(t *testing.T) (*cognito.Verifier, string) {
 	t.Helper()
-	const providerIssuer = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Example"
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +112,7 @@ func signedProtectedCredential(t *testing.T) (*cognito.Verifier, string) {
 	}
 	now := time.Now().UTC()
 	credential, err := jwt.Signed(signer).Claims(map[string]any{
-		"iss": providerIssuer, "sub": "authority-bound-subject", "token_use": "access", "client_id": "fixture-app",
+		"iss": protectedFixtureIssuer, "sub": protectedFixtureSubject, "token_use": "access", "client_id": "fixture-app",
 		"scope": "game/chat", "iat": now.Unix(), "exp": now.Add(time.Minute).Unix(),
 		"tenant": "ignored-claim", "character": "ignored-claim",
 	}).Serialize()
@@ -97,7 +123,7 @@ func signedProtectedCredential(t *testing.T) (*cognito.Verifier, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := cognito.New(cognito.Config{Issuer: providerIssuer, ClientID: "fixture-app",
+	v, err := cognito.New(cognito.Config{Issuer: protectedFixtureIssuer, ClientID: "fixture-app",
 		RequiredScopes: []string{"game/chat"}, MaxKeyAge: time.Minute})
 	if err != nil {
 		t.Fatal(err)
@@ -146,12 +172,55 @@ func TestDynamoDBLocalProtectedSessionAuthorityThroughREST(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifier, signed := signedProtectedCredential(t)
-	app, err := identity.NewProtectedSessions(protectedAccountFixture{verifier, tenant, account}, authority, identity.SessionConfig{
+	directory := localfixture.Table(t, ctx, client)
+	resolver, err := NewCognitoBindingResolver(CognitoBindingConfig{
+		Issuer: protectedFixtureIssuer, Tenant: tenant, Table: directory, Timeout: time.Second,
+	}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := identity.NewProtectedSessions(durableProtectedAccountFixture{verifier, resolver}, authority, identity.SessionConfig{
 		Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 25 * time.Second, Timeout: 2 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Provision the directory pair independently of the supplied signed credential.
+	// 目录键对独立于传入的已签名凭据进行配置。
+	externalKey := identity.IssuerSubject{Issuer: protectedFixtureIssuer, Subject: protectedFixtureSubject}
+	seedDirectory := func(who identity.IssuerSubject, owns channel.TenantID, active bool, until time.Time) {
+		t.Helper()
+		key := cognitoBindingKey(who)
+		row := map[string]types.AttributeValue{
+			"pk": key["pk"], "sk": key["sk"], "schema": protectedS(cognitoBindingSchema),
+			"issuer": protectedS(who.Issuer), "subject": protectedS(who.Subject), "tenant": protectedS(owns.String()),
+			"account": protectedS(account.String()), "active": &types.AttributeValueMemberBOOL{Value: active},
+			"valid_ns": protectedInt(until.UnixNano()),
+		}
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(directory), Item: row}); err != nil {
+			t.Fatal("failed to provision owned directory fixture")
+		}
+	}
+	assertUnissued := func(want error) {
+		t.Helper()
+		token, expiry, err := app.Exchange(ctx, signed, character)
+		if !errors.Is(err, want) || token.Reveal() != "" || !expiry.IsZero() || barrier.item != nil {
+			t.Fatal("denied directory authority reached a session transaction or returned a credential")
+		}
+	}
+	assertUnissued(identity.ErrUnauthenticated)
+	wrongSubject := externalKey
+	wrongSubject.Subject = "different-known-subject"
+	seedDirectory(wrongSubject, tenant, true, validUntil)
+	assertUnissued(identity.ErrUnauthenticated)
+	foreignTenant, _ := channel.ParseTenantID("foreign-tenant")
+	seedDirectory(externalKey, foreignTenant, true, validUntil)
+	assertUnissued(identity.ErrUnavailable)
+	seedDirectory(externalKey, tenant, true, time.Now().Add(-time.Second))
+	assertUnissued(identity.ErrUnauthenticated)
+	seedDirectory(externalKey, tenant, false, validUntil)
+	assertUnissued(identity.ErrUnauthenticated)
+	seedDirectory(externalKey, tenant, true, validUntil)
 	if token, _, err := app.Exchange(ctx, signed, wrongChar); !errors.Is(err, identity.ErrUnauthenticated) || token.Reveal() != "" || barrier.item != nil {
 		t.Fatal("unowned character reached conditional issuance")
 	}
