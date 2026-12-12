@@ -62,6 +62,17 @@ Diagnostics may use an explicitly owned stderr or a dedicated collector, not mac
 
 开发、CI 和生产默认 Low。上线前用有界合成流量核查切换、隐私、丢弃、退出和审计；测试结果仅代表实测环境，不能替代生产容量或托管采集验收。
 
+## Dispatch depth without per-recipient logging
+
+The local dispatcher uses the same process pump as REST and WebSocket. It offers at most two diagnostics per poll: High reports the first
+timely confirmed retry disposition; Full also reports the first validated
+claim. A retry disposition may exhaust a job, so this is not proof of future
+scheduling. A claim is not proof of publish or delivery. Idle polls emit
+neither record. Both use fixed event names with no identifiers or recipient
+data.
+
+调度每次轮询最多提供两条诊断：High 记录首个及时确认的重试处置；Full 另记录第一个通过验证的认领。重试处置可能耗尽任务，不代表已安排重试；认领不代表发布或送达。空轮询不记录。
+
 ## Opt-in composition and adapter evidence
 
 - **History:** REST and gRPC use one application outcome after transport admission, not two transport-level records. Concealed and denied history share the same reason. A foreign request rejected before composition emits no history application event. Verified on real local REST/gRPC with an owned policy fixture, not a mounted production history endpoint.
@@ -75,4 +86,5 @@ Each outcome is emitted only after reaching the stated semantic boundary. A pani
 ## Regression checks
 
 - `go test ./tests/architecture/loggingguard` checks common direct console and logging bypasses in local runtime Go source. It is not a dataflow analysis and does not verify third-party SDK logging.
+- `go test ./tools/realtime-load -run '^TestLoopbackSDKFanoutThroughDiagnosticLevels$'` checks Off, Low and Full against the same 32-peer owned loopback workload. It checks exact deliveries and fixed record counts, not production capacity or sink latency. Benchmark CLI behavior and its machine-readable output remain unchanged.
 - `go test -run '^$' -bench '^BenchmarkPumpOffer$' -benchmem -cpu 1,4 -count 5 ./internal/observability/logging` measures synthetic producer-side offer cost for Low-filtered and Full-overflow paths. Report the Go version, hardware, concurrency and repeated range. It does not measure successful sink writes, service throughput or concurrent client capacity.

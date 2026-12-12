@@ -65,6 +65,8 @@ const (
 	StateTransition
 	PolicyEvaluated
 	StepObserved
+	DispatchRetryDispositionRecorded
+	DispatchClaimObserved
 )
 
 func (c Code) descriptor() (string, Level, string) {
@@ -87,6 +89,10 @@ func (c Code) descriptor() (string, Level, string) {
 		return "policy_evaluated", High, "debug"
 	case StepObserved:
 		return "step_observed", Full, "debug"
+	case DispatchRetryDispositionRecorded:
+		return "dispatch_retry_disposition_recorded", High, "info"
+	case DispatchClaimObserved:
+		return "dispatch_claim_observed", Full, "debug"
 	default:
 		return "", 0, ""
 	}

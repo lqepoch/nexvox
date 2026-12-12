@@ -95,6 +95,9 @@ func New(cfg Config) (*Chat, error) {
 	if err != nil {
 		return nil, errors.New("local chat realtime startup failed")
 	}
+	// Use the same process recorder as the realtime adapter.
+	// 使用与实时适配器相同的进程记录器。
+	cfg.Dispatch.Diagnostics = cfg.Diagnostics
 	d, err := dispatch.New(repo, rt, cfg.Dispatch)
 	if err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
