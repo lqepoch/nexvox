@@ -6,6 +6,7 @@ import (
 
 	"github.com/lqepoch/nexvox/internal/app/localchat"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
 	"github.com/lqepoch/nexvox/internal/service/history"
 )
 
@@ -29,7 +30,11 @@ func (f fixture) configureWorldHistory(cfg *localchat.Config, expires time.Time)
 	if !f.allowWorldHistory {
 		return
 	}
-	cfg.WorldHistory = &localchat.WorldHistoryConfig{Route: f.scope,
-		Authorize: worldHistoryGrant{route: f.scope, actor: history.Actor{Tenant: f.actor.Tenant, Subject: f.actor.Subject}, expires: expires},
+	actor := history.Actor{Tenant: f.actor.Tenant, Subject: f.actor.Subject}
+	cfg.WorldHistory = &localchat.WorldHistoryConfig{Route: f.scope}
+	if f.allowWorldBookmark {
+		cfg.WorldHistory.Bookmark = &memory.WorldBookmarkGrant{Route: f.scope, Actor: actor, Expires: expires}
+	} else {
+		cfg.WorldHistory.Authorize = worldHistoryGrant{route: f.scope, actor: actor, expires: expires}
 	}
 }

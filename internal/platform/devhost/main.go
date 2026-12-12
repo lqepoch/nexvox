@@ -79,7 +79,8 @@ type fixtureJSON struct {
 	LegacyQuota    jsontext.Value             `json:"legacyWorldAcceptance,omitempty"`
 	MaxTextBytes   jsontext.Value             `json:"maxTextBytes,omitempty"`
 
-	AllowWorldHistory bool `json:"allowWorldHistory,omitempty"`
+	AllowWorldHistory  bool `json:"allowWorldHistory,omitempty"`
+	AllowWorldBookmark bool `json:"allowWorldBookmark,omitempty"`
 }
 
 type legacyQuotaFixtureJSON struct {
@@ -93,6 +94,7 @@ type fixture struct {
 	actor                 send.VerifiedActor
 	canSend, canSubscribe bool
 	allowWorldHistory     bool
+	allowWorldBookmark    bool
 	trade                 *tradeFixture
 	alliance              *allianceFixture
 	guild                 *guildFixture
@@ -189,6 +191,9 @@ func loadFixture(path string) (fixture, error) {
 	if errors.Join(tErr, wErr, cErr, aErr) != nil {
 		return fixture{}, errFixture
 	}
+	if parsed.AllowWorldBookmark && !parsed.AllowWorldHistory {
+		return fixture{}, errFixture
+	}
 	scope, err := channel.NewWorldChannelKey(tenant, world, topic)
 	if err != nil {
 		return fixture{}, errFixture
@@ -269,7 +274,8 @@ func loadFixture(path string) (fixture, error) {
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
 		canSend: parsed.AllowSend, canSubscribe: parsed.AllowSubscribe,
 
-		allowWorldHistory: parsed.AllowWorldHistory,
+		allowWorldHistory:  parsed.AllowWorldHistory,
+		allowWorldBookmark: parsed.AllowWorldBookmark,
 	}, nil
 }
 
@@ -413,6 +419,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	mux.Handle("POST "+httpapi.SendMessagePath, commandAdmission(&phase, chat.SendHandler()))
 	if handler := chat.WorldHistoryHandler(); handler != nil {
 		mux.Handle("GET "+httpapi.ListMessagesPath, commandAdmission(&phase, handler))
+	}
+	if bookmark := chat.WorldBookmarkHandler(); bookmark != nil {
+		mux.Handle(httpapi.WorldBookmarkPath, commandAdmission(&phase, bookmark))
 	}
 	mux.Handle("GET "+socketPath, socketAdmission(&phase, chat.WebSocketHandler()))
 	if cfg.trade != nil {

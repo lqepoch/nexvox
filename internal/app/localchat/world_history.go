@@ -17,37 +17,54 @@ import (
 type WorldHistoryConfig struct {
 	Route     channel.WorldChannelKey
 	Authorize history.Authorizer
+	Bookmark  *memory.WorldBookmarkGrant
 }
 
-func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (http.Handler, error) {
+func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (http.Handler, http.Handler, error) {
 	profile := cfg.WorldHistory
 	if profile == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	if !profile.Route.Valid() || profile.Route.Tenant() != cfg.Dispatch.Tenant || profile.Authorize == nil {
-		return nil, ErrConfig
+	if !profile.Route.Valid() || profile.Route.Tenant() != cfg.Dispatch.Tenant || (profile.Authorize == nil) == (profile.Bookmark == nil) {
+		return nil, nil, ErrConfig
+	}
+	authority := profile.Authorize
+	var bookmark http.Handler
+	if grant := profile.Bookmark; grant != nil {
+		if grant.Route != profile.Route {
+			return nil, nil, ErrConfig
+		}
+		owner, err := repo.NewWorldBookmark(*grant)
+		if err != nil {
+			return nil, nil, ErrConfig
+		}
+		bookmark, err = httpapi.NewWorldBookmarkHandler(verify, owner, profile.Route, cfg.Send.Timeout, cfg.Diagnostics)
+		if err != nil {
+			return nil, nil, ErrConfig
+		}
+		authority = owner
 	}
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
-		return nil, ErrConfig
+		return nil, nil, ErrConfig
 	}
 	const defaultPage, maxPage = 20, 32
-	adapters, err := historyroute.New(repo, profile.Authorize, historyroute.Config{
+	adapters, err := historyroute.New(repo, authority, historyroute.Config{
 		SharedRoutes: []channel.WorldChannelKey{profile.Route},
 		History: history.Config{DefaultPageSize: defaultPage, MaxPageSize: maxPage, Timeout: cfg.Send.Timeout,
 			CursorTTL: time.Minute, CursorKey: key[:], Now: cfg.Send.Now},
 		Diagnostics: cfg.Diagnostics,
 	})
 	if err != nil {
-		return nil, ErrConfig
+		return nil, nil, ErrConfig
 	}
 	handler, err := httpapi.NewHistoryHandler(verify, adapters.REST(), httpapi.HistoryConfig{
 		DefaultPageSize: defaultPage, MaxPageSize: maxPage, Timeout: cfg.Send.Timeout, OnlyRoute: profile.Route,
 	})
 	if err != nil {
-		return nil, ErrConfig
+		return nil, nil, ErrConfig
 	}
-	return handler, nil
+	return handler, bookmark, nil
 }
 
 // WorldHistoryHandler is present only for explicitly enabled local shared history.
@@ -57,4 +74,13 @@ func (c *Chat) WorldHistoryHandler() http.Handler {
 		return nil
 	}
 	return c.localOnly(c.worldHistory, true)
+}
+
+// WorldBookmarkHandler is present only for explicitly enabled local self bookmarks.
+// WorldBookmarkHandler 只在明确启用本地个人书签时存在。
+func (c *Chat) WorldBookmarkHandler() http.Handler {
+	if c == nil || c.worldBookmark == nil {
+		return nil
+	}
+	return c.localOnly(c.worldBookmark, true)
 }

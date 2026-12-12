@@ -76,15 +76,16 @@ type Config struct {
 type Chat struct {
 	life lifecycle.Lifecycle
 
-	sendHandler  http.Handler
-	worldHistory http.Handler
-	realtime     *centrifuge.Adapter
-	dispatcher   *dispatch.Dispatcher
-	trade        *trade.Service
-	worldDirect  *worldbroadcast.Service
-	system       *systemannouncement.Service
-	closeOnce    sync.Once
-	closeErr     error
+	sendHandler   http.Handler
+	worldHistory  http.Handler
+	worldBookmark http.Handler
+	realtime      *centrifuge.Adapter
+	dispatcher    *dispatch.Dispatcher
+	trade         *trade.Service
+	worldDirect   *worldbroadcast.Service
+	system        *systemannouncement.Service
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 // New constructs the local acceptance and publication paths. No production
@@ -114,7 +115,7 @@ func New(cfg Config) (*Chat, error) {
 	if err != nil {
 		return nil, ErrConfig
 	}
-	worldHistory, err := buildWorldHistory(repo, verify, cfg)
+	worldHistory, worldBookmark, err := buildWorldHistory(repo, verify, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +222,7 @@ func New(cfg Config) (*Chat, error) {
 		defer cancel()
 		return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
 	}
-	chat := &Chat{sendHandler: handler, worldHistory: worldHistory, realtime: rt, dispatcher: d, trade: tradeService, worldDirect: worldDirect, system: systemService}
+	chat := &Chat{sendHandler: handler, worldHistory: worldHistory, worldBookmark: worldBookmark, realtime: rt, dispatcher: d, trade: tradeService, worldDirect: worldDirect, system: systemService}
 	chat.life.MarkReady()
 	return chat, nil
 }

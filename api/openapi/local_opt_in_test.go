@@ -95,7 +95,7 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		httpapi.ProximityAssignmentPath: "LocalProximityWriter",
 		httpapi.SystemAnnouncementPath:  "LocalSystemWriter",
 	}
-	if len(paths) != len(roles)+4 || paths[route] != nil || doc["security"] != nil {
+	if len(paths) != len(roles)+5 || paths[route] != nil || doc["security"] != nil {
 		t.Fatal("local contract must not alter inherited v1 security or routes")
 	}
 	self := at(t, paths, httpapi.LocationSelfPath)
@@ -104,6 +104,26 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		get["requestBody"] != nil || !strings.Contains(get["description"].(string), "Idempotency-Key") ||
 		at(t, get, "responses", "200", "headers", "Cache-Control", "schema")["const"] != "private, no-store" {
 		t.Fatal("unexpected own location method, authority, request, or cache contract")
+	}
+	bookmark := at(t, paths, httpapi.WorldBookmarkPath)
+	if len(bookmark) != 3 {
+		t.Fatal("bookmark must keep only exact local GET and PUT")
+	}
+	for _, method := range []string{"get", "put"} {
+		op := at(t, bookmark, method)
+		responses := at(t, op, "responses")
+		if len(responses) != 6 || responses["400"] == nil || responses["401"] == nil || responses["403"] == nil || responses["404"] == nil || responses["503"] == nil ||
+			!reflect.DeepEqual(op["security"], []any{object{"LocalPlayer": []any{}}}) ||
+			at(t, responses, "200", "headers", "Cache-Control", "schema")["const"] != "private, no-store" ||
+			at(t, responses, "200", "content", "application/json", "schema")["$ref"] != "#/components/schemas/LocalWorldBookmarkResponse" ||
+			(op["requestBody"] != nil) != (method == "put") {
+			t.Fatalf("unexpected bookmark operation contract: %s", method)
+		}
+	}
+	response := at(t, doc, "components", "schemas", "LocalWorldBookmarkResponse", "properties", "bookmark")
+	variants, ok := response["oneOf"].([]any)
+	if !ok || !reflect.DeepEqual(variants, []any{object{"type": "null"}, object{"$ref": "#/components/schemas/LocalWorldBookmark"}}) {
+		t.Fatal("bookmark response must be nullable or exact metadata")
 	}
 	for path, role := range roles {
 		item := at(t, paths, path)
