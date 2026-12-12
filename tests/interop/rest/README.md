@@ -17,9 +17,9 @@ its own. The Go host checks exactly one authority call on each SDK’s assigned 
 503 `unavailable` 和 `retry_with_backoff`，不得暴露私有诊断或自动重试。
 Go 宿主按 SDK 路由核对，确保每个客户端只调用一次策略。
 
-Run `./verify.sh` with project Go, Node/TypeScript, .NET 10 SDK, C++20, pkg-config/libcurl, nlohmann/json 3.12.0, and the SDK sources in the checkout. Set `GO`, `NODE`, `TSC_JS`, `DOTNET`, `CXX`, or `NLOHMANN_INCLUDE` for local tool paths. This verifies TypeScript through Node Fetch, not a browser. It does not verify durable history, gRPC, production authentication, CORS, Unity, or Unreal. The fixture has no cloud access.
+From the repository root run `go run ./tools/local-test rest-interop`. Install the repository-pinned Go 1.27.5, Node 24.24.0, TypeScript 5.8.3 and .NET 10.0.405, a GNU-compatible C++20 compiler, and pkg-config/libcurl 7.85.0 or later. Set absolute `TSC_JS` and `NLOHMANN_INCLUDE` paths; the nlohmann/json 3.12.0 single header is checksum-verified. `GO`, `NODE`, `DOTNET`, `CXX`, and `PKG_CONFIG` may select installed binaries. Use an operator-controlled temporary directory. This verifies TypeScript through Node Fetch, not a browser. It does not verify durable history, gRPC, production authentication, CORS, Unity, or Unreal. The fixture has no cloud access.
 
-在工作区包含相关 SDK 源码后，使用项目 Go、Node/TypeScript、.NET 10 SDK、C++20、pkg-config/libcurl 及 nlohmann/json 3.12.0 执行 `./verify.sh`。可通过 `GO`、`NODE`、`TSC_JS`、`DOTNET`、`CXX` 或 `NLOHMANN_INCLUDE` 指定本地工具。TypeScript 使用 Node Fetch 测试，不代表浏览器实测；不验证持久化历史记录、gRPC、生产鉴权、CORS、Unity 或 Unreal，也不会访问云端。
+从仓库根目录执行 `go run ./tools/local-test rest-interop`。使用固定版本的 Go、Node、TypeScript 和 .NET，以及兼容 GNU 的 C++20 编译器和 pkg-config/libcurl；通过绝对路径提供 TypeScript 和经校验的 nlohmann/json 头文件。临时目录须由操作者控制。TypeScript 使用 Node Fetch 测试，不代表浏览器实测；不验证持久化历史记录、gRPC、生产鉴权、CORS、Unity 或 Unreal，也不会访问云端。
 
 The stock client processes must emit exactly the same one-line synthetic `interop-NNNN` receipt marker (printed by the fixture) on stdout and nothing on stderr, including during the expected error cases. Captured client streams are withheld on failure. This checks the unconfigured SDKs under this fixture, not arbitrary host instrumentation or future opt-in diagnostics.
 

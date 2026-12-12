@@ -181,6 +181,9 @@ func run(fixtureFile string) (result error) {
 	if err := writeFixture(fixtureFile, "http://"+endpoint, allow, deny); err != nil {
 		return err
 	}
+	// Announce readiness after the stock subscriber and private fixture are both ready.
+	// 真实订阅者与私有输入文件都准备后，才发出就绪信号。
+	fmt.Println("nexvox-rest-ready")
 	// Only the parent process can trigger verification; it is not an HTTP endpoint.
 	// 仅父进程可触发验证；未开放为 HTTP 接口。
 	scanner := bufio.NewScanner(os.Stdin)
