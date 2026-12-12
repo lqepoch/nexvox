@@ -239,7 +239,7 @@ func TestRealHistorySharesBoundedReplayAcrossRESTAndGRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	appender, err := send.NewMemoryAppender(repo)
+	appender, err := memory.NewSendAppender(repo)
 	if err != nil {
 		t.Fatal(err)
 	}

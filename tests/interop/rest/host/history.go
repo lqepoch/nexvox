@@ -44,7 +44,7 @@ func fixtureHistory(scope channel.WorldChannelKey, approved send.VerifiedActor,
 	if err != nil {
 		return nil, err
 	}
-	appender, err := send.NewMemoryAppender(repo)
+	appender, err := memory.NewSendAppender(repo)
 	if err != nil {
 		return nil, err
 	}
