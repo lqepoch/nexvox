@@ -37,8 +37,9 @@ output "writer_policy_json" {
           "ForAllValues:StringLike" = {
             "dynamodb:LeadingKeys" = ["TENANT#${var.writer_tenant_id}#SEND#*", "TENANT#${var.writer_tenant_id}#MESSAGE#*"]
           }
-          Null         = { "dynamodb:LeadingKeys" = "false" }
-          StringEquals = { "dynamodb:EnclosingOperation" = "TransactWriteItems" }
+          Null                 = { "dynamodb:LeadingKeys" = "false" }
+          StringEquals         = { "dynamodb:EnclosingOperation" = "TransactWriteItems" }
+          StringEqualsIfExists = { "dynamodb:ReturnValues" = "NONE" }
         }
       }
     ]
