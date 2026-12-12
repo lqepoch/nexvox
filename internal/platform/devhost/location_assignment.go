@@ -87,10 +87,10 @@ func loadLocationFixture(doc fixtureJSON, world channel.WorldChannelKey) (*locat
 	return out, nil
 }
 
-func (f fixture) configureLocation(cfg *localchat.Config, expires time.Time) (http.Handler, http.Handler, error) {
+func (f fixture) configureLocation(cfg *localchat.Config, expires time.Time) (http.Handler, http.Handler, http.Handler, error) {
 	x := f.location
 	if x == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	authorityConfig := locationassignment.Config{
 		Scope: x.scope, Account: f.actor.Subject, Character: x.character,
@@ -104,7 +104,7 @@ func (f fixture) configureLocation(cfg *localchat.Config, expires time.Time) (ht
 	}
 	owner, err := locationassignment.New(authorityConfig)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	subscribe := func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
 		if subject.TenantID != x.scope.Tenant().String() {
@@ -129,12 +129,26 @@ func (f fixture) configureLocation(cfg *localchat.Config, expires time.Time) (ht
 		cfg.AuthorizeMapSubscribe = subscribe
 		mapHTTP, err = newHandler(channel.KindMap, x.mapWriter)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if x.proximityWriter != nil {
 		cfg.AuthorizeProximitySubscribe = subscribe
 		proximityHTTP, err = newHandler(channel.KindProximity, x.proximityWriter)
 	}
-	return mapHTTP, proximityHTTP, err
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	viewer := func(ctx context.Context, token string) (locationassignment.Player, error) {
+		id, err := cfg.Verify(ctx, token)
+		if err != nil {
+			return locationassignment.Player{}, err
+		}
+		if id.Actor.Tenant != x.scope.Tenant() {
+			return locationassignment.Player{}, httpapi.ErrUnauthenticated
+		}
+		return locationassignment.Player{Scope: x.scope, Account: id.Actor.Subject, ExpiresAt: id.ExpiresAt}, nil
+	}
+	snapshot, err := httpapi.NewLocationSnapshotHandler(viewer, owner, cfg.Send.Timeout, cfg.Diagnostics)
+	return mapHTTP, proximityHTTP, snapshot, err
 }

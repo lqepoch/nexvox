@@ -405,3 +405,20 @@ request limiter, semantic duplicate filter, or cross-node quota.
 配额只统计新接收，进程重启后重置；不影响直接世界发布、交易或系统公告。
 获准的相同重放仍返回原回执，冲突仍拒绝。超额的新请求返回 `429` 与正整数秒
 `Retry-After`。这不是入站请求限流、正文重复判定或跨节点配额。
+
+### Read the current local player's Map and Proximity destinations
+
+With either Map or Proximity enabled in the owner fixture, the same local
+player bearer used for subscriptions can call
+`GET /v1/tenants/{tenantId}/worlds/{worldId}/location-assignments`.
+Neither writer bearer can read this endpoint. It takes no target, query, body,
+or idempotency header and returns only the two current slot snapshots with
+`Cache-Control: private, no-store`. Each has `state`, `revision`, and
+`destinationId`. A disabled or never assigned slot has revision zero; a
+cleared slot has its positive current revision. Only an assigned slot has a
+destination ID. No position, character, writer, candidate routes, or history
+is returned.
+
+Use the result to choose a fresh subscription after reconnect, not as proof of
+authorization. A later game update can deny the route returned by an earlier
+read. This endpoint adds no publishing or active socket eviction.

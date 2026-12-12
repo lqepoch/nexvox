@@ -95,8 +95,15 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		httpapi.ProximityAssignmentPath: "LocalProximityWriter",
 		httpapi.SystemAnnouncementPath:  "LocalSystemWriter",
 	}
-	if len(paths) != len(roles)+3 || paths[route] != nil || doc["security"] != nil {
+	if len(paths) != len(roles)+4 || paths[route] != nil || doc["security"] != nil {
 		t.Fatal("local contract must not alter inherited v1 security or routes")
+	}
+	self := at(t, paths, httpapi.LocationSelfPath)
+	get := at(t, self, "get")
+	if len(self) != 2 || !reflect.DeepEqual(get["security"], []any{object{"LocalPlayer": []any{}}}) ||
+		get["requestBody"] != nil || !strings.Contains(get["description"].(string), "Idempotency-Key") ||
+		at(t, get, "responses", "200", "headers", "Cache-Control", "schema")["const"] != "private, no-store" {
+		t.Fatal("unexpected own location method, authority, request, or cache contract")
 	}
 	for path, role := range roles {
 		item := at(t, paths, path)

@@ -371,7 +371,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if err != nil {
 		return errRuntime
 	}
-	mapHTTP, proximityHTTP, err := cfg.configureLocation(&chatSettings, expiresAt)
+	mapHTTP, proximityHTTP, locationHTTP, err := cfg.configureLocation(&chatSettings, expiresAt)
 	if err != nil {
 		return errRuntime
 	}
@@ -456,6 +456,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if proximityHTTP != nil {
 		mux.Handle("POST "+httpapi.ProximityAssignmentPath, commandAdmission(&phase, proximityHTTP))
+	}
+	if locationHTTP != nil {
+		mux.Handle(httpapi.LocationSelfPath, commandAdmission(&phase, locationHTTP))
 	}
 	if worldMuteHTTP != nil {
 		mux.Handle("POST "+httpapi.WorldMutePath, commandAdmission(&phase, worldMuteHTTP))
