@@ -117,4 +117,4 @@ go_env=("${common[@]}" "GOMODCACHE=$go_modcache" "GOCACHE=$go_build_cache" "GOPA
 cd "$repo"
 env -i "${go_env[@]}" "$go_bin" build -mod=readonly -o "$work/nexvox" ./cmd/nexvox
 env -i "${go_env[@]}" NEXVOX_CSHARP_INTEROP_WORK="$work" NEXVOX_CSHARP_INTEROP_DOTNET="$dotnet" \
-	"$go_bin" test -mod=readonly -race -v ./tests/interop/csharp -run '^TestNativeCSharpTrade$' -count=3 -timeout=85s
+	"$go_bin" test -mod=readonly -race -v ./tests/interop/csharp -run '^TestNativeCSharpTrade(WSS)?$' -count=3 -timeout=85s
