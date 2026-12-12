@@ -62,6 +62,16 @@ Diagnostics may use an explicitly owned stderr or a dedicated collector, not mac
 
 开发、CI 和生产默认 Low。上线前用有界合成流量核查切换、隐私、丢弃、退出和审计；测试结果仅代表实测环境，不能替代生产容量或托管采集验收。
 
+## Opt-in composition and adapter evidence
+
+- **History:** REST and gRPC use one application outcome after transport admission, not two transport-level records. Concealed and denied history share the same reason. A foreign request rejected before composition emits no history application event. Verified on real local REST/gRPC with an owned policy fixture, not a mounted production history endpoint.
+- **DynamoDB:** The append adapter reports a confirmed receipt (including an exact replay) or a definitive conflict. Uncertain, corrupt and deferred results are not evidence of failure or success and are not labeled as either. Verified with the pinned DynamoDB Local emulator; this does not enable AWS traffic or SDK logging.
+- **GameLift:** The application adapter may use the caller's same pump for local ready, clean stop and coarse lifecycle failures. A lifecycle failure is not proof of a provider outage. Native SDK logs, callbacks, and separate process-level sinks are not controlled by this option; no native provider readiness is claimed. Verified offline with an injected SDK fake.
+
+Each outcome is emitted only after reaching the stated semantic boundary. A panic that does not return normally cannot be reported as successful. None of these adapters is automatically mounted by the local host.
+
+上述历史、DynamoDB 写入和 GameLift 生命周期均按装配层明确注入，复用同一进程日志泵；不会自动挂载到本地服务。证据分别来自本地真实协议、官方本地模拟器和 SDK 替身，不等于云上运行验收；无正常返回的 panic 不记录成功。
+
 ## Regression checks
 
 - `go test ./tests/architecture/loggingguard` checks common direct console and logging bypasses in local runtime Go source. It is not a dataflow analysis and does not verify third-party SDK logging.

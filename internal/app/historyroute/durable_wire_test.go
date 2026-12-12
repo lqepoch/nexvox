@@ -5,7 +5,9 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/durablehistory"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/service/history"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -89,6 +92,23 @@ func (p durableReaderPort) ReadDurableHistory(ctx context.Context, q history.Dur
 	return history.DurablePage{Messages: v.Messages, Next: history.AuthorityBinding(v.Binding)}, err
 }
 
+type durableWireDiagnostics struct {
+	mu     sync.Mutex
+	events []logging.Event
+}
+
+func (d *durableWireDiagnostics) TryLog(event logging.Event) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.events = append(d.events, event)
+}
+
+func (d *durableWireDiagnostics) snapshot() []logging.Event {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.events)
+}
+
 type rejectFixtureSend struct{}
 
 func (rejectFixtureSend) SendMessage(context.Context, grpcapi.SendCommand) (grpcapi.SendReceipt, error) {
@@ -137,6 +157,7 @@ func loopbackDurableGRPC(t *testing.T, actor history.Actor, p grpcapi.Historian)
 func TestDurableHistoryAcrossRealLoopbackTransports(t *testing.T) {
 	target := scope(t, "tenant-a", "shared")
 	other := scope(t, "tenant-b", "shared")
+	missing := scope(t, "tenant-a", "missing")
 	actor := history.Actor{Tenant: target.Tenant(), Subject: "member"}
 	now := time.Unix(1800000000, 0).UTC()
 	newID, _ := message.ParseID("newer")
@@ -158,7 +179,8 @@ func TestDurableHistoryAcrossRealLoopbackTransports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapters := &Adapters{service: s}
+	diagnostics := &durableWireDiagnostics{}
+	adapters := &Adapters{service: s, diagnostics: diagnostics}
 	rest := startREST(t, actor, adapters.REST())
 	client, ctx := loopbackDurableGRPC(t, actor, adapters.GRPC())
 	grpcList := func(route channel.WorldChannelKey, token string) (*pb.ListMessagesResponse, error) {
@@ -210,6 +232,14 @@ func TestDurableHistoryAcrossRealLoopbackTransports(t *testing.T) {
 	if status.Code(hiddenGRPC) != codes.NotFound || hiddenCode != http.StatusNotFound {
 		t.Fatalf("cross-tenant concealment: REST %d, gRPC %v", hiddenCode, hiddenGRPC)
 	}
+	// These fail after transport admission; their diagnostic must be identical to a revoked page.
+	// 这些失败发生于协议准入之后，诊断必须与读取被撤销的历史页相同。
+	if foundCode, foundBody := restList(missing, ""); foundCode != hiddenCode || !bytes.Equal(foundBody, hiddenBody) {
+		t.Fatalf("same-tenant absence differs from hidden REST response: %d", foundCode)
+	}
+	if _, absent := grpcList(missing, ""); status.Code(absent) != codes.NotFound || status.Convert(absent).Message() != status.Convert(hiddenGRPC).Message() {
+		t.Fatalf("same-tenant absence differs from hidden gRPC response: %v", absent)
+	}
 	f.revision.Store(2)
 	code, body = restList(target, gFirst.GetNextPageToken())
 	if _, err := grpcList(target, first.Next); status.Code(err) != codes.InvalidArgument || code != http.StatusBadRequest ||
@@ -229,5 +259,54 @@ func TestDurableHistoryAcrossRealLoopbackTransports(t *testing.T) {
 	}
 	if f.pointers.Load() != pointers+2 || f.bodies.Load() != bodies+2 {
 		t.Fatal("revocation did not actually happen after both hydration calls")
+	}
+
+	complete := logging.Event{Module: logging.Message, Code: logging.WorkCompleted}
+	invalid := logging.Event{Module: logging.Message, Code: logging.RequestRejected, Reason: logging.InvalidInput}
+	concealed := logging.Event{Module: logging.Message, Code: logging.RequestRejected, Reason: logging.NotAllowed}
+	// Cross-tenant requests stop in transport and generate no application outcome.
+	// 跨租户请求止于协议层，不产生应用结果。
+	want := []logging.Event{complete, invalid, complete, complete, invalid, complete,
+		concealed, concealed, invalid, invalid, concealed, concealed}
+	if got := diagnostics.snapshot(); !slices.Equal(got, want) {
+		t.Fatalf("unowned, duplicate or distinguishable history diagnostic: got %+v want %+v", got, want)
+	}
+}
+
+func TestHistoryDiagnosticDoesNotReportOrRecoverPanic(t *testing.T) {
+	target := scope(t, "tenant-a", "shared")
+	actor := history.Actor{Tenant: target.Tenant(), Subject: "member"}
+	now := time.Unix(1800000000, 0).UTC()
+	clock := func() time.Time { return now }
+	fixture := &durableWireFixture{}
+	reader, err := durablehistory.New([]channel.WorldChannelKey{target}, fixture, fixture, fixture, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	panicMarker := new(int)
+	service, err := history.NewDurable(historyPolicy(func(context.Context, history.Actor, channel.WorldChannelKey) error {
+		panic(panicMarker)
+	}), durableReaderPort{reader}, history.Config{Now: clock, DefaultPageSize: 1, MaxPageSize: 8,
+		Timeout: time.Second, CursorTTL: time.Minute, CursorKey: bytes.Repeat([]byte{0x92}, 32)}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostics := &durableWireDiagnostics{}
+	app := &Adapters{service: service, diagnostics: diagnostics}
+	defer func() {
+		if got := recover(); got != panicMarker {
+			t.Errorf("history wrapper swallowed or changed panic: %v", got)
+		}
+		if got := diagnostics.snapshot(); len(got) != 0 {
+			t.Errorf("panic emitted an application outcome: %+v", got)
+		}
+	}()
+	_, _ = app.list(t.Context(), actor.Tenant, actor.Subject, target, 1, "")
+}
+
+func TestHistoryUnavailableDiagnosticDoesNotAttributeProviderFailure(t *testing.T) {
+	got := historyDiagnostic(contract.Unavailable)
+	if want := (logging.Event{Module: logging.Message, Code: logging.RequestRejected}); got != want {
+		t.Fatalf("unavailable attributed to a particular failure: %+v", got)
 	}
 }

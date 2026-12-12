@@ -16,6 +16,7 @@ import (
 
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
 const (
@@ -62,9 +63,10 @@ var _ Client = (*dynamodb.Client)(nil)
 // Repository 在单表写入消息、发件箱和幂等记录。本适配器只负责写入，
 // 不负责授权、发布、认领或重放发件箱任务。
 type Repository struct {
-	client Client
-	table  string
-	layout OutboxLayout
+	client      Client
+	table       string
+	layout      OutboxLayout
+	diagnostics *logging.Pump
 }
 
 // Receipt is the confirmed original message for a logical write request.
@@ -96,6 +98,14 @@ func NewRepositoryWithLayout(client Client, table string, layout OutboxLayout) (
 // Append 提交三个条件写入。如写入可能成功，则强一致读取权威回执。
 // 没有读到回执，并不证明尚在途中的写入一定失败。
 func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
+	receipt, err := r.append(ctx, route, actor, idempotencyKey, envelope)
+	if r.diagnostics != nil {
+		logAppendOutcome(r.diagnostics, err)
+	}
+	return receipt, err
+}
+
+func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
 	body := envelope.Body()
 	accepted, err := envelope.AcceptedAt().MarshalText()
 	if err != nil || !route.Valid() || !validID(actor) || !validID(idempotencyKey) ||

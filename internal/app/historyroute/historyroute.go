@@ -11,6 +11,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/service/history"
 )
 
@@ -23,12 +24,20 @@ var ErrConfig = errors.New("invalid local history composition")
 type Config struct {
 	SharedRoutes []channel.WorldChannelKey
 	History      history.Config
+	Diagnostics  DiagnosticRecorder
 }
 
 // Adapters provides one history use case and cursor format to the two transports.
 // Adapters 为两种传输协议提供同一历史用例及游标格式。
 type Adapters struct {
-	service *history.Service
+	service     *history.Service
+	diagnostics DiagnosticRecorder
+}
+
+// DiagnosticRecorder is the shared process pump's best-effort nonblocking boundary.
+// DiagnosticRecorder 是进程共享日志泵的非阻塞、尽力记录边界。
+type DiagnosticRecorder interface {
+	TryLog(logging.Event)
 }
 
 // New binds actual accepted memory records to an explicit policy for whole-route visibility.
@@ -51,7 +60,7 @@ func New(repo *memory.Repository, authority history.Authorizer, cfg Config) (*Ad
 	if err != nil {
 		return nil, ErrConfig
 	}
-	return &Adapters{service: core}, nil
+	return &Adapters{service: core, diagnostics: cfg.Diagnostics}, nil
 }
 
 // REST returns the actual history port for the REST v1 handler.
@@ -60,7 +69,7 @@ func (a *Adapters) REST() httpapi.Historian {
 	if a == nil {
 		return restPort{}
 	}
-	return restPort{a.service}
+	return restPort{a}
 }
 
 // GRPC returns the actual history port for the gRPC v1 server.
@@ -69,7 +78,7 @@ func (a *Adapters) GRPC() grpcapi.Historian {
 	if a == nil {
 		return grpcPort{}
 	}
-	return grpcPort{a.service}
+	return grpcPort{a}
 }
 
 type visibleRoute struct {
@@ -86,14 +95,14 @@ func (v visibleRoute) AuthorizeHistory(ctx context.Context, actor history.Actor,
 	return v.authority.AuthorizeHistory(ctx, actor, route)
 }
 
-type restPort struct{ service *history.Service }
-type grpcPort struct{ service *history.Service }
+type restPort struct{ app *Adapters }
+type grpcPort struct{ app *Adapters }
 
 var _ httpapi.Historian = restPort{}
 var _ grpcapi.Historian = grpcPort{}
 
 func (p restPort) ListMessages(ctx context.Context, query httpapi.HistoryQuery) (httpapi.HistoryPage, error) {
-	page, reason := list(ctx, p.service, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken)
+	page, reason := p.app.list(ctx, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken)
 	switch reason {
 	case "":
 		return httpapi.HistoryPage{Messages: page.Messages, NextPageToken: page.NextCursor}, nil
@@ -109,19 +118,30 @@ func (p restPort) ListMessages(ctx context.Context, query httpapi.HistoryQuery) 
 }
 
 func (p grpcPort) ListMessages(ctx context.Context, query grpcapi.HistoryQuery) (grpcapi.HistoryPage, error) {
-	page, reason := list(ctx, p.service, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken)
+	page, reason := p.app.list(ctx, query.Actor.Tenant, query.Actor.Subject, query.Channel, query.PageSize, query.PageToken)
 	if reason != "" {
 		return grpcapi.HistoryPage{}, grpcapi.Failure(reason)
 	}
 	return grpcapi.HistoryPage{Messages: page.Messages, NextPageToken: page.NextCursor}, nil
 }
 
-func list(ctx context.Context, service *history.Service, tenant channel.TenantID, subject string,
+// list owns one application outcome after transport admission, not a wire-delivery result.
+// list 只记录协议准入后的一个应用结果，不表示协议层已送达。
+func (a *Adapters) list(ctx context.Context, tenant channel.TenantID, subject string,
 	route channel.WorldChannelKey, size uint32, cursor string) (history.Page, contract.Reason) {
-	if service == nil {
+	page, reason := a.listResult(ctx, tenant, subject, route, size, cursor)
+	if a != nil && a.diagnostics != nil {
+		a.diagnostics.TryLog(historyDiagnostic(reason))
+	}
+	return page, reason
+}
+
+func (a *Adapters) listResult(ctx context.Context, tenant channel.TenantID, subject string,
+	route channel.WorldChannelKey, size uint32, cursor string) (history.Page, contract.Reason) {
+	if a == nil || a.service == nil {
 		return history.Page{}, contract.Unavailable
 	}
-	page, err := service.List(ctx, history.Actor{Tenant: tenant, Subject: subject},
+	page, err := a.service.List(ctx, history.Actor{Tenant: tenant, Subject: subject},
 		history.Query{Route: route, PageSize: size, Cursor: cursor})
 	switch {
 	case err == nil:
@@ -134,5 +154,22 @@ func list(ctx context.Context, service *history.Service, tenant channel.TenantID
 		return history.Page{}, contract.Denied
 	default:
 		return history.Page{}, contract.Unavailable
+	}
+}
+
+// historyDiagnostic collapses all concealed and denied reads, independent of stage or transport.
+// historyDiagnostic 合并所有隐匿和被拒读取，不区分阶段或协议。
+func historyDiagnostic(reason contract.Reason) logging.Event {
+	switch reason {
+	case "":
+		return logging.Event{Module: logging.Message, Code: logging.WorkCompleted}
+	case contract.Invalid:
+		return logging.Event{Module: logging.Message, Code: logging.RequestRejected, Reason: logging.InvalidInput}
+	case contract.NotFound, contract.Denied:
+		return logging.Event{Module: logging.Message, Code: logging.RequestRejected, Reason: logging.NotAllowed}
+	default:
+		// Unavailable does not identify a provider: cancellation, timeouts and unknown failures share it.
+		// 不可用不指向特定供应方：取消、超时和未知错误共用该结果。
+		return logging.Event{Module: logging.Message, Code: logging.RequestRejected}
 	}
 }

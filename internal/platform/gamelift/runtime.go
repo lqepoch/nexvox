@@ -12,6 +12,7 @@ import (
 	"github.com/amazon-gamelift/amazon-gamelift-servers-go-server-sdk/v5/model"
 	"github.com/amazon-gamelift/amazon-gamelift-servers-go-server-sdk/v5/server"
 
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 )
 
@@ -62,6 +63,10 @@ type Config struct {
 	Port         int
 	DrainTimeout time.Duration
 	StartSession func(context.Context, model.GameSession) error
+	// Diagnostics is borrowed from application composition. It does not configure
+	// the process-global native GameLift SDK logger.
+	// Diagnostics 由应用组装层注入；不配置进程全局的原生 GameLift SDK 日志器。
+	Diagnostics *logging.Pump
 }
 
 // Runtime runs one GameLift process lifecycle. It does not open a listener.
@@ -100,7 +105,34 @@ func (r *Runtime) SetDependenciesHealthy(healthy bool) {
 // not the native SDK calls (which take no context) or a handler ignoring cancel.
 // Run 注册进程回调、等待终止信号，并在通知 GameLift 前排空工作。
 // 时间上限只约束本地排空，不约束不支持上下文的原生 SDK 调用或忽略取消的处理函数。
-func (r *Runtime) Run(ctx context.Context) (result error) {
+func (r *Runtime) Run(ctx context.Context) error {
+	var observed lifecycleObservation
+	// The inner lifecycle, including every cleanup defer, must return normally
+	// before a terminal diagnostic can be offered. Do not recover its panic.
+	// 只有内部生命周期及全部延迟清理均正常返回后，才发送终态诊断；不捕获其 panic。
+	result := r.run(ctx, &observed)
+	switch {
+	case errors.Is(result, ErrUnhealthy), errors.Is(result, ErrInit),
+		errors.Is(result, ErrReady), errors.Is(result, ErrSession),
+		errors.Is(result, ErrEnding), errors.Is(result, ErrDestroy):
+		// This is a coarse lifecycle failure, which can be in local app
+		// health or session setup. It is not evidence of a provider outage.
+		// 这是粗粒度生命周期故障，也可能出在本地健康或会话初始化，不证明服务商故障。
+		r.config.Diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.DependencyUnavailable, Reason: logging.DependencyFailed})
+	case observed.drainTimedOut:
+		r.config.Diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.DependencyUnavailable, Reason: logging.BudgetExceeded})
+	case result == nil && observed.openedAdmission:
+		r.config.Diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStopped})
+	}
+	return result
+}
+
+type lifecycleObservation struct {
+	openedAdmission bool
+	drainTimedOut   bool
+}
+
+func (r *Runtime) run(ctx context.Context, observed *lifecycleObservation) (result error) {
 	if !r.ran.CompareAndSwap(false, true) {
 		return ErrRunOnce
 	}
@@ -141,7 +173,9 @@ func (r *Runtime) Run(ctx context.Context) (result error) {
 		stop()
 		drainCtx, done := context.WithDeadline(context.Background(), deadline)
 		defer done()
-		result = errors.Join(result, r.life.Drain(drainCtx))
+		drainErr := r.life.Drain(drainCtx)
+		observed.drainTimedOut = errors.Is(drainErr, context.DeadlineExceeded)
+		result = errors.Join(result, drainErr)
 		if invalidSession.Load() {
 			result = errors.Join(result, ErrSession)
 		}
@@ -205,6 +239,8 @@ func (r *Runtime) Run(ctx context.Context) (result error) {
 	if err != nil || !opened {
 		return err
 	}
+	observed.openedAdmission = true
+	r.config.Diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})
 
 	for {
 		select {

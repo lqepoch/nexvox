@@ -1,7 +1,9 @@
 package dynamo_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
@@ -69,6 +72,36 @@ func rowString(row map[string]types.AttributeValue, key string) string {
 	return typed.Value
 }
 
+func assertAppendDiagnosticFrames(t *testing.T, output []byte) {
+	t.Helper()
+	lines := bytes.Split(output, []byte{'\n'})
+	if len(lines) != 4 || len(lines[3]) != 0 {
+		t.Fatal("want exactly three diagnostic NDJSON frames")
+	}
+	for i, want := range [][3]string{
+		{"work_completed", "info", ""},
+		{"work_completed", "info", ""},
+		{"request_rejected", "warning", "conflict"},
+	} {
+		line := lines[i]
+		var fields map[string]string
+		if err := json.Unmarshal(line, &fields); err != nil || len(line)+1 > logging.MaxRecordBytes {
+			t.Fatalf("invalid diagnostic frame %d", i)
+		}
+		at, err := time.Parse(time.RFC3339Nano, fields["time"])
+		n := 4
+		if want[2] != "" {
+			n++
+		}
+		if err != nil || at.Location() != time.UTC || len(fields) != n ||
+			fields["component"] != "storage" || fields["event"] != want[0] ||
+			fields["severity"] != want[1] || fields["reason"] != want[2] {
+			t.Fatalf("unexpected allowlisted diagnostic fields at frame %d", i)
+		}
+	}
+	t.Log("diagnostics verified over real local append: two confirmed outcomes, one definite conflict, fixed fields only")
+}
+
 func TestDynamoDBLocalTransactionAndLeases(t *testing.T) {
 	if os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("opt-in: run tests/integration/dynamo/verify.sh with the pinned AWS archive")
@@ -79,7 +112,19 @@ func TestDynamoDBLocalTransactionAndLeases(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	table := localfixture.Table(t, ctx, client)
-	sender, err := dynamo.NewRepository(client, table)
+	var diagnosticOutput bytes.Buffer
+	logger, err := logging.New(logging.Config{Level: logging.Full}, &diagnosticOutput)
+	assertError(t, err, nil)
+	pump, err := logging.NewPump(logger, 4)
+	assertError(t, err, nil)
+	t.Cleanup(func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := pump.Shutdown(shutdown); err != nil {
+			t.Error(err)
+		}
+	})
+	sender, err := dynamo.NewRepositoryWithDiagnostics(client, table, dynamo.OutboxLayoutV1, pump)
 	assertError(t, err, nil)
 	primary, foreign := accountRoute(t, "proof-a"), accountRoute(t, "proof-b")
 	at := time.Date(2026, 12, 11, 6, 0, 0, 123, time.UTC)
@@ -95,6 +140,11 @@ func TestDynamoDBLocalTransactionAndLeases(t *testing.T) {
 	conflicting := envelope(t, "m-conflict", "different", at)
 	_, err = sender.Append(ctx, primary, "actor", "idem", conflicting)
 	assertError(t, err, dynamo.ErrConflict)
+	assertError(t, pump.Shutdown(ctx), nil)
+	assertAppendDiagnosticFrames(t, diagnosticOutput.Bytes())
+	if got := pump.Stats(); got != (logging.PumpStats{}) {
+		t.Fatalf("unexpected diagnostic drops: %#v", got)
+	}
 	for _, noncommitted := range []message.Envelope{reissued, conflicting} {
 		if len(rowAt(t, ctx, client, table, primary, noncommitted.ID(), "MESSAGE")) != 0 ||
 			len(rowAt(t, ctx, client, table, primary, noncommitted.ID(), "OUTBOX")) != 0 {
