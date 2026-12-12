@@ -136,6 +136,7 @@ func New(cfg Config) (*Chat, error) {
 			}
 			return tradeService.AuthorizeSubscribe(ctx, trade.Player{Scope: tradeConfig.Scope, Subject: subject.UserID, ExpiresAt: subject.ExpiresAt}, key)
 		}
+		realtimeConfig.TradeV2Route = tradeConfig.V2Route
 		if (cfg.TradeHistory != nil) != tradeConfig.AllowHistory {
 			return nil, ErrConfig
 		}

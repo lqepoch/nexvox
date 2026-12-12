@@ -58,6 +58,9 @@ type Publisher interface {
 // Config intentionally bounds this first service to one approved world and player.
 // Config 有意将第一版服务限制在一个已批准的世界与玩家内。
 type Config struct {
+	// V2Route selects one exact local Trade route with verified account provenance.
+	// V2Route 选择一个包含已验证账户来源的确切本地交易频道。
+	V2Route        channel.RoutingKey
 	Scope          channel.ChannelScope
 	PlayerSubject  string
 	ManagerSubject string
@@ -113,6 +116,10 @@ func New(cfg Config, publisher Publisher) (*Service, error) {
 		cfg.Now == nil || cfg.NewID == nil || cfg.CheckContent == nil || publisher == nil {
 		return nil, ErrInvalid
 	}
+	if cfg.V2Route != (channel.RoutingKey{}) && (!cfg.V2Route.Valid() || cfg.V2Route.Kind() != channel.KindTrade ||
+		cfg.V2Route.Scope() != cfg.Scope || cfg.AllowHistory || !cfg.AllowBroadcast || !cfg.AllowSubscribe) {
+		return nil, ErrInvalid
+	}
 	return &Service{cfg: cfg, publisher: publisher, definitions: make(map[channel.RoutingKey]channel.ChannelDefinition)}, nil
 }
 
@@ -137,7 +144,8 @@ func expired(ctx context.Context) bool {
 }
 
 func (s *Service) exactKey(key channel.RoutingKey) bool {
-	return key.Valid() && key.Kind() == channel.KindTrade && key.Scope() == s.cfg.Scope
+	return key.Valid() && key.Kind() == channel.KindTrade && key.Scope() == s.cfg.Scope &&
+		(s.cfg.V2Route == (channel.RoutingKey{}) || s.cfg.V2Route == key)
 }
 
 func (s *Service) authorizedManager(actor Manager, key channel.RoutingKey, now time.Time) bool {
@@ -262,6 +270,10 @@ func (s *Service) Broadcast(ctx context.Context, actor Player, key channel.Routi
 		return message.ID{}, ErrUnavailable
 	}
 	var definition channel.ChannelDefinition
+	var encode func(message.Envelope) ([]byte, error)
+	if s.cfg.V2Route != (channel.RoutingKey{}) {
+		encode = func(envelope message.Envelope) ([]byte, error) { return encodePlayerFrame(actor, key, envelope) }
+	}
 	id, err := publication.RunDirect(ctx, body, publication.DirectConfig{Timeout: s.cfg.Timeout, Now: s.cfg.Now, NewID: s.cfg.NewID}, publication.DirectHooks{
 		Preflight: func(op context.Context) (time.Time, error) {
 			s.mu.Lock()
@@ -281,6 +293,7 @@ func (s *Service) Broadcast(ctx context.Context, actor Player, key channel.Routi
 			}
 			return nil
 		},
+		Encode: encode,
 		Admit: func(op context.Context, encodedAt time.Time) error {
 			return s.admitAndCharge(op, actor, definition, encodedAt)
 		},

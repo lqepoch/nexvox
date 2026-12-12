@@ -79,6 +79,7 @@ type ProtectedWorldConfig struct {
 type Config struct {
 	ProtectedWorld              *ProtectedWorldConfig
 	TradeHistory                *TradeHistoryConfig
+	TradeV2Route                channel.RoutingKey
 	Authenticate                Authenticate
 	AuthorizeSubscribe          AuthorizeSubscribe
 	AuthorizeTradeSubscribe     AuthorizeTypedSubscribe
@@ -100,6 +101,7 @@ type Adapter struct {
 	tradeEnabled   bool
 	systemEnabled  bool
 	tradeHistory   TradeHistoryConfig
+	tradeV2Route   channel.RoutingKey
 	protectedWorld bool
 	handler        http.Handler
 	release        func()
@@ -121,6 +123,9 @@ type connectionSubject struct {
 // New starts an authorized transport with its selected broker or returns a startup error.
 // New 使用所选中间件启动受授权保护的传输；启动失败时返回错误。
 func New(cfg Config) (*Adapter, error) {
+	if err := validateTradeV2(cfg); err != nil {
+		return nil, err
+	}
 	if err := validateTradeHistory(cfg); err != nil {
 		return nil, err
 	}
@@ -206,7 +211,7 @@ func New(cfg Config) (*Adapter, error) {
 				return
 			}
 			recordAdmission(cfg.Diagnostics, true)
-			reply(upstream.SubscribeReply{}, nil)
+			reply(tradeV2Reply(cfg.TradeV2Route, event.Channel), nil)
 		})
 		if tradeHistory.Authorize != nil {
 			client.OnHistory(func(event upstream.HistoryEvent, reply upstream.HistoryCallback) {
@@ -246,6 +251,7 @@ func New(cfg Config) (*Adapter, error) {
 		tradeEnabled:   cfg.AuthorizeTradeSubscribe != nil,
 		systemEnabled:  cfg.AuthorizeSystemSubscribe != nil,
 		tradeHistory:   tradeHistory,
+		tradeV2Route:   cfg.TradeV2Route,
 		protectedWorld: protected.Bind != nil,
 		release:        release,
 		done:           make(chan struct{}),
@@ -335,7 +341,7 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 		// 原生选项保持为零；命名空间只选择策略回调，从不授予权限。
 		switch key.Kind() {
 		case channel.KindTrade:
-			if cfg.AuthorizeTradeSubscribe != nil {
+			if cfg.AuthorizeTradeSubscribe != nil && acceptsTradeV2Offer(cfg.TradeV2Route, key, e.Data) {
 				return cfg.AuthorizeTradeSubscribe(ctx, subject, key)
 			}
 		case channel.KindAlliance:
@@ -389,7 +395,7 @@ func (a *Adapter) Publish(ctx context.Context, key channel.WorldChannelKey, payl
 // PublishTrade 仅由已授权的服务端代码发布，客户端不能调用。
 func (a *Adapter) PublishTrade(ctx context.Context, key channel.RoutingKey, payload []byte) error {
 	topic, err := TradeTopic(key)
-	if !a.tradeEnabled {
+	if !a.tradeEnabled || (a.tradeV2Route != (channel.RoutingKey{}) && a.tradeV2Route != key) {
 		err = upstream.ErrorPermissionDenied
 	}
 	if err == nil && key == a.tradeHistory.Route {

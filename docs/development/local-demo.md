@@ -422,3 +422,25 @@ is returned.
 Use the result to choose a fresh subscription after reconnect, not as proof of
 authorization. A later game update can deny the route returned by an earlier
 read. This endpoint adds no publishing or active socket eviction.
+
+### Optional negotiated Trade sender provenance
+
+Set `"provenanceV2": true` inside the local fixture's `trade` object to enable
+application payload v2 on that exact typed Trade route only. The reply selects
+the application frame version, not a transport version. The Centrifuge
+transport and topic stay unchanged. Subscribers must send the exact native
+subscription data `{"protocol_version":2}` and require that same data in the
+successful subscription reply before interpreting frames as v2. Otherwise the
+configured v2 route denies fresh subscriptions. Omit the flag to keep the
+previous application frame and legacy subscribe-data handling.
+
+Version two adds the authenticated local account as `sender_id`, the fixed
+`sender_kind: "player"` and `message_type: "player_chat"`, and exact tenant,
+world, Trade kind, and channel. The account is not an asserted character;
+the frame has no client-supplied sender, character, or display name.
+There is one publication on the exact route, not a v1 mirror. The profile
+requires local send and subscribe permission and cannot be combined with
+Trade history, recovery, or a shared broker. A first-connection native recovery
+request cannot bypass the offer or recover frames; a valid offer still permits
+only fresh subscription. The existing HTTP publish
+receipt is unchanged and does not imply persistence or peer delivery.

@@ -22,6 +22,7 @@ type tradeFixtureJSON struct {
 	ManagerActor  string                   `json:"managerActor"`
 	Quota         int                      `json:"publicationsPerMinute"`
 	History       *tradeHistoryFixtureJSON `json:"history,omitempty"`
+	ProvenanceV2  bool                     `json:"provenanceV2,omitempty"`
 }
 
 type tradeHistoryFixtureJSON struct {
@@ -35,6 +36,7 @@ type tradeFixture struct {
 	key           channel.RoutingKey
 	quota         int
 	history       *tradeHistoryFixtureJSON
+	provenanceV2  bool
 }
 
 func loadTradeFixture(doc fixtureJSON, world channel.WorldChannelKey) (*tradeFixture, error) {
@@ -53,7 +55,10 @@ func loadTradeFixture(doc fixtureJSON, world channel.WorldChannelKey) (*tradeFix
 		h.MaxMessages < 1 || h.MaxMessages > 32 || h.TTLSeconds < 1 || h.TTLSeconds > 60) {
 		return nil, errFixture
 	}
-	return &tradeFixture{digest, in.ManagerActor, key, in.Quota, in.History}, nil
+	if in.ProvenanceV2 && (in.History != nil || !doc.AllowSubscribe || !doc.AllowSend) {
+		return nil, errFixture
+	}
+	return &tradeFixture{digest, in.ManagerActor, key, in.Quota, in.History, in.ProvenanceV2}, nil
 }
 
 func (f fixture) configureTrade(cfg *localchat.Config) {
@@ -80,6 +85,9 @@ func (f fixture) configureTrade(cfg *localchat.Config) {
 			}
 			return err
 		},
+	}
+	if f.trade.provenanceV2 {
+		cfg.Trade.V2Route = f.trade.key
 	}
 	if h := f.trade.history; h != nil {
 		cfg.TradeHistory = &localchat.TradeHistoryConfig{Route: f.trade.key, Size: h.MaxMessages, TTL: time.Duration(h.TTLSeconds) * time.Second}
