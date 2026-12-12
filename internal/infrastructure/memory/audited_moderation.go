@@ -38,6 +38,7 @@ type AuditedModeration[P GenerationPrincipal] struct {
 	timeout     time.Duration
 	ownBlocks   *localBlockProfile
 	privatePair *privatePairState
+	privateSend *privatePairSendState
 }
 
 // NewAuditedModeration sets one shared cap across authority, grant tombstones,
@@ -119,6 +120,9 @@ func (a *AuditedModeration[P]) usedLocked() int {
 	used := len(a.sessions.rows) + len(a.grants) + len(a.moderation.rows) + 2*len(a.records)
 	if a.privatePair != nil {
 		used += privatePairSlots
+	}
+	if a.privateSend != nil {
+		used += privateSendGrantSlots + privateSendRowSlots*a.privateSend.limit
 	}
 	return used
 }
