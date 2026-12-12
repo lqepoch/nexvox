@@ -33,10 +33,7 @@ func loadOwnBlocksFixture(doc fixtureJSON) (*ownBlocksFixture, error) {
 	}
 	digest, valid := localCredentialDigest(x.PeerBearer)
 	id, err := moderation.ParseSubjectID(x.PeerID)
-	if !valid || err != nil || x.PeerBearer == doc.Bearer || x.PeerID == doc.Actor ||
-		doc.Trade != nil && (x.PeerBearer == doc.Trade.ManagerBearer || x.PeerID == doc.Trade.ManagerActor) ||
-		doc.Alliance != nil && (x.PeerBearer == doc.Alliance.WriterBearer || x.PeerID == doc.Alliance.ServerID) ||
-		doc.Guild != nil && (x.PeerBearer == doc.Guild.WriterBearer || x.PeerID == doc.Guild.ServerID) {
+	if !valid || err != nil {
 		return nil, errFixture
 	}
 	return &ownBlocksFixture{digest, id}, nil

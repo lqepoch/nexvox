@@ -42,9 +42,7 @@ func loadGuildFixture(doc fixtureJSON, world channel.WorldChannelKey) (*guildFix
 	key, kok := channel.NewRoutingKey(channel.KindGuild, scope, world.Channel())
 	def, dok := channel.NewChannelDefinition(key, 1, channel.ChannelActive)
 	if !valid || serr != nil || gerr != nil || cerr != nil || !sok || !kok || !dok ||
-		x.WriterBearer == doc.Bearer || x.ServerID == doc.Actor || x.WriterEpoch == 0 || !doc.AllowSubscribe ||
-		doc.Trade != nil && (x.WriterBearer == doc.Trade.ManagerBearer || x.ServerID == doc.Trade.ManagerActor) ||
-		doc.Alliance != nil && (x.WriterBearer == doc.Alliance.WriterBearer || x.ServerID == doc.Alliance.ServerID) {
+		x.WriterEpoch == 0 || !doc.AllowSubscribe {
 		return nil, errFixture
 	}
 	return &guildFixture{digest, x.ServerID, x.WriterEpoch, def, group, character}, nil

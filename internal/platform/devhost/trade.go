@@ -45,8 +45,7 @@ func loadTradeFixture(doc fixtureJSON, world channel.WorldChannelKey) (*tradeFix
 	_, actorErr := message.ParseID(in.ManagerActor)
 	scope, scoped := channel.NewWorldScope(world.Tenant(), world.World())
 	key, keyed := channel.NewRoutingKey(channel.KindTrade, scope, world.Channel())
-	if !valid ||
-		in.ManagerBearer == doc.Bearer || actorErr != nil || in.ManagerActor == doc.Actor || !scoped || !keyed || in.Quota < 1 || in.Quota > 1000 {
+	if !valid || actorErr != nil || !scoped || !keyed || in.Quota < 1 || in.Quota > 1000 {
 		return nil, errFixture
 	}
 	if h := in.History; h != nil && (!doc.AllowSubscribe || !doc.AllowSend ||

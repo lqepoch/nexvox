@@ -42,21 +42,6 @@ func loadSystemFixture(doc fixtureJSON, world channel.WorldChannelKey) (*systemF
 	if !valid || parseErr != nil || !scoped || !routed || x.Quota < 1 || x.Quota > 1000 {
 		return nil, errFixture
 	}
-	sameRole := func(token, id string) bool {
-		return token == x.WriterBearer || id == x.WriterID
-	}
-	if sameRole(doc.Bearer, doc.Actor) ||
-		doc.Trade != nil && sameRole(doc.Trade.ManagerBearer, doc.Trade.ManagerActor) ||
-		doc.Alliance != nil && sameRole(doc.Alliance.WriterBearer, doc.Alliance.ServerID) ||
-		doc.Guild != nil && sameRole(doc.Guild.WriterBearer, doc.Guild.ServerID) ||
-		doc.Party != nil && sameRole(doc.Party.WriterBearer, doc.Party.ServerID) ||
-		doc.Raid != nil && sameRole(doc.Raid.WriterBearer, doc.Raid.ServerID) ||
-		doc.Map != nil && sameRole(doc.Map.WriterBearer, doc.Map.ServerID) ||
-		doc.Proximity != nil && sameRole(doc.Proximity.WriterBearer, doc.Proximity.ServerID) ||
-		doc.WorldMute != nil && sameRole(doc.WorldMute.OperatorBearer, doc.WorldMute.OperatorActor) ||
-		doc.OwnBlocks != nil && sameRole(doc.OwnBlocks.PeerBearer, doc.OwnBlocks.PeerID) {
-		return nil, errFixture
-	}
 	return &systemFixture{digest, x.WriterID, x.AllowView, x.Quota, route}, nil
 }
 
