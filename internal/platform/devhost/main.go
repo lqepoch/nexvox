@@ -29,6 +29,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/dispatch"
 	"github.com/lqepoch/nexvox/internal/app/localchat"
+	appPublication "github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -87,8 +88,9 @@ type fixtureJSON struct {
 }
 
 type legacyQuotaFixtureJSON struct {
-	MaxMessages   int `json:"maxMessages"`
-	WindowSeconds int `json:"windowSeconds"`
+	MaxMessages      int            `json:"maxMessages"`
+	WindowSeconds    int            `json:"windowSeconds"`
+	MaxAcceptedBytes jsontext.Value `json:"maxAcceptedBytes,omitempty"`
 }
 
 type fixture struct {
@@ -268,8 +270,18 @@ func loadFixture(path string) (fixture, error) {
 			limits.WindowSeconds < 1 || limits.WindowSeconds > 60 {
 			return fixture{}, errFixture
 		}
+		var maxBytes int
+		if len(limits.MaxAcceptedBytes) != 0 {
+			perMessage := textByteLimit
+			if perMessage == 0 {
+				perMessage = appPublication.MaxBytes
+			}
+			if json.Unmarshal(limits.MaxAcceptedBytes, &maxBytes) != nil || maxBytes < perMessage || maxBytes > memory.MaxAcceptanceWindowBytes {
+				return fixture{}, errFixture
+			}
+		}
 		acceptanceQuota = &memory.AcceptanceQuota{Route: scope, Actor: parsed.Actor, MaxMessages: limits.MaxMessages,
-			Window: time.Duration(limits.WindowSeconds) * time.Second}
+			MaxAcceptedBytes: maxBytes, Window: time.Duration(limits.WindowSeconds) * time.Second}
 	}
 	return fixture{
 		legacyAcceptance: acceptanceQuota,

@@ -21,6 +21,12 @@ import (
 )
 
 func TestActualNexVoxLegacyAcceptanceQuota(t *testing.T) {
+	t.Run("messages", func(t *testing.T) { testActualNexVoxLegacyAcceptanceQuota(t, false) })
+	t.Run("bytes", func(t *testing.T) { testActualNexVoxLegacyAcceptanceQuota(t, true) })
+}
+
+func testActualNexVoxLegacyAcceptanceQuota(t *testing.T, bytesBudget bool) {
+	t.Helper()
 	file, token := writeFixture(t, true, true)
 	raw, err := os.ReadFile(file)
 	var cfg fixtureJSON
@@ -29,8 +35,14 @@ func TestActualNexVoxLegacyAcceptanceQuota(t *testing.T) {
 	}
 	const seconds = 5
 	cfg.LegacyQuota = jsontext.Value(`{"maxMessages":1,"windowSeconds":5}`)
+	msg, directBody := "owned accepted legacy message", "independent direct World marker"
+	if bytesBudget {
+		cfg.LegacyQuota = jsontext.Value(`{"maxMessages":32,"windowSeconds":5,"maxAcceptedBytes":18}`)
+		cfg.MaxTextBytes = jsontext.Value(`14`)
+		msg, directBody = "测试预算", "direct"
+	}
 	cfg.WorldBroadcast = &worldBroadcastFixtureJSON{Quota: 1}
-	cfg.SensitiveTerms = jsontext.Value(`["fixed-denied-marker"]`)
+	cfg.SensitiveTerms = jsontext.Value(`["fixed-denied"]`)
 	raw, err = json.Marshal(cfg)
 	if err != nil || os.WriteFile(file, raw, 0600) != nil {
 		t.Fatal("write owner-only quota fixture")
@@ -107,9 +119,8 @@ func TestActualNexVoxLegacyAcceptanceQuota(t *testing.T) {
 			t.Fatal("legacy stream had unexpected or duplicate delivery before its marker")
 		}
 	}
-	const msg = "owned accepted legacy message"
 	post(token+"-wrong", "denied", msg, http.StatusUnauthorized)
-	post(token, "filtered", "fixed-denied-marker", http.StatusForbidden)
+	post(token, "filtered", "fixed-denied", http.StatusForbidden)
 	first, _ := post(token, "first", msg, http.StatusAccepted)
 	check(first, msg)
 	post(token, "fresh", msg, http.StatusTooManyRequests)
@@ -120,11 +131,15 @@ func TestActualNexVoxLegacyAcceptanceQuota(t *testing.T) {
 		}
 	}
 	post(token+"-wrong", "first", msg, http.StatusUnauthorized)
-	post(token, "filtered-full", "fixed-denied-marker", http.StatusForbidden)
+	post(token, "filtered-full", "fixed-denied", http.StatusForbidden)
 	post(token, "first", "changed body", http.StatusConflict)
 	_, wait := post(token, "fresh", msg, http.StatusTooManyRequests)
-	const directBody = "independent direct World marker"
-	status, live, _ := tradePost(t, origin, worldDirectPath, token, `{"body":"independent direct World marker"}`, false)
+	if bytesBudget {
+		post(token, "oversized", "测试预算限制", http.StatusForbidden)
+		six, _ := post(token, "exact-fit", "正好", http.StatusAccepted)
+		check(six, "正好")
+	}
+	status, live, _ := tradePost(t, origin, worldDirectPath, token, `{"body":"`+directBody+`"}`, false)
 	if status != http.StatusOK || live.ID == "" || live.Status != "published" {
 		t.Fatal("legacy quota incorrectly fenced direct World")
 	}
@@ -158,7 +173,12 @@ func TestLegacyAcceptanceQuotaFixtureRejectsExplicitInvalidSelection(t *testing.
 	}
 	for _, invalid := range []string{`null`, `{}`, `[]`, `{"maxMessages":1}`,
 		`{"maxMessages":0,"windowSeconds":1}`, `{"maxMessages":257,"windowSeconds":1}`,
-		`{"maxMessages":1,"windowSeconds":61}`, `{"maxMessages":1,"windowSeconds":1,"actor":"override"}`} {
+		`{"maxMessages":1,"windowSeconds":61}`, `{"maxMessages":1,"windowSeconds":1,"actor":"override"}`,
+		`{"maxMessages":1,"windowSeconds":1,"maxAcceptedBytes":null}`,
+		`{"maxMessages":1,"windowSeconds":1,"maxAcceptedBytes":0}`,
+		`{"maxMessages":1,"windowSeconds":1,"maxAcceptedBytes":16383}`,
+		`{"maxMessages":1,"windowSeconds":1,"maxAcceptedBytes":4194305}`,
+		`{"maxMessages":1,"windowSeconds":1,"maxAcceptedBytes":16384.1}`} {
 		cfg.LegacyQuota = jsontext.Value(invalid)
 		body, err := json.Marshal(cfg)
 		if err != nil || os.WriteFile(file, body, 0600) != nil {

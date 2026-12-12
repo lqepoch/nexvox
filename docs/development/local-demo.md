@@ -390,6 +390,15 @@ moderation. Terms and message bodies are not diagnostic fields.
 The owner-only fixture may set `"legacyWorldAcceptance": {"maxMessages": 4,
 "windowSeconds": 10}` for its existing exact actor and World room.
 `maxMessages` is 1–256; `windowSeconds` is a whole number from 1–60.
+Optionally set `maxAcceptedBytes` in that same object to cap the original
+UTF-8 body bytes of newly accepted legacy sends in the same window. It must
+be an integer at least as large as configured `maxTextBytes` (16,384 bytes
+if omitted) and no larger than 4,194,304. For example, with
+`"maxTextBytes":14` and `"maxAcceptedBytes":18`, a 12-byte acceptance leaves
+six bytes until the window resets. The earlier per-message policy rejects an
+oversized body rather than suggesting a retry that can never succeed.
+Omit `maxAcceptedBytes` to retain message-only budgeting. These are
+process-local limits, not cross-node rate guarantees.
 The local window starts on its first new acceptance and resets on process
 restart. Omission preserves historical behavior. Direct World, Trade, and
 System retain their own independent budgets.

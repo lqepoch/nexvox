@@ -105,3 +105,57 @@ func TestAcceptanceQuotaUncommittableDoesNotCharge(t *testing.T) {
 		t.Fatal("uncommitted request consumed quota")
 	}
 }
+
+func TestAcceptanceByteQuotaExactWindowAndConcurrentCommit(t *testing.T) {
+	k := route(t, "tenant", "world", "room")
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	const window = 2 * time.Second
+	quota := &AcceptanceQuota{Route: k, Actor: "alice", MaxMessages: 16, MaxAcceptedBytes: 12, Window: window}
+	r, err := NewRepository(Config{MaxRecords: 20, MaxAttempts: 2, Now: func() time.Time { return now }, AcceptanceQuota: quota})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quota.MaxAcceptedBytes = 99
+	tooLarge := envelope(t, "large", "一二三四五", now)
+	if _, err := r.Append(t.Context(), k, "alice", "large", tooLarge); err != ErrInvalid ||
+		!r.quotaSeen.IsZero() || !r.quotaStart.IsZero() || r.quotaUsed != 0 || r.quotaBytes != 0 || len(r.byID) != 0 || len(r.byRequest) != 0 {
+		t.Fatal("permanently oversized body got a temporary limit or changed local state", err)
+	}
+	const contenders = 8
+	results := make(chan error, contenders)
+	var pending sync.WaitGroup
+	for i := range contenders {
+		key := fmt.Sprintf("bytes%d", i)
+		e := envelope(t, key, "你好", now)
+		pending.Go(func() { _, err := r.Append(t.Context(), k, "alice", key, e); results <- err })
+	}
+	pending.Wait()
+	close(results)
+	accepted := 0
+	for got := range results {
+		if got == nil {
+			accepted++
+			continue
+		}
+		var limit acceptanceLimited
+		if !errors.As(got, &limit) || limit.remaining != window {
+			t.Fatal("unexpected concurrent outcome", got)
+		}
+	}
+	if accepted != 2 || r.quotaUsed != 2 || r.quotaBytes != 12 || len(r.byID) != 2 || len(r.byRequest) != 2 {
+		t.Fatal("accepted UTF-8 byte quota raced", accepted, r.quotaUsed, r.quotaBytes)
+	}
+	if _, err := r.Append(t.Context(), k, "bob", "large", tooLarge); err != nil || r.quotaBytes != 12 {
+		t.Fatal("unconfigured actor affected the quota", err)
+	}
+	now = now.Add(window - time.Nanosecond)
+	e := envelope(t, "next", "界", now)
+	var limit acceptanceLimited
+	if _, err := r.Append(t.Context(), k, "alice", "next", e); !errors.As(err, &limit) || limit.remaining != time.Nanosecond || r.quotaBytes != 12 {
+		t.Fatal("last instant did not preserve exact byte usage", err)
+	}
+	now = now.Add(time.Nanosecond)
+	if _, err := r.Append(t.Context(), k, "alice", "next", e); err != nil || r.quotaStart != now || r.quotaUsed != 1 || r.quotaBytes != 3 {
+		t.Fatal("both budgets did not reset at the exact boundary", err)
+	}
+}
