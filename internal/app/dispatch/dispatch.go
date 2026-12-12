@@ -159,11 +159,11 @@ func (d *Dispatcher) dispatch(ctx context.Context, c outbox.Claim, snapshot outb
 			deadline = limit
 		}
 		publishCtx, cancel := context.WithDeadline(ctx, deadline)
-		if publishCtx.Err() != nil {
+		if !dispatchContextCurrent(publishCtx, time.Now()) {
 			result = ErrPublish
 		} else {
 			err := d.publisher.Publish(publishCtx, snapshot.Route, payload)
-			if err != nil || publishCtx.Err() != nil || !time.Now().Before(deadline) {
+			if err != nil || !dispatchContextCurrent(publishCtx, time.Now()) {
 				result = ErrPublish
 			}
 		}
@@ -194,4 +194,11 @@ func (d *Dispatcher) dispatch(ctx context.Context, c outbox.Claim, snapshot outb
 	}
 	stats.Acknowledged++
 	return nil
+}
+
+func dispatchContextCurrent(ctx context.Context, now time.Time) bool {
+	// Observe the effective parent deadline even if its timer has not fired.
+	// 即使计时器尚未触发，也要遵守继承后的实际截止时刻。
+	deadline, bounded := ctx.Deadline()
+	return bounded && ctx.Err() == nil && now.Before(deadline)
 }
