@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/lqepoch/nexvox/internal/observability"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 )
 
@@ -41,9 +42,10 @@ type StateSource interface {
 }
 
 type probes struct {
-	address netip.AddrPort
-	state   StateSource
-	metrics *observability.Recorder
+	address     netip.AddrPort
+	state       StateSource
+	metrics     *observability.Recorder
+	diagnostics *logging.Pump
 }
 
 // New validates the already-open TCP listener and binds the probes to its actual endpoint.
@@ -53,6 +55,12 @@ type probes struct {
 // Metrics are intentionally available to accepted local requests during drain; they are not a readiness signal.
 // 排空期间，符合本地限制的请求仍可读取指标；指标不等于就绪信号。
 func New(listener net.Listener, state StateSource, metrics *observability.Recorder) (http.Handler, error) {
+	return NewWithDiagnostics(listener, state, metrics, nil)
+}
+
+// NewWithDiagnostics optionally exposes fixed counters from the same process pump.
+// NewWithDiagnostics 可选地公开同一个进程日志泵的固定计数器。
+func NewWithDiagnostics(listener net.Listener, state StateSource, metrics *observability.Recorder, diagnostics *logging.Pump) (http.Handler, error) {
 	if listener == nil || state == nil || metrics == nil {
 		return nil, ErrConfig
 	}
@@ -60,7 +68,7 @@ func New(listener net.Listener, state StateSource, metrics *observability.Record
 	if !ok {
 		return nil, ErrConfig
 	}
-	return &probes{address: address, state: state, metrics: metrics}, nil
+	return &probes{address: address, state: state, metrics: metrics, diagnostics: diagnostics}, nil
 }
 
 func literalTCP(address any) (netip.AddrPort, bool) {
@@ -115,7 +123,11 @@ func (p *probes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case MetricsPath:
 		var buffer metricsBuffer
-		if err := p.metrics.Snapshot().WritePrometheus(&buffer); err != nil {
+		err := p.metrics.Snapshot().WritePrometheus(&buffer)
+		if err == nil && p.diagnostics != nil {
+			err = writeDiagnostics(&buffer, p.diagnostics.Stats())
+		}
+		if err != nil {
 			write(w, r, http.StatusServiceUnavailable, plain, []byte("metrics unavailable\n"))
 			return
 		}
