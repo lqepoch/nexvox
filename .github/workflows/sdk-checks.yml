@@ -74,10 +74,13 @@ jobs:
             https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-x64.tar.gz -o "$work/dotnet.tar.gz"
           printf '%s  %s\n' 04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5 "$work/dotnet.tar.gz" | sha512sum --strict --check
           tar --no-same-owner --no-same-permissions -xf "$work/dotnet.tar.gz" -C "$work/dotnet"
+          cd sdk/csharp
           env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
-            DOTNET="$work/dotnet/dotnet" DOTNET_ROOT="$work/dotnet" \
-            DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 NUGET_PACKAGES="$work/packages" \
-            /bin/sh sdk/csharp/verify.sh
+            DOTNET_ROOT="$work/dotnet" DOTNET_CLI_HOME="$work/home" \
+            DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=true \
+            NUGET_PACKAGES="$work/packages" "$work/dotnet/dotnet" run \
+            --project tests/NexVox.Rest.Smoke.csproj --configuration Release --no-launch-profile \
+            --disable-build-servers --artifacts-path "$work/out" -p:EnableSourceLink=false
 
   cpp:
     runs-on: ubuntu-24.04
