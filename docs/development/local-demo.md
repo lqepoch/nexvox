@@ -250,3 +250,24 @@ While muted, a fresh send is rejected on both World `/broadcasts` and legacy
 subscribers, retract accepted messages, or affect other channels. The policy
 and receipts are process-local and do not survive a restart. This fixture
 does not enable production moderation.
+
+### Optional Party and Raid fresh admission
+
+The owner-only fixture may add `party`, `raid`, or both, each with the same
+five fields as `guild`. Game writers are distinct from each other and from
+the player, Trade manager, Guild/Alliance writers, privacy settings peer
+and moderation operator. The exact backend assignment controls membership;
+a client cannot choose its own character or supply a writer epoch.
+
+Write a bounded membership delta to
+`/v1/tenants/{tenantId}/worlds/{worldId}/party-channels/{channelId}/membership`
+or the separate `raid-channels` counterpart. They use the revision and
+`commandId` rules described above, but the scopes and replay receipts are
+independent. The fresh-only native channels are
+`v1:pa:<tenant>:<world>:<channel>` and `v1:ra:<tenant>:<world>:<channel>`.
+The same display alias can exist in multiple kinds without conferring
+any permissions between them.
+
+Removing membership rejects new subscriptions to that group. It does
+not disconnect existing subscriptions and does not enable Party or Raid
+publishing, history, recovery, presence or production mode.

@@ -1,5 +1,5 @@
-// Package groupmembership owns bounded local state for exactly Alliance and Guild.
-// groupmembership 包仅管理联盟与公会的有界本地状态。
+// Package groupmembership owns bounded local state for direct group membership.
+// groupmembership 包管理直接群组成员的有界本地状态。
 package groupmembership
 
 import (
@@ -15,11 +15,15 @@ import (
 	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
 
-// Alliance and Guild close this owner to the two direct-membership kinds.
-// Alliance 与 Guild 将此权威实现限定为两种直接成员关系类型。
+// These tags close the owner to the supported direct-membership kinds.
+// 这些标记将权威实现限定为受支持的直接成员关系类型。
 type Alliance struct{}
 type Guild struct{}
-type Kind interface{ Alliance | Guild }
+type Party struct{}
+type Raid struct{}
+type Kind interface {
+	Alliance | Guild | Party | Raid
+}
 
 type outcomes struct{ invalid, denied, conflict, unavailable error }
 
@@ -36,6 +40,19 @@ var guildOutcomes = outcomes{
 	errors.New("guild operation unavailable"),
 }
 
+var partyOutcomes = outcomes{
+	errors.New("invalid party membership request"),
+	errors.New("party operation not authorized"),
+	errors.New("party membership revision or command conflict"),
+	errors.New("party operation unavailable"),
+}
+var raidOutcomes = outcomes{
+	errors.New("invalid raid membership request"),
+	errors.New("raid operation not authorized"),
+	errors.New("raid membership revision or command conflict"),
+	errors.New("raid operation unavailable"),
+}
+
 func ownerKind[K Kind]() (channel.ChannelKind, outcomes) {
 	var k K
 	switch any(k).(type) {
@@ -43,6 +60,10 @@ func ownerKind[K Kind]() (channel.ChannelKind, outcomes) {
 		return channel.KindAlliance, allianceOutcomes
 	case Guild:
 		return channel.KindGuild, guildOutcomes
+	case Party:
+		return channel.KindParty, partyOutcomes
+	case Raid:
+		return channel.KindRaid, raidOutcomes
 	default:
 		panic("unsupported membership owner type")
 	}

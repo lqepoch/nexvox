@@ -3,7 +3,7 @@
   "info": {
     "title": "NexVox local opt-in channel operations",
     "version": "1.0.0-local",
-    "description": "Owner-provisioned literal-loopback devhost only. Separate from nexvox-v1.json; not generated SDK, production, or publicly supported surface. No history, recovery, presence or Guild or Alliance protected publishing."
+    "description": "Owner-provisioned literal-loopback devhost only. Separate from nexvox-v1.json; not generated SDK, production, or publicly supported surface. No history, recovery, presence or Guild, Alliance, Party or Raid protected publishing."
   },
   "servers": [
     {
@@ -609,6 +609,142 @@
           }
         }
       }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/party-channels/{channelId}/membership": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalPartyMembership",
+        "description": "Apply a bounded direct game-server Party membership delta. The verified Party writer supplies the exact tenant, world, group and current epoch. Another channel-kind writer or the player cannot change it. A currently authorized exact commandId replay returns the original revision, not a new mutation. Removal affects fresh admission only. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalPartyWriter": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MembershipDelta"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed or exact historical current-authority replay; not evidence of current membership or established-socket termination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipReceipt"
+                },
+                "example": {
+                  "membershipRevision": 1
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/raid-channels/{channelId}/membership": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalRaidMembership",
+        "description": "Apply a bounded direct game-server Raid membership delta. The verified Raid writer supplies the exact tenant, world, group and current epoch. Another channel-kind writer or the player cannot change it. A currently authorized exact commandId replay returns the original revision, not a new mutation. Removal affects fresh admission only. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalRaidWriter": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MembershipDelta"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed or exact historical current-authority replay; not evidence of current membership or established-socket termination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipReceipt"
+                },
+                "example": {
+                  "membershipRevision": 1
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -642,6 +778,16 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Distinct owner-provisioned local operator credential for the exact configured World route and fixture player. Never a player, privacy owner, Trade manager, Alliance writer, or Guild writer credential."
+      },
+      "LocalPartyWriter": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Owner-provisioned game writer bearer for one exact Party assignment and epoch. No permissions in another channel kind."
+      },
+      "LocalRaidWriter": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Owner-provisioned game writer bearer for one exact Raid assignment and epoch. No permissions in another channel kind."
       }
     },
     "parameters": {

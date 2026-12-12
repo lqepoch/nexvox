@@ -65,6 +65,8 @@ type fixtureJSON struct {
 	Trade          *tradeFixtureJSON          `json:"trade"`
 	Alliance       *allianceFixtureJSON       `json:"alliance"`
 	Guild          *guildFixtureJSON          `json:"guild"`
+	Party          *allianceFixtureJSON       `json:"party"`
+	Raid           *allianceFixtureJSON       `json:"raid"`
 	OwnBlocks      *ownBlocksFixtureJSON      `json:"ownBlocks"`
 	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
 	WorldMute      *worldMuteFixtureJSON      `json:"worldMute"`
@@ -78,6 +80,7 @@ type fixture struct {
 	trade                 *tradeFixture
 	alliance              *allianceFixture
 	guild                 *guildFixture
+	party, raid           *smallGroupFixture
 	ownBlocks             *ownBlocksFixture
 	worldDirectQuota      int
 	worldMute             *worldMuteFixture
@@ -169,6 +172,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	optionalParty, optionalRaid, err := loadSmallGroups(parsed, scope)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -181,6 +188,8 @@ func loadFixture(path string) (fixture, error) {
 		worldMute:        optionalWorldMute,
 		alliance:         optionalAlliance,
 		guild:            optionalGuild,
+		party:            optionalParty,
+		raid:             optionalRaid,
 		ownBlocks:        optionalOwnBlocks,
 		trade:            optionalTrade,
 		digest:           digest, scope: scope,
@@ -278,6 +287,14 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if err != nil {
 		return errRuntime
 	}
+	partyHTTP, err := cfg.configureParty(&chatSettings, expiresAt)
+	if err != nil {
+		return errRuntime
+	}
+	raidHTTP, err := cfg.configureRaid(&chatSettings, expiresAt)
+	if err != nil {
+		return errRuntime
+	}
 	ownBlocksHTTP, err := cfg.configureOwnBlocks(ctx, chatSettings, expiresAt)
 	if err != nil {
 		return errRuntime
@@ -330,6 +347,12 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if guildHTTP != nil {
 		mux.Handle("POST "+httpapi.GuildMembershipPath, commandAdmission(&phase, guildHTTP))
+	}
+	if partyHTTP != nil {
+		mux.Handle("POST "+httpapi.PartyMembershipPath, commandAdmission(&phase, partyHTTP))
+	}
+	if raidHTTP != nil {
+		mux.Handle("POST "+httpapi.RaidMembershipPath, commandAdmission(&phase, raidHTTP))
 	}
 	if worldMuteHTTP != nil {
 		mux.Handle("POST "+httpapi.WorldMutePath, commandAdmission(&phase, worldMuteHTTP))
