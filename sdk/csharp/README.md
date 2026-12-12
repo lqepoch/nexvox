@@ -34,7 +34,11 @@ var count = await local.GetSummaryAsync(route, cancellationToken);
 
 The bookmark is nullable and volatile, and the summary counts accepted records
 after the saved position rather than unread or delivered messages. The summary
-requires the dedicated reader profile. Normal TLS verification remains on for
+requires the dedicated reader profile. The server owner can select
+`"worldBookmarkOrder":"commit"` to compare exact-route acceptances by commit
+order rather than the default timestamp and ID order. No client option changes
+this profile; history pages still use timestamp and ID order. Normal TLS
+verification remains on for
 HTTPS; no redirect, proxy, or cookies are used. See the
 [actual formal local .NET probe](../../tests/interop/csharp-world-history/README.md).
 This does not verify Unity or Vivox runtime compatibility.

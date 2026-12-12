@@ -48,7 +48,7 @@ func (f fixture) configureWorldHistory(cfg *localchat.Config, expires time.Time)
 		}
 	}
 	if f.allowWorldBookmark {
-		cfg.WorldHistory.Bookmark = &memory.WorldBookmarkGrant{Route: f.scope, Actor: actor, Expires: expires}
+		cfg.WorldHistory.Bookmark = &memory.WorldBookmarkGrant{Route: f.scope, Actor: actor, Expires: expires, CommitOrder: f.worldBookmarkCommitOrder}
 	} else {
 		cfg.WorldHistory.Authorize = worldHistoryGrant{route: f.scope, actor: actor, expires: expires}
 	}

@@ -130,6 +130,7 @@ type record struct {
 	// 记录加入 order 后，Route 与 Envelope 保持不可变；租约只能修改独立的 State 与 Attempts 字段。
 	entry     Entry
 	author    string // Immutable verified append principal. 不可变的已验证追加主体。
+	ordinal   uint64 // Immutable, nonzero only for the opted-in route. 仅启用的路由拥有非零且不可变的序号。
 	hidden    bool   // Access only while Repository.mu is held. 仅持有仓储锁时访问。
 	digest    [sha256.Size]byte
 	owner     string
@@ -209,10 +210,21 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 	if len(r.byID) >= r.cfg.MaxRecords {
 		return AppendResult{}, ErrFull
 	}
+	// The exact route position is assigned only to a new acceptance under this lock.
+	// 仅在此锁内为指定路由的新接收记录分配位置。
+	owner := r.bookmark
+	ordered := owner != nil && owner.grant.CommitOrder && owner.grant.Route == route
+	if ordered && owner.lastOrdinal == ^uint64(0) {
+		return AppendResult{}, ErrFull
+	}
 	if err := r.chargeAcceptance(ctx, route, actor); err != nil {
 		return AppendResult{}, err
 	}
 	rec := &record{entry: Entry{Route: route, Envelope: envelope, State: Pending}, digest: digest, author: actor}
+	if ordered {
+		owner.lastOrdinal++
+		rec.ordinal = owner.lastOrdinal
+	}
 	r.byID[id] = rec
 	r.byRequest[request] = rec
 	r.order[id.tenant] = append(r.order[id.tenant], rec)

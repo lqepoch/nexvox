@@ -521,3 +521,18 @@ Counts ignore hidden records. Already-read data, snapshots taken before
 the hide, and broker frames already sent cannot be recalled. The stored body
 and original acceptance remain unchanged. This local-only feature is not
 message editing, durable deletion, or proof of delivery.
+
+### Optional commit-ordered World bookmark
+
+The owner-only fixture can select `"worldBookmarkOrder":"commit"` when World
+history, World bookmark, and a dedicated history viewer are configured. Leave
+the field absent for the default accepted timestamp and message-ID order.
+
+The existing GET/PUT bookmark paths and summary shape are unchanged. In this
+profile they compare newly committed, visible legacy World acceptances on that
+one exact route by commit order, including an older-timestamped acceptance that
+commits later. A hidden bookmark still returns null without losing its internal
+cutoff. History GET pages and continuation tokens still use timestamp and
+message-ID order. Do not infer that a later commit also appears later on those
+pages. No conversion from an older bookmark is performed, and process restart
+resets the position. This is not durable unread, delivery, or read tracking.
