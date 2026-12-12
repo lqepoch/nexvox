@@ -1,0 +1,8 @@
+# Exact basename | bytes | hash mode | digest | publisher evidence (TAB-separated)
+Centrifugal.Centrifuge.0.1.1.nupkg	754137	sha256-hex	1f9c3d1250bb4e701d4c203a5cba6c4b9dd04fb8058688e2e9fd5d34e7fedbf6	github-release-v0.1.1
+google.protobuf.3.25.1.nupkg	1350971	sha512-base64	XC/J8WOqmCyNi6MLQsSv1vQtNDEYvH/ZEqAXHL/E3z7wdHCqw3Umx5+1KP1r4I3LW/NYAt3e7imyyA76o/1ahQ==	nuget-catalog
+microsoft.extensions.dependencyinjection.6.0.0.nupkg	208004	sha512-base64	wl7voCCnhdhgj4xbwbfUeao/m7MpWqxBoba4FEDujC1obyirX3yb2MdiFSrYlXzHG3q/p9S2yFWSv8J+UVWSig==	nuget-catalog
+microsoft.extensions.dependencyinjection.abstractions.6.0.0.nupkg	149541	sha512-base64	AVo5KjYsgbNRQ7GcXaTqwJKMwvLhMymrLpRaFaXJ3qB3zWawxGfHXy3+b5DD4L8uzcBZ11CWusObQValP5l70g==	nuget-catalog
+microsoft.extensions.logging.abstractions.6.0.0.nupkg	458701	sha512-base64	v7G0uYJCEEgD0aZaGgUdC45IH7yYf6L0tYphCrRZtNJOh1PFFcMqN23SxoBNHOLTliS5cqgcaOkkgZWOGoox3w==	nuget-catalog
+microsoft.jsinterop.6.0.0.nupkg	64906	sha512-base64	xedFBsV742UG3AH6AggAhGRaI3bsyUbOFKc7vXIj/HqmTXHp/OaTkd7SdnkKVF5BFp6+YnSCINn70tgdKdzF7g==	nuget-catalog
+system.runtime.compilerservices.unsafe.6.0.0.nupkg	84343	sha512-base64	1AVzAb5OxJNvJLnOADtexNmWgattm2XVOT3TjQTN7Dd4SqoSwai1CsN2fth42uQldJSQdz/sAec0+TzxBFgisw==	nuget-catalog
