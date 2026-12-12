@@ -14,6 +14,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/dispatch"
 	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/app/trade"
+	"github.com/lqepoch/nexvox/internal/app/worldbroadcast"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
@@ -48,6 +49,7 @@ type Config struct {
 	Send                       send.Config
 	Dispatch                   dispatch.Config
 	Trade                      *trade.Config
+	WorldDirect                *worldbroadcast.Config
 	AuthorizeAllianceSubscribe centrifuge.AuthorizeTypedSubscribe
 	Diagnostics                centrifuge.DiagnosticRecorder // Optional process-owned diagnostics. 可选的进程级诊断。
 }
@@ -61,6 +63,7 @@ type Chat struct {
 	realtime    *centrifuge.Adapter
 	dispatcher  *dispatch.Dispatcher
 	trade       *trade.Service
+	worldDirect *worldbroadcast.Service
 	closeOnce   sync.Once
 	closeErr    error
 }
@@ -122,6 +125,19 @@ func New(cfg Config) (*Chat, error) {
 			return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
 		}
 	}
+	var worldDirect *worldbroadcast.Service
+	if cfg.WorldDirect != nil {
+		if cfg.WorldDirect.Route.Tenant() != cfg.Dispatch.Tenant {
+			err = ErrConfig
+		} else {
+			worldDirect, err = worldbroadcast.New(*cfg.WorldDirect, rt)
+		}
+		if err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
+		}
+	}
 	// Use the same process recorder as the realtime adapter.
 	// 使用与实时适配器相同的进程记录器。
 	cfg.Dispatch.Diagnostics = cfg.Diagnostics
@@ -131,7 +147,7 @@ func New(cfg Config) (*Chat, error) {
 		defer cancel()
 		return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
 	}
-	chat := &Chat{sendHandler: handler, realtime: rt, dispatcher: d, trade: tradeService}
+	chat := &Chat{sendHandler: handler, realtime: rt, dispatcher: d, trade: tradeService, worldDirect: worldDirect}
 	chat.life.MarkReady()
 	return chat, nil
 }
@@ -147,6 +163,10 @@ func (c *Chat) WebSocketHandler() http.Handler { return c.localOnly(c.realtime, 
 // Trade returns the optional shared Trade service for the enclosing trusted host.
 // Trade 将可选的共享交易服务返回给外层可信宿主。
 func (c *Chat) Trade() *trade.Service { return c.trade }
+
+// WorldDirect returns the optional direct broadcaster for the trusted host.
+// WorldDirect 将可选的直接广播服务返回给可信宿主。
+func (c *Chat) WorldDirect() *worldbroadcast.Service { return c.worldDirect }
 
 // DispatchOnce performs one explicit poll. It does not run a background worker.
 // DispatchOnce 执行一次显式轮询，不启动后台工作进程。

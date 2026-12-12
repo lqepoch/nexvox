@@ -174,3 +174,18 @@ rather than losing a receipt or silently ignoring removal.
 This is a single-process local authority only. No Alliance publish, history,
 presence or recovery path is enabled, and no production identity or shared
 membership store is implied.
+
+### Optional direct World broadcasts
+
+The owner-only fixture can add `"worldBroadcast": {"publicationsPerMinute": 1}`
+(allowed range 1–1000, with player `allowSend`) to mount
+`/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/broadcasts`.
+It uses the same verified World Publish policy and existing `world:` socket
+topic. Send `{"body":"..."}` without an `Idempotency-Key`. As on the Trade
+direct path, `published` only confirms the broker call, an unconfirmed
+outcome should not be auto-retried, and there is no durable receipt.
+
+This quota covers only the new direct endpoint. The original idempotent
+`/messages` still returns its unchanged accepted-only receipt and does not
+consume the new quota. Where both paths are explicitly in use, this is not
+an aggregate World ingress limit. Trade's separate direct quota is unchanged.

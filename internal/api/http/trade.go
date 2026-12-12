@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -103,48 +102,9 @@ func (h *tradeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *tradeHandler) broadcast(ctx context.Context, w http.ResponseWriter, r *http.Request, raw string, key channel.RoutingKey) {
-	actor, err := h.player.Authenticate(ctx, raw)
-	if !h.tradeIdentity(w, ctx, err, actor.Tenant, actor.Subject, key) {
-		return
-	}
-	// This live path has no idempotent replay promise and cannot accept a key.
-	// 此实时路径不承诺幂等重放，因此不能接收幂等键。
-	if len(r.Header.Values("Idempotency-Key")) != 0 {
-		h.writeFailure(w, ErrInvalidRequest)
-		return
-	}
-	body, err := readBody(w, r)
-	if err != nil {
-		h.writeFailure(w, err)
-		return
-	}
-	if ctx.Err() != nil {
-		h.writeFailure(w, ErrUnavailable)
-		return
-	}
-	id, wait, err := h.dispatch.BroadcastTrade(ctx, actor, key, body)
-	switch {
-	case errors.Is(err, ErrPublicationUnconfirmed) || ctx.Err() != nil:
-		// Never expose the old send handler's retry advice for an uncertain publish.
-		// 对结果不明的发布，绝不使用旧发送接口的重试提示。
-		h.writeJSON(w, http.StatusServiceUnavailable, publicError{"publication_unconfirmed", "no_retry"})
-	case errors.Is(err, ErrRateLimited):
-		if wait <= 0 || wait > time.Hour {
-			h.writeJSON(w, http.StatusTooManyRequests, publicError{"resource_exhausted", "no_retry"})
-			return
-		}
-		w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
-		h.writeFailure(w, ErrRateLimited)
-	case err != nil:
-		h.writeFailure(w, err)
-	case id.String() == "":
-		h.writeJSON(w, http.StatusServiceUnavailable, publicError{"publication_unconfirmed", "no_retry"})
-	default:
-		h.writeJSON(w, http.StatusOK, struct {
-			MessageID string `json:"message_id"`
-			Status    string `json:"status"`
-		}{id.String(), "published"})
-	}
+	serveLiveBroadcast(ctx, w, r, raw, key.Scope().Tenant(), h.player, h.log, func(ctx context.Context, actor Actor, body string) (message.ID, time.Duration, error) {
+		return h.dispatch.BroadcastTrade(ctx, actor, key, body)
+	})
 }
 
 func (h *tradeHandler) manage(ctx context.Context, w http.ResponseWriter, r *http.Request, raw string, key channel.RoutingKey, action string) {
