@@ -2,9 +2,12 @@ package dynamo
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -20,6 +23,7 @@ import (
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
 
+	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -37,6 +41,7 @@ type protectedCodec struct {
 type protectedWireReadCounts struct {
 	*protectedWriteBarrier
 	point          atomic.Int64
+	issued         atomic.Int64
 	sealed         atomic.Int64
 	delayNext      atomic.Bool
 	lateObserved   atomic.Bool
@@ -48,6 +53,38 @@ type protectedWireReadCounts struct {
 func (b *protectedWireReadCounts) GetItem(ctx context.Context, input *dynamodb.GetItemInput, opt ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	b.point.Add(1)
 	return b.Client.GetItem(ctx, input, opt...)
+}
+
+type heldProtectedHTTPExchange struct {
+	*identity.ProtectedSessions
+	withhold  atomic.Bool
+	confirmed atomic.Bool
+}
+
+func (h *heldProtectedHTTPExchange) Exchange(ctx context.Context, token string, character message.ID) (identity.SessionBearer, time.Time, error) {
+	bearer, expiry, err := h.ProtectedSessions.Exchange(ctx, token, character)
+	if err == nil && h.withhold.CompareAndSwap(true, false) {
+		// Existing issuance has returned after the actual commit; only delivery is held.
+		// 现有签发已在真实提交后返回；只延迟返回给调用方。
+		h.confirmed.Store(true)
+		<-ctx.Done()
+	}
+	return bearer, expiry, err
+}
+
+type protectedWireDirectory struct {
+	*dynamodb.Client
+	reads atomic.Int64
+}
+
+func (d *protectedWireDirectory) GetItem(ctx context.Context, input *dynamodb.GetItemInput, opt ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	d.reads.Add(1)
+	return d.Client.GetItem(ctx, input, opt...)
+}
+
+func (b *protectedWireReadCounts) TransactWriteItems(ctx context.Context, input *dynamodb.TransactWriteItemsInput, opt ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	b.issued.Add(1)
+	return b.protectedWriteBarrier.TransactWriteItems(ctx, input, opt...)
 }
 
 func (b *protectedWireReadCounts) TransactGetItems(ctx context.Context, input *dynamodb.TransactGetItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
@@ -164,17 +201,26 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 		t.Fatal(err)
 	}
 	verifier, credential := signedProtectedCredential(t)
-	sessions, err := identity.NewProtectedSessions(protectedAccountFixture{verifier, tenant, account}, authority, identity.SessionConfig{
+	_, wrongSignature := signedProtectedCredential(t)
+	directory := localfixture.Table(t, ctx, client)
+	directoryReads := &protectedWireDirectory{Client: client}
+	resolver, err := NewCognitoBindingResolver(CognitoBindingConfig{
+		Issuer: protectedFixtureIssuer, Tenant: tenant, Table: directory, Timeout: time.Second,
+	}, directoryReads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := identity.NewProtectedSessions(durableProtectedAccountFixture{verifier, resolver}, authority, identity.SessionConfig{
 		Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 25 * time.Second, Timeout: time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bearer, _, err := sessions.Exchange(ctx, credential, character)
+	held := &heldProtectedHTTPExchange{ProtectedSessions: sessions}
+	issue, err := httpapi.NewProtectedExchangeHandler(held, 2*time.Second, nil)
 	if err != nil {
-		t.Fatal("failed expected protected fixture exchange")
+		t.Fatal(err)
 	}
-	wireReads.point.Store(0)
 	key := func(tid channel.TenantID, wid channel.WorldID, room string) channel.WorldChannelKey {
 		c, err := channel.ParseChannelID(room)
 		if err != nil {
@@ -210,14 +256,95 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 			t.Error(err)
 		}
 	})
-	server := httptest.NewUnstartedServer(rt)
-	if addr, ok := server.Listener.Addr().(*net.TCPAddr); !ok || !addr.IP.IsLoopback() {
+	mux := http.NewServeMux()
+	mux.Handle(httpapi.ProtectedExchangePath, issue)
+	mux.Handle("/connection/websocket", rt)
+	server := httptest.NewUnstartedServer(mux)
+	if addr, ok := server.Listener.Addr().(*net.TCPAddr); !ok || (!addr.IP.Equal(net.IPv4(127, 0, 0, 1)) && !addr.IP.Equal(net.IPv6loopback)) {
 		server.Close()
 		t.Fatal("fixture listener is not loopback")
 	}
+	server.Config.ReadHeaderTimeout = time.Second
+	server.Config.ReadTimeout = 2 * time.Second
+	server.Config.WriteTimeout = 3 * time.Second
+	server.Config.IdleTimeout = 3 * time.Second
+	server.Config.MaxHeaderBytes = 16 * 1024
 	server.Start()
 	t.Cleanup(server.Close)
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	type exchangeReply struct {
+		Token  string    `json:"sessionToken"`
+		Expiry time.Time `json:"expiresAt"`
+	}
+	exchangeHTTP := func(token, body string, want int) exchangeReply {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+httpapi.ProtectedExchangePath, strings.NewReader(body))
+		if err != nil {
+			t.Fatal("construct protected exchange")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal("perform protected exchange")
+		}
+		defer res.Body.Close()
+		if res.StatusCode != want || res.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("exchange status %d, want %d, or missing no-store", res.StatusCode, want)
+		}
+		var value exchangeReply
+		if want == http.StatusCreated {
+			d := json.NewDecoder(io.LimitReader(res.Body, 2048))
+			d.DisallowUnknownFields()
+			if d.Decode(&value) != nil || value.Token == token || !value.Expiry.After(time.Now()) {
+				t.Fatal("missing exact confirmed exchange")
+			}
+			bytes, err := base64.RawURLEncoding.Strict().DecodeString(value.Token)
+			if err != nil || len(bytes) != 32 || base64.RawURLEncoding.EncodeToString(bytes) != value.Token {
+				t.Fatal("issued credential has invalid wire representation")
+			}
+		} else {
+			buf, err := io.ReadAll(io.LimitReader(res.Body, 2048))
+			if err != nil || (want == http.StatusUnauthorized && (string(buf) != "{\"reason\":\"unauthenticated\",\"retry\":\"no_retry\"}\n" ||
+				res.Header.Get("WWW-Authenticate") != "Bearer")) {
+				t.Fatal("denial failed to conceal protected authority")
+			}
+			if strings.Contains(string(buf), "sessionToken") {
+				t.Fatal("denial disclosed issuance")
+			}
+		}
+		return value
+	}
+	validBody := `{"characterId":"` + character.String() + `"}`
+	exchangeHTTP(credential, `{"characterId":"authority-character","tenant":"override"}`, http.StatusBadRequest)
+	exchangeHTTP(wrongSignature, validBody, http.StatusUnauthorized)
+	if directoryReads.reads.Load() != 0 || wireReads.point.Load() != 0 || wireReads.issued.Load() != 0 {
+		t.Fatal("unverified request reached provider")
+	}
+	exchangeHTTP(credential, validBody, http.StatusUnauthorized)
+	if directoryReads.reads.Load() != 1 || wireReads.point.Load() != 0 || wireReads.issued.Load() != 0 {
+		t.Fatal("missing directory proceeded to issuance")
+	}
+	external := identity.IssuerSubject{Issuer: protectedFixtureIssuer, Subject: protectedFixtureSubject}
+	directoryKey := cognitoBindingKey(external)
+	directoryItem := map[string]types.AttributeValue{
+		"pk": directoryKey["pk"], "sk": directoryKey["sk"], "schema": protectedS(cognitoBindingSchema),
+		"issuer": protectedS(external.Issuer), "subject": protectedS(external.Subject), "tenant": protectedS(tenant.String()),
+		"account": protectedS(account.String()), "active": &types.AttributeValueMemberBOOL{Value: true},
+		"valid_ns": protectedInt(validUntil.UnixNano()),
+	}
+	if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(directory), Item: directoryItem}); err != nil {
+		t.Fatal("provision actual directory")
+	}
+	exchangeHTTP(credential, `{"characterId":"different-character"}`, http.StatusUnauthorized)
+	if directoryReads.reads.Load() != 2 || wireReads.point.Load() != 1 || wireReads.issued.Load() != 0 {
+		t.Fatal("mismatched typed character issued a session")
+	}
+	issued := exchangeHTTP(credential, validBody, http.StatusCreated)
+	if directoryReads.reads.Load() != 3 || wireReads.point.Load() != 2 || wireReads.issued.Load() != 1 {
+		t.Fatal("confirmed issue did not use both exact provider tables")
+	}
+	wireReads.point.Store(0)
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/connection/websocket"
 	dialer := websocket.Dialer{HandshakeTimeout: time.Second, Subprotocols: []string{codec.name}}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -282,7 +409,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 			t.Fatal("denied scope returned a subscription or wrong error")
 		}
 	}
-	connection := exchange(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: bearer.Reveal()}})
+	connection := exchange(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: issued.Token}})
 	if connection.Error != nil || connection.Connect == nil || reads.Load() != 1 || wireReads.point.Load() != 1 ||
 		wireReads.sealed.Load() != 0 || wireReads.invalidRequest.Load() {
 		t.Fatal("opaque CONNECT did not verify once")
@@ -308,5 +435,10 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 	if !cutover.Load() || reads.Load() != 4 || wireReads.point.Load() != 1 || wireReads.sealed.Load() != 3 ||
 		policyCalls.Load() != 1 || wireReads.invalidRequest.Load() {
 		t.Fatal("fresh same-world subscription did not deny current authority cutover")
+	}
+	held.withhold.Store(true)
+	exchangeHTTP(credential, validBody, http.StatusServiceUnavailable)
+	if !held.confirmed.Load() || wireReads.issued.Load() != 2 {
+		t.Fatal("withheld response did not exercise the already confirmed issuer path")
 	}
 }
