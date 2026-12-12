@@ -150,7 +150,8 @@ type Repository struct {
 	// History may retain a prefix of each slice after unlocking. Append only;
 	// never replace, compact or reuse an index already published to a reader.
 	// 历史读取解锁后可保留切片前缀；仅允许追加，不得替换、压缩或重用已发布的下标。
-	order map[channel.TenantID][]*record
+	order    map[channel.TenantID][]*record
+	bookmark *WorldBookmark
 }
 
 // NewRepository creates a bounded, empty in-memory adapter.

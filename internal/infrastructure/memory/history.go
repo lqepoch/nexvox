@@ -141,10 +141,14 @@ func selectAcceptedRows(ctx context.Context, q history.ReadQuery, records []*rec
 }
 
 func newer(a, b message.Envelope) bool {
-	if a.AcceptedAt().Equal(b.AcceptedAt()) {
-		return a.ID().String() > b.ID().String()
+	return newerAnchor(a.AcceptedAt(), a.ID(), b.AcceptedAt(), b.ID())
+}
+
+func newerAnchor(a time.Time, aID message.ID, b time.Time, bID message.ID) bool {
+	if a.Equal(b) {
+		return aID.String() > bID.String()
 	}
-	return a.AcceptedAt().After(b.AcceptedAt())
+	return a.After(b)
 }
 
 type oldestFirst []message.Envelope

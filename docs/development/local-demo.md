@@ -475,3 +475,16 @@ An over-limit body is treated as a content-policy rejection, just like the
 existing literal filter (403 on legacy, concealed 404 on direct publication).
 It does not get a receipt, publish a frame, or reserve a legacy idempotency
 key. Rejection diagnostics do not include the message body.
+
+### Optional World history bookmark
+
+Set `"allowWorldBookmark": true` alongside `"allowWorldHistory": true`.
+GET the canonical `/messages/bookmark` path for a private position on the
+fixture's exact World route. PUT `{"messageId":"…"}` to advance to a known
+accepted legacy message. The response is `{"bookmark":null}` or a bookmark
+with only `messageId` and `acceptedAt`. Older or equal eligible targets
+never rewind the marker. Unknown, foreign and broker-only direct messages
+do not qualify. Neither a pagination cursor nor idempotency key is accepted.
+
+This opt-in local bookmark resets on restart. It is not a read or delivery
+receipt, unread count, or cross-device state.

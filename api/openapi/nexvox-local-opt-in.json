@@ -870,6 +870,117 @@
         }
       }
     },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/messages/bookmark": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "get": {
+        "operationId": "LocalReadWorldBookmark",
+        "description": "Read the authenticated local player’s own volatile World history position. No query or Idempotency-Key. It is not a read or delivery receipt.",
+        "security": [
+          {
+            "LocalPlayer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current private position. Volatile; not a read or delivery receipt.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalWorldBookmarkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      },
+      "put": {
+        "operationId": "LocalAdvanceWorldBookmark",
+        "description": "Advance the authenticated local player’s own volatile World history position to an eligible accepted message ID; older or equal eligible positions do not rewind. No query or Idempotency-Key. It is not a read or delivery receipt.",
+        "security": [
+          {
+            "LocalPlayer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current private position. Volatile; not a read or delivery receipt.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalWorldBookmarkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalWorldBookmarkAdvance"
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tenants/{tenantId}/worlds/{worldId}/location-assignments": {
       "parameters": [
         {
@@ -1459,6 +1570,60 @@
             "type": "string",
             "format": "date-time",
             "description": "Exclusive expiry in UTC, using RFC 3339 with optional fractional seconds."
+          }
+        }
+      },
+      "LocalWorldBookmarkAdvance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        }
+      },
+      "LocalWorldBookmarkResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bookmark"
+        ],
+        "properties": {
+          "bookmark": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalWorldBookmark"
+              }
+            ]
+          }
+        }
+      },
+      "LocalWorldBookmark": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId",
+          "acceptedAt"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "acceptedAt": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
