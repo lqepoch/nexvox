@@ -15,9 +15,30 @@ There is no automatic request replay. Reuse an idempotency key only for the same
 
 客户端不自动重试。仅在重放同一规范化发送请求时复用幂等键。接收回执不代表后续投递事件已经发生。404 不公开资源是否存在。
 
-Run `./verify.sh` with .NET SDK 10.0.405, or set `DOTNET` to its executable. This compiles the project and exercises real loopback Kestrel plus synthetic invalid-input and fault cases. These checks do not verify Unity runtime compatibility, Unity build integration, or any deployed authentication service.
+From `sdk/csharp`, use .NET SDK 10.0.405 and run the native smoke project
+on Windows, Linux or macOS. Replace the artifact path with an absolute
+directory in your private scratch workspace:
 
-使用 .NET SDK 10.0.405 执行 `./verify.sh`，或通过 `DOTNET` 指定 SDK 可执行文件。验证包括编译、真实 Kestrel 回环以及模拟无效输入和故障，不覆盖 Unity 运行时、Unity 构建集成或部署后的身份验证服务。
+```text
+dotnet run --project tests/NexVox.Rest.Smoke.csproj --configuration Release --no-launch-profile --disable-build-servers --artifacts-path "<private scratch directory>" -p:EnableSourceLink=false
+```
+
+The scoped SDK pin does not roll forward. Both projects restore against the
+checked-in configuration, which has no package feeds. For an isolated
+validation run, use a clean environment without service credentials, a
+private `DOTNET_CLI_HOME` and `NUGET_PACKAGES`, and set
+`DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE` and
+`DOTNET_CLI_TELEMETRY_OPTOUT` to `1`. The caller owns local scratch cleanup.
+CI provides these boundaries and checks the official SDK archive digest.
+The unchanged smoke exercises real loopback Kestrel and invalid-input/fault
+cases, not Unity engine runtime, packaging or deployed authentication.
+
+在 `sdk/csharp` 目录使用固定的 .NET SDK 10.0.405 执行上述命令，适用于
+Windows、Linux 或 macOS。产物目录替换为私有临时目录的绝对路径。
+两个项目均使用无软件源的仓库配置进行还原。隔离运行时使用不含服务凭据的
+干净环境及私有 CLI 主目录和包目录，关闭工作负载更新和遥测；由调用方清理
+本地临时目录。CI 核验官方发行包摘要。测试保留真实 Kestrel 回环及无效输入、
+故障检查，不覆盖 Unity 引擎运行、打包或部署后的身份验证。
 
 ## Opt-in local World tools
 

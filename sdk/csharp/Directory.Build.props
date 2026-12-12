@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <!-- Both SDK projects restore with the checked-in, no-feed NuGet configuration. -->
+    <!-- 两个 SDK 项目均使用仓库内不含软件源的 NuGet 配置还原。 -->
+    <RestoreConfigFile>$(MSBuildThisFileDirectory)NuGet.Config</RestoreConfigFile>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+</Project>
