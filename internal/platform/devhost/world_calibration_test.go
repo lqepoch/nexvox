@@ -46,11 +46,16 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 	var secure *worldCalibrationTLS
 	if profile == "wss-baseline" {
 		cert, key, roots := newLocalTLSFixture(t, net.IPv4(127, 0, 0, 1))
-		endpoint, stopTLS := startFormalLocalTLS(t, bin, file, cert, key)
+		endpoint, pid, stopTLS := startFormalLocalTLSOwned(t, bin, file, cert, key)
 		origin, stop = "https://"+endpoint.String(), stopTLS
 		secure = &worldCalibrationTLS{endpoint: endpoint, config: &tls.Config{
 			RootCAs: roots, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
 		}}
+		if newWorldWSSWitness != nil {
+			secure.witness = newWorldWSSWitness(t, pid, endpoint)
+		} else {
+			t.Log("world_wss_resource_evidence=incomplete platform_without_owned_proc")
+		}
 	} else {
 		origin, stop = liveLocalCommand(t, bin, file)
 	}
@@ -113,6 +118,9 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		}
 	}
 	warmupElapsed := time.Since(warm.start)
+	if secure != nil && secure.witness != nil {
+		secure.witness.checkpoint(t, "warmup")
+	}
 
 	timed := make(map[string]offered, events)
 	acks := make([]time.Duration, 0, events)
@@ -164,6 +172,9 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 				latest = got.at
 			}
 		}
+	}
+	if secure != nil && secure.witness != nil {
+		secure.witness.checkpoint(t, "terminal")
 	}
 	if len(latencies) != peers*events || failures.Load() != 0 {
 		t.Fatalf("incomplete reconciliation or SDK errors: callbacks=%d errors=%d", len(latencies), failures.Load())
@@ -233,14 +244,28 @@ func startWorldCalibrationPeerWithTLS(t *testing.T, ctx context.Context, origin,
 	t.Helper()
 	var tlsConfig *tls.Config
 	if secure != nil {
-		tlsConfig = secure.config
+		tlsConfig = secure.config.Clone()
+		tlsConfig.VerifyConnection = func(s tls.ConnectionState) error {
+			if s.Version != tls.VersionTLS13 || s.NegotiatedProtocol != "http/1.1" || len(s.VerifiedChains) == 0 {
+				return errors.New("unverified owned WSS handshake")
+			}
+			return nil
+		}
 		var attempted atomic.Bool
 		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
 			if !attempted.CompareAndSwap(false, true) {
 				failures.Add(1)
 				return nil, errors.New("unexpected local WSS reconnect")
 			}
-			return secure.dial(ctx, network, address)
+			conn, err := secure.dial(ctx, network, address)
+			if err != nil || secure.witness == nil {
+				return conn, err
+			}
+			if err := secure.witness.record(i, conn); err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return conn, nil
 		}
 	}
 	inbox := make(chan worldCalibrationFrame, worldCalibrationEvents+2)
@@ -254,6 +279,9 @@ func startWorldCalibrationPeerWithTLS(t *testing.T, ctx context.Context, origin,
 	connected := make(chan struct{}, 1)
 	peer.OnConnected(func(sdk.ConnectedEvent) { offerSDKResult(connected, struct{}{}) })
 	peer.OnError(func(sdk.ErrorEvent) { failures.Add(1) })
+	if secure != nil {
+		peer.OnDisconnected(func(sdk.DisconnectedEvent) { failures.Add(1) })
+	}
 	if err := peer.Connect(); err != nil {
 		t.Fatalf("peer %d did not start an SDK connection", i)
 	}
@@ -294,10 +322,20 @@ func startWorldCalibrationPeerWithTLS(t *testing.T, ctx context.Context, origin,
 	return inbox, peer.Close
 }
 
+type worldWSSWitness interface {
+	record(int, net.Conn) error
+	checkpoint(*testing.T, string)
+}
+
+// Linux installs the passive witness in its test-only helper.
+// Linux 在专用测试辅助代码中安装被动观测器。
+var newWorldWSSWitness func(*testing.T, int, netip.AddrPort) worldWSSWitness
+
 type worldCalibrationTLS struct {
 	endpoint netip.AddrPort
 	config   *tls.Config
 	client   *http.Client
+	witness  worldWSSWitness
 }
 
 func (o *worldCalibrationTLS) dial(ctx context.Context, network, address string) (net.Conn, error) {

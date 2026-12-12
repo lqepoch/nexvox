@@ -15,8 +15,10 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -514,4 +516,218 @@ func calibrationReportPhase(raw string) string {
 	default:
 		return "unknown"
 	}
+}
+
+type wssKernelSocket struct {
+	source string
+	inode  uint64
+}
+
+type wssProcessSample struct {
+	user, system, start, rss, hwm uint64
+}
+
+type linuxWorldWSSWitness struct {
+	mu                         sync.Mutex
+	dut                        int
+	endpoint                   string
+	generatorBefore, dutBefore wssProcessSample
+	gcBefore                   uint32
+	sockets                    [worldCalibrationPeers]wssKernelSocket
+	accepted                   map[string]uint64
+}
+
+func init() {
+	newWorldWSSWitness = func(t *testing.T, pid int, endpoint netip.AddrPort) worldWSSWitness {
+		t.Helper()
+		if !ownsCalibrationListener(pid, os.Getpid(), endpoint.String()) {
+			t.Fatal("missing owned formal WSS DUT listener evidence")
+		}
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		return &linuxWorldWSSWitness{dut: pid, endpoint: fmt.Sprintf("0100007F:%04X", endpoint.Port()),
+			generatorBefore: readWSSProcess(t, os.Getpid()), dutBefore: readWSSProcess(t, pid), gcBefore: mem.NumGC}
+	}
+}
+
+func (w *linuxWorldWSSWitness) record(index int, conn net.Conn) error {
+	c, ok := conn.(*net.TCPConn)
+	if !ok || index < 0 || index >= len(w.sockets) {
+		return errors.New("unexpected WSS kernel socket")
+	}
+	addr, ok := c.LocalAddr().(*net.TCPAddr)
+	if !ok || !addr.IP.Equal(net.IPv4(127, 0, 0, 1)) || addr.Port <= 0 || addr.Port > 65535 {
+		return errors.New("unexpected WSS source")
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return errors.New("missing bound WSS descriptor")
+	}
+	var st syscall.Stat_t
+	var statErr error
+	if err := raw.Control(func(fd uintptr) { statErr = syscall.Fstat(int(fd), &st) }); err != nil ||
+		statErr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFSOCK || st.Ino == 0 {
+		return errors.New("missing bound WSS inode")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	source := fmt.Sprintf("0100007F:%04X", addr.Port)
+	for _, sock := range w.sockets {
+		if sock.inode == st.Ino || sock.source == source {
+			return errors.New("duplicate WSS kernel socket")
+		}
+	}
+	if w.sockets[index].inode != 0 {
+		return errors.New("duplicate WSS peer")
+	}
+	w.sockets[index] = wssKernelSocket{source, st.Ino}
+	return nil
+}
+
+func (w *linuxWorldWSSWitness) checkpoint(t *testing.T, phase string) {
+	t.Helper()
+	w.mu.Lock()
+	sockets := w.sockets
+	w.mu.Unlock()
+	self := os.Getpid()
+	if !directCalibrationChild(fmt.Sprintf("/proc/%d", w.dut), self) {
+		t.Fatal("lost direct owned WSS DUT")
+	}
+	genFDs := readWSSInodes(t, self)
+	dutFDs := readWSSInodes(t, w.dut)
+	pending := make(map[string]wssKernelSocket, len(sockets))
+	for _, sock := range sockets {
+		if _, ok := genFDs[sock.inode]; !ok || sock.source == "" {
+			t.Fatal("missing owned WSS generator socket")
+		}
+		pending[sock.source] = sock
+	}
+	outbound := make(map[string]bool, len(pending))
+	inbound := make(map[string]uint64, len(pending))
+	scanWSSProc(t, fmt.Sprintf("/proc/%d/net/tcp", self), 128*1024, func(line string) {
+		f := strings.Fields(line)
+		if len(f) < 10 || f[3] != "01" {
+			return
+		}
+		if sock, ok := pending[f[1]]; ok && f[2] == w.endpoint {
+			inode, _ := strconv.ParseUint(f[9], 10, 64)
+			if inode != sock.inode || outbound[f[1]] {
+				t.Fatal("WSS generator tuple does not match its recorded inode")
+			}
+			outbound[f[1]] = true
+		}
+		if _, ok := pending[f[2]]; ok && f[1] == w.endpoint {
+			inode, _ := strconv.ParseUint(f[9], 10, 64)
+			if _, ok := dutFDs[inode]; !ok || inode == 0 || inbound[f[2]] != 0 {
+				t.Fatal("WSS accepted tuple is not owned by formal DUT")
+			}
+			inbound[f[2]] = inode
+		}
+	})
+	if len(pending) != worldCalibrationPeers || len(outbound) != worldCalibrationPeers || len(inbound) != worldCalibrationPeers {
+		t.Fatalf("incomplete simultaneous WSS kernel evidence: generator=%d DUT=%d", len(outbound), len(inbound))
+	}
+	if phase == "warmup" {
+		w.accepted = inbound
+	} else {
+		for source, inode := range inbound {
+			if w.accepted[source] != inode {
+				t.Fatal("formal WSS accepted inode changed after warmup")
+			}
+		}
+	}
+	gen, dut := readWSSProcess(t, self), readWSSProcess(t, w.dut)
+	if gen.start != w.generatorBefore.start || dut.start != w.dutBefore.start ||
+		gen.user < w.generatorBefore.user || gen.system < w.generatorBefore.system ||
+		dut.user < w.dutBefore.user || dut.system < w.dutBefore.system {
+		t.Fatal("inconsistent owned process samples")
+	}
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	t.Logf("world_wss_checkpoint=%s established_pairs=%d generator_user_ticks=%d generator_system_ticks=%d generator_rss_kib=%d generator_peak_rss_kib=%d generator_gc_cycles=%d dut_user_ticks=%d dut_system_ticks=%d dut_rss_kib=%d dut_peak_rss_kib=%d dut_gc=incomplete_not_observed",
+		phase, len(inbound), gen.user-w.generatorBefore.user, gen.system-w.generatorBefore.system, gen.rss, gen.hwm,
+		mem.NumGC-w.gcBefore, dut.user-w.dutBefore.user, dut.system-w.dutBefore.system, dut.rss, dut.hwm)
+}
+
+func readWSSInodes(t *testing.T, pid int) map[uint64]struct{} {
+	t.Helper()
+	base := fmt.Sprintf("/proc/%d/fd", pid)
+	dir, err := os.Open(base)
+	if err != nil {
+		t.Fatal("missing owned process descriptor census")
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(129)
+	if (err != nil && !errors.Is(err, io.EOF)) || len(names) > 128 {
+		t.Fatal("owned process descriptor census exceeded bounds")
+	}
+	inodes := make(map[uint64]struct{}, len(names))
+	for _, name := range names {
+		link, _ := os.Readlink(base + "/" + name)
+		value, prefix := strings.CutPrefix(link, "socket:[")
+		value, suffix := strings.CutSuffix(value, "]")
+		if n, err := strconv.ParseUint(value, 10, 64); prefix && suffix && err == nil && n != 0 {
+			inodes[n] = struct{}{}
+		}
+	}
+	return inodes
+}
+
+func scanWSSProc(t *testing.T, path string, limit int64, visit func(string)) {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal("missing owned Linux process observation")
+	}
+	defer file.Close()
+	limited := &io.LimitedReader{R: file, N: limit + 1}
+	scan := bufio.NewScanner(limited)
+	for scan.Scan() {
+		visit(scan.Text())
+	}
+	if scan.Err() != nil || limited.N == 0 {
+		t.Fatal("owned Linux process observation exceeded bounds")
+	}
+}
+
+func readWSSProcess(t *testing.T, pid int) wssProcessSample {
+	t.Helper()
+	var sample wssProcessSample
+	base := fmt.Sprintf("/proc/%d", pid)
+	scanWSSProc(t, base+"/stat", 4096, func(line string) {
+		last := strings.LastIndex(line, ") ")
+		if last < 0 {
+			t.Fatal("invalid owned process stat")
+		}
+		f := strings.Fields(line[last+2:])
+		if len(f) <= 19 {
+			t.Fatal("short owned process stat")
+		}
+		for _, item := range []struct {
+			field int
+			val   *uint64
+		}{{11, &sample.user}, {12, &sample.system}, {19, &sample.start}} {
+			n, err := strconv.ParseUint(f[item.field], 10, 64)
+			if err != nil {
+				t.Fatal("invalid owned process CPU or identity observation")
+			}
+			*item.val = n
+		}
+	})
+	scanWSSProc(t, base+"/status", 16*1024, func(line string) {
+		f := strings.Fields(line)
+		if len(f) == 3 && f[2] == "kB" {
+			n, _ := strconv.ParseUint(f[1], 10, 64)
+			switch f[0] {
+			case "VmRSS:":
+				sample.rss = n
+			case "VmHWM:":
+				sample.hwm = n
+			}
+		}
+	})
+	if sample.start == 0 || sample.rss == 0 || sample.hwm == 0 {
+		t.Fatal("incomplete owned Linux identity or RSS observation")
+	}
+	return sample
 }
