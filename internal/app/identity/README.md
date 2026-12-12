@@ -43,6 +43,16 @@ The checked-in guarded DynamoDB Local harness exercises real conditional
 transactions and paired reads with test-generated RSA/JWKS, synthetic exact
 bindings and an existing loopback REST consumer. It does not replace the
 fixed production Cognito HTTPS loader or establish a managed Cognito service,
-IAM or cloud acceptance. No production profile, session issuance endpoint,
-WebSocket reauthorization, private delivery fence or provider revocation is
-wired by this candidate.
+IAM or cloud acceptance. No production profile, session issuance endpoint, private delivery fence or
+provider revocation is wired by this candidate.
+
+An opt-in Centrifuge world adapter may use `ProtectedWorldConfig` with
+`Bind: sessions.Bind` and its own trusted world/channel policy. This exclusive
+configuration cannot accept legacy credentials, Trade/Alliance topics, or
+an attached broker. Protected server-side publication remains disabled.
+Connect stores a sealed reference, not the opaque bearer. Each fresh world
+subscription must match the initial canonical tenant/world and revalidate the
+exact issued session and current authority before asking current channel policy.
+A renewed binding lease cannot extend the original connection deadline. This
+is only a fresh admission check. It does not revoke a connected socket,
+retract queued or delivered frames, add recovery, or wire a production mode.

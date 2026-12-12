@@ -173,37 +173,110 @@ type ActiveSession struct {
 	ExpiresAt time.Time
 }
 
+// SessionReference is a sealed, process-local session handle for subsequent fresh checks.
+// SessionReference 是供后续实时校验使用的密封进程内会话句柄。
+// It retains a digest, not the bearer; never serialize or use it as a wire credential.
+// 它保留摘要而非凭据；切勿序列化或当成传输凭据。
+type SessionReference struct {
+	owner    *ProtectedSessions
+	digest   SessionDigest
+	issued   IssuedSession
+	deadline time.Time
+}
+
+// String prevents ordinary diagnostics from exposing the sealed reference.
+// String 防止普通诊断输出密封引用。
+func (r SessionReference) String() string { return "[redacted session reference]" }
+
+// GoString prevents Go-syntax formatting from exposing the sealed reference.
+// GoString 防止 Go 语法格式化输出密封引用。
+func (r SessionReference) GoString() string { return r.String() }
+
 // Validate checks the exact issued token and current actor binding at ingress.
 // Validate 在入口校验确切已签发令牌及当前主体关联。
 // This is a point-in-time admission, not a later dispatch or write receipt.
 // 这是一个时间点上的准入，不是随后分发或写入的收据。
 func (s *ProtectedSessions) Validate(ctx context.Context, token string) (ActiveSession, error) {
+	ref, err := s.Bind(ctx, token)
+	if err != nil {
+		return ActiveSession{}, err
+	}
+	active, _ := ref.Initial()
+	return active, nil
+}
+
+// Bind validates the bearer once and seals the exact issued row and ingress deadline.
+// Bind 校验一次凭据，并封存确切签发行及入口时限。
+func (s *ProtectedSessions) Bind(ctx context.Context, token string) (SessionReference, error) {
 	if ctx == nil || len(token) != sessionEncoded {
-		return ActiveSession{}, ErrUnauthenticated
+		return SessionReference{}, ErrUnauthenticated
 	}
 	var entropy [sessionEntropy]byte
 	n, err := base64.RawURLEncoding.Strict().Decode(entropy[:], []byte(token))
 	if err != nil || n != len(entropy) || base64.RawURLEncoding.EncodeToString(entropy[:]) != token {
+		return SessionReference{}, ErrUnauthenticated
+	}
+	digest := sha256.Sum256(entropy[:])
+	active, row, err := s.validateDigest(ctx, digest, nil)
+	if err != nil {
+		return SessionReference{}, err
+	}
+	return SessionReference{owner: s, digest: digest, issued: row, deadline: active.ExpiresAt}, nil
+}
+
+// Initial yields the original verified snapshot only from a sealed reference.
+// Initial 仅从密封引用返回最初已验证的快照。
+func (r SessionReference) Initial() (ActiveSession, bool) {
+	if r.owner == nil {
+		return ActiveSession{}, false
+	}
+	return ActiveSession{Actor: r.issued.Actor, ExpiresAt: r.deadline}, true
+}
+
+// Revalidate rereads the exact sealed session and current binding without the bearer.
+// Revalidate 不使用原凭据，重新读取消费者绑定的确切会话及当前关联。
+// A fresh authority lease cannot extend an older connection's original deadline.
+// 刷新的权威有效期不会延长旧连接的原始时限。
+func (r SessionReference) Revalidate(ctx context.Context) (ActiveSession, error) {
+	if ctx == nil || r.owner == nil {
 		return ActiveSession{}, ErrUnauthenticated
 	}
+	active, _, err := r.owner.validateDigest(ctx, r.digest, &r)
+	return active, err
+}
+
+func (s *ProtectedSessions) validateDigest(ctx context.Context, digest SessionDigest, ref *SessionReference) (ActiveSession, IssuedSession, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.config.Timeout)
 	defer cancel()
 	if _, current := s.sample(ctx); !current {
-		return ActiveSession{}, ErrUnavailable
+		return ActiveSession{}, IssuedSession{}, ErrUnavailable
 	}
-	row, binding, err := s.store.Read(ctx, sha256.Sum256(entropy[:]))
+	row, binding, err := s.store.Read(ctx, digest)
 	now, current := s.sample(ctx)
 	if err != nil || !current {
-		return ActiveSession{}, protectedReadError(current, err)
+		return ActiveSession{}, IssuedSession{}, protectedReadError(current, err)
 	}
 	if row.Actor.Tenant != s.config.Tenant || row.Issuer != s.config.Issuer || row.Audience != s.config.Audience || row.Actor != binding.Actor || !validSessionBinding(binding, now) {
-		return ActiveSession{}, ErrUnauthenticated
+		return ActiveSession{}, IssuedSession{}, ErrUnauthenticated
 	}
 	lifetime, err := session.New(row.ExpiresAt, row.Actor.Generation)
 	if err != nil || lifetime.Check(now, binding.Actor.Generation) != nil {
-		return ActiveSession{}, ErrUnauthenticated
+		return ActiveSession{}, IssuedSession{}, ErrUnauthenticated
 	}
-	return ActiveSession{Actor: row.Actor, ExpiresAt: minTime(row.ExpiresAt, binding.ValidUntil)}, nil
+	expires := minTime(row.ExpiresAt, binding.ValidUntil)
+	if ref != nil {
+		// The same digest may not rebind to a different, independently valid issued row.
+		// 同一摘要不能重新关联到另一条独立有效的签发行。
+		if row.Actor != ref.issued.Actor || row.Issuer != ref.issued.Issuer ||
+			row.Audience != ref.issued.Audience || !row.ExpiresAt.Equal(ref.issued.ExpiresAt) {
+			return ActiveSession{}, IssuedSession{}, ErrUnauthenticated
+		}
+		expires = minTime(expires, ref.deadline)
+		if !now.Before(expires) {
+			return ActiveSession{}, IssuedSession{}, ErrUnauthenticated
+		}
+	}
+	return ActiveSession{Actor: row.Actor, ExpiresAt: expires}, row, nil
 }
 
 func validSessionBinding(binding SessionBinding, now time.Time) bool {

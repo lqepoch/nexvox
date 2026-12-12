@@ -14,6 +14,7 @@ import (
 	"time"
 
 	upstream "github.com/centrifugal/centrifuge"
+	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
@@ -60,11 +61,23 @@ type DiagnosticRecorder interface {
 	TryLog(logging.Event)
 }
 
+// ProtectedWorldConfig binds one sealed session authority and an explicit world policy.
+// ProtectedWorldConfig 绑定一个密封会话权威方与显式世界策略。
+// It cannot be combined with legacy credentials or typed route policies.
+// 不能与旧凭据或类型化路由策略混用。
+type ProtectedWorldConfig struct {
+	// Bind must verify the supplied bearer, never reuse another connection's reference.
+	// Bind 必须校验输入凭据，绝不复用另一连接的引用。
+	Bind      func(context.Context, string) (identity.SessionReference, error)
+	Authorize func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error
+}
+
 // Config contains trusted policy hooks and optional process-owned broker wiring.
 // Config 包含可信策略回调及可选的进程自主管理的中间件绑定。
 // Each nil subscription hook denies its own namespace; nil AttachBroker uses the in-memory broker.
 // 未设置某个订阅授权时拒绝其命名空间内的订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
+	ProtectedWorld             *ProtectedWorldConfig
 	Authenticate               Authenticate
 	AuthorizeSubscribe         AuthorizeSubscribe
 	AuthorizeTradeSubscribe    AuthorizeTypedSubscribe
@@ -76,24 +89,37 @@ type Config struct {
 // Adapter owns the Centrifuge node and any attached broker resources.
 // Adapter 管理 Centrifuge 节点及已绑定的中间件资源。
 type Adapter struct {
-	node         *upstream.Node
-	tradeEnabled bool
-	handler      http.Handler
-	release      func()
-	draining     atomic.Bool
-	stopOnce     sync.Once
-	done         chan struct{}
-	stopErr      error
+	node           *upstream.Node
+	tradeEnabled   bool
+	protectedWorld bool
+	handler        http.Handler
+	release        func()
+	draining       atomic.Bool
+	stopOnce       sync.Once
+	done           chan struct{}
+	stopErr        error
 }
 
 var errDraining = errors.New("centrifuge: transport shutting down")
 
 type subjectKey struct{}
 
+type connectionSubject struct {
+	subject   Subject
+	reference identity.SessionReference
+}
+
 // New starts an authorized transport with its selected broker or returns a startup error.
 // New 使用所选中间件启动受授权保护的传输；启动失败时返回错误。
 func New(cfg Config) (*Adapter, error) {
-	if cfg.Authenticate == nil {
+	var protected ProtectedWorldConfig
+	if cfg.ProtectedWorld != nil {
+		protected = *cfg.ProtectedWorld
+		if protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
+			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil || cfg.AttachBroker != nil {
+			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
+		}
+	} else if cfg.Authenticate == nil {
 		return nil, errors.New("centrifuge: authentication callback is required")
 	}
 	node, err := upstream.New(upstream.Config{
@@ -124,14 +150,15 @@ func New(cfg Config) (*Adapter, error) {
 		}
 		verifyCtx, cancel := context.WithTimeout(ctx, policyTimeout)
 		defer cancel()
-		subject, err := cfg.Authenticate(verifyCtx, event.Token)
+		connected, err := authenticateConnection(verifyCtx, cfg.Authenticate, protected, event.Token)
+		subject := connected.subject
 		if err != nil || verifyCtx.Err() != nil || !validSubject(subject, time.Now()) {
 			recordAdmission(cfg.Diagnostics, false)
 			return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
 		}
 		recordAdmission(cfg.Diagnostics, true)
 		return upstream.ConnectReply{
-			Context: context.WithValue(ctx, subjectKey{}, subject),
+			Context: context.WithValue(ctx, subjectKey{}, connected),
 			Credentials: &upstream.Credentials{
 				UserID:   namespacedUserID(subject),
 				ExpireAt: subject.ExpiresAt.Unix(),
@@ -139,7 +166,8 @@ func New(cfg Config) (*Adapter, error) {
 		}, nil
 	})
 	node.OnConnect(func(client *upstream.Client) {
-		subject, verified := client.Context().Value(subjectKey{}).(Subject)
+		connected, verified := client.Context().Value(subjectKey{}).(connectionSubject)
+		subject := connected.subject
 		client.OnSubscribe(func(event upstream.SubscribeEvent, reply upstream.SubscribeCallback) {
 			if !verified || !validSubject(subject, time.Now()) {
 				recordAdmission(cfg.Diagnostics, false)
@@ -148,7 +176,12 @@ func New(cfg Config) (*Adapter, error) {
 			}
 			policyCtx, cancel := context.WithTimeout(client.Context(), policyTimeout)
 			defer cancel()
-			err := authorizeStream(policyCtx, cfg, subject, event)
+			var err error
+			if protected.Bind != nil {
+				err = authorizeProtectedWorld(policyCtx, protected, connected.reference, event)
+			} else {
+				err = authorizeStream(policyCtx, cfg, subject, event)
+			}
 			if err != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
 				recordAdmission(cfg.Diagnostics, false)
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
@@ -171,10 +204,11 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, errors.Join(err, stopErr)
 	}
 	return &Adapter{
-		node:         node,
-		tradeEnabled: cfg.AuthorizeTradeSubscribe != nil,
-		release:      release,
-		done:         make(chan struct{}),
+		node:           node,
+		tradeEnabled:   cfg.AuthorizeTradeSubscribe != nil,
+		protectedWorld: protected.Bind != nil,
+		release:        release,
+		done:           make(chan struct{}),
 		handler: upstream.NewWebsocketHandler(node, upstream.WebsocketConfig{
 			MessageSizeLimit: maxMessageSize,
 		}),
@@ -202,6 +236,42 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.handler.ServeHTTP(w, r)
+}
+
+func authenticateConnection(ctx context.Context, legacy Authenticate, protected ProtectedWorldConfig, raw string) (connectionSubject, error) {
+	if protected.Bind == nil {
+		subject, err := legacy(ctx, raw)
+		return connectionSubject{subject: subject}, err
+	}
+	ref, err := protected.Bind(ctx, raw)
+	active, sealed := ref.Initial()
+	deadline, bounded := ctx.Deadline()
+	if err != nil || !sealed || !bounded || !time.Now().Before(deadline) {
+		return connectionSubject{}, upstream.ErrorPermissionDenied
+	}
+	return connectionSubject{reference: ref, subject: Subject{TenantID: active.Actor.Tenant.String(),
+		UserID: active.Actor.Character.String(), ExpiresAt: active.ExpiresAt}}, nil
+}
+
+func authorizeProtectedWorld(ctx context.Context, protected ProtectedWorldConfig, ref identity.SessionReference, e upstream.SubscribeEvent) error {
+	if e.Type != upstream.SubscriptionTypeStream || e.Positioned || e.Recoverable || e.JoinLeave {
+		return upstream.ErrorPermissionDenied
+	}
+	key, err := parseWorldTopic(e.Channel)
+	initial, sealed := ref.Initial()
+	if err != nil || !sealed || key.Tenant() != initial.Actor.Tenant || key.World() != initial.Actor.World {
+		return upstream.ErrorPermissionDenied
+	}
+	active, err := ref.Revalidate(ctx)
+	if err != nil || protected.Authorize(ctx, active.Actor, key) != nil {
+		return upstream.ErrorPermissionDenied
+	}
+	deadline, bounded := ctx.Deadline()
+	now := time.Now()
+	if !bounded || !now.Before(deadline) || !now.Before(active.ExpiresAt) {
+		return upstream.ErrorPermissionDenied
+	}
+	return nil
 }
 
 // authorizeStream selects an exact wire namespace, then asks its own authority.
@@ -242,6 +312,11 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 // Publish emits validated JSON from server code; client commands cannot call this path.
 // Publish 由服务端代码投递已校验的 JSON；客户端命令无法调用此入口。
 func (a *Adapter) Publish(ctx context.Context, key channel.WorldChannelKey, payload []byte) error {
+	// Fresh admission is not an active delivery fence; protected fanout stays disabled.
+	// 实时准入不是已建立会话的投递栅栏；受保护扇出保持禁用。
+	if a.protectedWorld {
+		return errors.New("centrifuge: protected publication unavailable")
+	}
 	topic, err := WorldTopic(key)
 	return a.publishJSON(ctx, topic, err, payload)
 }
