@@ -110,13 +110,14 @@ func checkSource(path string, source []byte) ([]string, error) {
 						}
 					case path == "internal/platform/devhost/main.go" && f.Name.Name == "run" && isName(n.Args[0], "output"):
 						if add, ok := n.Args[1].(*ast.BinaryExpr); ok && add.Op == token.ADD &&
-							isLiteral(add.X, token.STRING, `"http://"`) && isName(add.Y, "address") {
+							(isLiteral(add.X, token.STRING, `"http://"`) || isLiteral(add.X, token.STRING, `"https://"`)) &&
+							isName(add.Y, "address") {
 							exempt[n.Fun] = true
 						}
 					case path == "internal/platform/devhost/diagnostics.go" && f.Name.Name == "Run" && isName(n.Args[0], "stderr"):
 						switch {
 						case isName(n.Args[1], "errDiagnostics"), isName(n.Args[1], "errUsage"),
-							isName(n.Args[1], "errBind"), isName(n.Args[1], "errFixture"), isName(n.Args[1], "errRuntime"),
+							isName(n.Args[1], "errBind"), isName(n.Args[1], "errFixture"), isName(n.Args[1], "errLocalTLS"), isName(n.Args[1], "errRuntime"),
 							sel(n.Args[1], "github.com/lqepoch/nexvox/internal/observability/logging", "ErrLevel"):
 							exempt[n.Fun] = true
 						}
@@ -177,4 +178,29 @@ func isName(expr ast.Expr, name string) bool {
 func isLiteral(expr ast.Expr, kind token.Token, value string) bool {
 	lit, ok := expr.(*ast.BasicLit)
 	return ok && lit.Kind == kind && lit.Value == value
+}
+
+// TestLocalTLSReadinessDoesNotBroadenOutput ensures the exemption is only for
+// the literal schemes on the existing readiness writer and address variable.
+// TestLocalTLSReadinessDoesNotBroadenOutput 确保例外仅限现有就绪写出及地址变量的字面协议。
+func TestLocalTLSReadinessDoesNotBroadenOutput(t *testing.T) {
+	for _, test := range []struct {
+		name, statement string
+		allowed         bool
+	}{
+		{"plain protocol", `fmt.Fprintln(output, "http://"+address)`, true},
+		{"native TLS protocol", `fmt.Fprintln(output, "https://"+address)`, true},
+		{"unexpected protocol", `fmt.Fprintln(output, "wss://"+address)`, false},
+		{"dynamic protocol", `fmt.Fprintln(output, scheme+"://"+address)`, false},
+		{"untyped material", `fmt.Fprintln(output, "https://"+private)`, false},
+		{"wrong writer", `fmt.Fprintln(other, "https://"+address)`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := []byte("package devhost\nimport \"fmt\"\nfunc run(){ " + test.statement + " }")
+			issues, err := checkSource("internal/platform/devhost/main.go", source)
+			if err != nil || (len(issues) == 0) != test.allowed {
+				t.Fatalf("unexpected readiness exemption: %v %v", err, issues)
+			}
+		})
+	}
 }

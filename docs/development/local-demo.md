@@ -330,3 +330,32 @@ message ID and accepted timestamp. Sender fields are not accepted from the
 request. A positive response confirms broker publication, not delivery; there
 is no idempotent retry or persistence. This local mode does not enable GM or
 important System notifications, history, replay, presence, or production.
+
+### Optional native TLS on the literal local listener
+
+Plain HTTP/WS remains the default. To exercise native HTTPS and WSS in the
+same formal process, supply both owner-only absolute certificate and key
+paths alongside the existing fixture:
+
+```sh
+nexvox --mode local --fixture /absolute/private/fixture.json \
+  --bind 127.0.0.1:0 \
+  --tls-cert /absolute/private/loopback-chain.pem \
+  --tls-key /absolute/private/loopback-key.pem
+```
+
+Use a current TLS server certificate with an IP subject alternative name
+for the exact bound literal address, either `127.0.0.1` or `::1`. The
+certificate chain and matching key must be distinct regular files owned
+by the caller, mode 0400 or 0600. A partial, repeated, invalid, expired
+or mismatched pair is rejected before binding. There is no ambient
+certificate discovery, proxy, second listener, or fallback to plaintext.
+
+The formal process announces one `https://...` URL on its original
+readiness line after validation. The same listener uses TLS 1.3 with
+HTTP/1.1; its WebSocket endpoint is `wss://.../connection/websocket`. The
+client must verify the certificate using its own explicitly trusted test
+CA. Do not change the operating system trust store or disable certificate
+verification for this test. TLS does not replace the existing local
+synthetic bearer and scope checks. This does not enable production TLS,
+certificate rotation, public listeners, or a managed cloud profile.
