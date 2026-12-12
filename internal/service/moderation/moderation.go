@@ -76,6 +76,15 @@ func (p Pair) First() SubjectID { return p.first }
 // Second 返回按字典序排在后面的不透明主体。
 func (p Pair) Second() SubjectID { return p.second }
 
+// PairFor returns the structural canonical pair without authorizing either participant.
+// PairFor 返回结构化规范关系对，不授予任一参与者权限。
+func PairFor(a, b Principal) (Pair, error) {
+	if !a.valid() || !b.valid() || a.Tenant != b.Tenant || a.Subject == b.Subject {
+		return Pair{}, ErrInvalid
+	}
+	return makePair(a, b), nil
+}
+
 func makePair(a, b Principal) Pair {
 	if a.Subject.String() < b.Subject.String() {
 		return Pair{tenant: a.Tenant, first: a.Subject, second: b.Subject}

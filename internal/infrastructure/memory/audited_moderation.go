@@ -35,6 +35,8 @@ type AuditedModeration[P GenerationPrincipal] struct {
 	grants     map[auditGrantKey]auditGrant
 	records    map[[32]byte]auditRecord
 	capacity   int
+	timeout    time.Duration
+	ownBlocks  *localBlockProfile
 }
 
 // NewAuditedModeration sets one shared cap across authority, grant tombstones,
@@ -47,7 +49,7 @@ func NewAuditedModeration[P GenerationPrincipal](capacity int, cfg moderation.Au
 	gate := make(chan struct{}, 1)
 	owner := &AuditedModeration[P]{
 		moderation: &ModerationRepository{gate: gate, auditedOnly: true, capacity: capacity, rows: make(map[moderation.Pair]moderation.Snapshot)},
-		grants:     make(map[auditGrantKey]auditGrant), records: make(map[[32]byte]auditRecord), capacity: capacity,
+		grants:     make(map[auditGrantKey]auditGrant), records: make(map[[32]byte]auditRecord), capacity: capacity, timeout: cfg.Timeout,
 	}
 	owner.sessions = &SessionGenerationStore[P]{gate: gate, capacity: capacity, rows: make(map[sessionAuthorityKey]sessionAuthorityRow),
 		freeSlot: func() bool { return owner.usedLocked() < owner.capacity }}
@@ -138,6 +140,10 @@ func (c localAuditCommitter[P]) CommitAuthorized(ctx context.Context, p moderati
 	}
 	defer a.moderation.unlock()
 
+	if err := a.checkLocalBlockMutationLocked(ctx, b, p.Mutation().Change); err != nil {
+		return 0, err
+	}
+
 	// One gate is shared with actual generation advancement and grant changes.
 	// 同一把锁也保护真实代次推进与授权变更。
 	grant := a.grants[auditGrantKey{b.Actor, b.Peer, p.Mutation().Change}]
@@ -147,6 +153,9 @@ func (c localAuditCommitter[P]) CommitAuthorized(ctx context.Context, p moderati
 	}
 	event := p.Event()
 	if stored, exists := a.records[event.Operation]; exists {
+		if err := a.checkLocalBlockMutationLocked(ctx, b, p.Mutation().Change); err != nil {
+			return 0, err
+		}
 		if stored.digest != p.ReplayDigest() {
 			return 0, moderation.ErrConflict
 		}
@@ -168,6 +177,10 @@ func (c localAuditCommitter[P]) CommitAuthorized(ctx context.Context, p moderati
 	}
 	if a.usedLocked()+needed > a.capacity || ctx.Err() != nil {
 		return 0, moderation.ErrUnavailable
+	}
+
+	if err := a.checkLocalBlockMutationLocked(ctx, b, p.Mutation().Change); err != nil {
+		return 0, err
 	}
 
 	// No fallible step follows the first write; visibility changes together.

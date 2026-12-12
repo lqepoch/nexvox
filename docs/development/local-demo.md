@@ -206,3 +206,23 @@ isolated from Alliance even at the same display alias; no legacy Guild
 key is migrated. Removing a member denies fresh subscriptions, not existing
 ones. No Guild publication, history, presence, recovery or production
 identity/storage is enabled.
+
+### Optional outgoing block settings
+
+An owner-only fixture can add `ownBlocks` containing a distinct synthetic
+`peerBearer` and a canonical `peerId` for the second account. It must not reuse
+the player, Trade manager, Guild writer or Alliance writer identities or
+credentials. Both configured accounts get only their own outgoing settings;
+the settings-only credential is not an ordinary World/Trade player token.
+
+GET `/v1/tenants/{tenantId}/settings/blocks` returns only currently blocked
+outgoing peers and the caller's own edge revision, never incoming blocks,
+combined relationship state or audit. POST to the same route with an exact
+`Idempotency-Key` and `{peerId,blocked,expectedRevision}` changes the caller's
+edge. Exact authorized replay returns its original revision without rewriting
+a change. Scope, current generation, expiry and current caller ban are
+checked by the same local owner before data, replay or mutation.
+
+This feature is in-memory and lost on restart. It does not filter World or
+Trade traffic, enable private messages/history, expose an admin ban route,
+or establish managed authentication, persistence or production entitlement.

@@ -65,6 +65,7 @@ type fixtureJSON struct {
 	Trade          *tradeFixtureJSON          `json:"trade"`
 	Alliance       *allianceFixtureJSON       `json:"alliance"`
 	Guild          *guildFixtureJSON          `json:"guild"`
+	OwnBlocks      *ownBlocksFixtureJSON      `json:"ownBlocks"`
 	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
 }
 
@@ -76,6 +77,7 @@ type fixture struct {
 	trade                 *tradeFixture
 	alliance              *allianceFixture
 	guild                 *guildFixture
+	ownBlocks             *ownBlocksFixture
 	worldDirectQuota      int
 }
 
@@ -157,6 +159,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	optionalOwnBlocks, err := loadOwnBlocksFixture(parsed)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -168,6 +174,7 @@ func loadFixture(path string) (fixture, error) {
 		worldDirectQuota: worldQuota,
 		alliance:         optionalAlliance,
 		guild:            optionalGuild,
+		ownBlocks:        optionalOwnBlocks,
 		trade:            optionalTrade,
 		digest:           digest, scope: scope,
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
@@ -260,6 +267,10 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if err != nil {
 		return errRuntime
 	}
+	ownBlocksHTTP, err := cfg.configureOwnBlocks(ctx, chatSettings, expiresAt)
+	if err != nil {
+		return errRuntime
+	}
 	chat, err := localchat.New(chatSettings)
 	if err != nil {
 		return errRuntime
@@ -301,6 +312,10 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 			return errRuntime
 		}
 		mux.Handle("POST "+httpapi.WorldBroadcastPath, commandAdmission(&phase, handler))
+	}
+	if ownBlocksHTTP != nil {
+		mux.Handle("GET "+httpapi.OwnBlocksPath, commandAdmission(&phase, ownBlocksHTTP))
+		mux.Handle("POST "+httpapi.OwnBlocksPath, commandAdmission(&phase, ownBlocksHTTP))
 	}
 	if guildHTTP != nil {
 		mux.Handle("POST "+httpapi.GuildMembershipPath, commandAdmission(&phase, guildHTTP))
