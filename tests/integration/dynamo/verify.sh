@@ -71,6 +71,11 @@ env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
   NEXVOX_DYNAMO_LOCAL_TEST=1 NEXVOX_DYNAMO_LOCAL_PORT="$local_port" \
   "$go_bin" test -race -count=1 -timeout=45s -v ./tests/integration/dynamo/... ./internal/infrastructure/dynamo
 
+env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+  GOCACHE="$go_cache" GOMODCACHE="$mod_cache" GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off GOENV=off \
+  NEXVOX_DYNAMO_LOCAL_TEST=1 NEXVOX_DYNAMO_LOCAL_PORT="$local_port" \
+  "$go_bin" test -mod=readonly -race -count=1 -timeout=25s -v ./internal/app/localchat -run '^TestDynamoDBLocalAuthorizedSendAcceptance$'
+
 if [ -n "$valkey_bin" ]; then
   env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
     GOCACHE="$go_cache" GOMODCACHE="$mod_cache" GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off GOENV=off \
