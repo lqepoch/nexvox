@@ -56,6 +56,9 @@ type protectedWireReadCounts struct {
 	lateObserved   atomic.Bool
 	invalidRequest atomic.Bool
 	withholdWrite  atomic.Bool
+	holdOwnerRead  atomic.Bool
+	ownerRead      chan struct{}
+	ownerCanceled  chan error
 	confirmedWrite atomic.Bool
 	pairMu         sync.Mutex
 	pair           [2][3]string
@@ -63,7 +66,15 @@ type protectedWireReadCounts struct {
 
 func (b *protectedWireReadCounts) GetItem(ctx context.Context, input *dynamodb.GetItemInput, opt ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	b.point.Add(1)
-	return b.Client.GetItem(ctx, input, opt...)
+	out, err := b.Client.GetItem(ctx, input, opt...)
+	if err == nil && out != nil && b.holdOwnerRead.CompareAndSwap(true, false) {
+		// Hold a real successful binding read until its operation is canceled.
+		// 暂缓真实成功的关联读取，直至其操作被取消。
+		close(b.ownerRead)
+		<-ctx.Done()
+		b.ownerCanceled <- ctx.Err()
+	}
+	return out, err
 }
 
 type protectedWireDirectory struct {
@@ -211,7 +222,8 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 			return err
 		},
 	}
-	wireReads := &protectedWireReadCounts{protectedWriteBarrier: barrier}
+	wireReads := &protectedWireReadCounts{protectedWriteBarrier: barrier,
+		ownerRead: make(chan struct{}), ownerCanceled: make(chan error, 1)}
 	authority, err := NewSessionAuthority(table, wireReads)
 	if err != nil {
 		t.Fatal(err)
@@ -460,7 +472,26 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 	if err != nil || verified == nil || getString(verified.Item, "schema") != issuedSchema {
 		t.Fatal("late response did not retain the exact committed owned session row")
 	}
-	stopHost()
+	wireReads.holdOwnerRead.Store(true)
+	go func() {
+		select {
+		case <-wireReads.ownerRead:
+			stopHost()
+		case <-ctx.Done():
+		}
+	}()
+	exchangeHTTP(credential, validBody, http.StatusServiceUnavailable)
+	select {
+	case err := <-wireReads.ownerCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("provider context did not observe owner cancellation before its deadline")
+		}
+	default:
+		t.Fatal("the protected exchange did not reach the held official provider read")
+	}
+	if wireReads.issued.Load() != 2 {
+		t.Fatal("owner cancellation allowed an issuance write")
+	}
 	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
