@@ -72,9 +72,10 @@ run "least_privilege_write_side" {
       toset(jsondecode(output.writer_policy_json).Statement[1].Action) == toset(["dynamodb:PutItem"]) &&
       jsondecode(output.writer_policy_json).Statement[1].Condition.StringEquals["dynamodb:EnclosingOperation"] == "TransactWriteItems" &&
       toset(jsondecode(output.writer_policy_json).Statement[1].Condition["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]) == toset(["TENANT#tenant_fixture#SEND#*", "TENANT#tenant_fixture#MESSAGE#*"]) &&
-      jsondecode(output.writer_policy_json).Statement[1].Condition.Null["dynamodb:LeadingKeys"] == "false"
+      jsondecode(output.writer_policy_json).Statement[1].Condition.Null["dynamodb:LeadingKeys"] == "false" &&
+      jsondecode(output.writer_policy_json).Statement[1].Condition.StringEqualsIfExists["dynamodb:ReturnValues"] == "NONE"
     )
-    error_message = "Writes must be transactional puts scoped to receipt/message/outbox partition keys for the selected tenant."
+    error_message = "Writes must be scoped transactional puts without requested return values."
   }
 }
 
