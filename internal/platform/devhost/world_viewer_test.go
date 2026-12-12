@@ -19,6 +19,12 @@ import (
 )
 
 func TestActualDedicatedWorldHistoryViewer(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testActualDedicatedWorldHistoryViewer(t, false) })
+	t.Run("commit", func(t *testing.T) { testActualDedicatedWorldHistoryViewer(t, true) })
+}
+
+func testActualDedicatedWorldHistoryViewer(t *testing.T, commit bool) {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "nexvox")
 	build, finish := context.WithTimeout(t.Context(), 45*time.Second)
 	out, err := exec.CommandContext(build, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", bin, "../../../cmd/nexvox").CombinedOutput()
@@ -31,6 +37,9 @@ func TestActualDedicatedWorldHistoryViewer(t *testing.T) {
 	doc.AllowWorldHistory, doc.AllowWorldBookmark = true, true
 	doc.WorldHistoryViewer = &worldHistoryViewerJSON{Bearer: fixtureWithAllRoles(t).Bearer, Actor: "reader-only"}
 	viewer := doc.WorldHistoryViewer.Bearer
+	if commit {
+		doc.WorldBookmarkOrder = []byte(`"commit"`)
+	}
 	bytes, err := json.Marshal(doc)
 	file := filepath.Join(t.TempDir(), "viewer.json")
 	if err != nil || os.WriteFile(file, bytes, 0600) != nil {
@@ -112,7 +121,7 @@ func TestActualDedicatedWorldHistoryViewer(t *testing.T) {
 		t.Fatal("real direct publication comparison missing")
 	}
 	history := request(origin, http.MethodGet, restPath, viewer, "", http.StatusOK)
-	if !strings.Contains(history, older.ID) || !strings.Contains(history, newer.ID) || !strings.Contains(history, "viewer-target-a") {
+	if i, j := strings.Index(history, newer.ID), strings.Index(history, older.ID); i < 0 || j <= i || !strings.Contains(history, "viewer-target-a") {
 		t.Fatal("second viewer cannot see publisher's owned history")
 	}
 	summaryIs(origin, two)

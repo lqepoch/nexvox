@@ -884,7 +884,7 @@
       ],
       "get": {
         "operationId": "LocalReadWorldBookmark",
-        "description": "Read the authenticated local player’s own volatile World history position. No query or Idempotency-Key. The enabled profile selects either the primary player or the dedicated reader, not both. It is not a read or delivery receipt.",
+        "description": "Read the authenticated local player’s own volatile World history position. No query or Idempotency-Key. The enabled profile selects either the primary player or the dedicated reader, not both. The owner may opt the dedicated reader into commit ordering; otherwise bookmark comparison uses timestamp and message ID. History page order is unchanged. It is not a read or delivery receipt.",
         "security": [
           {
             "LocalPlayer": []
@@ -931,7 +931,7 @@
       },
       "put": {
         "operationId": "LocalAdvanceWorldBookmark",
-        "description": "Advance the authenticated local player’s own volatile World history position to an eligible accepted message ID; older or equal eligible positions do not rewind. No query or Idempotency-Key. The enabled profile selects either the primary player or the dedicated reader, not both. It is not a read or delivery receipt.",
+        "description": "Advance the authenticated local player’s own volatile World history position to an eligible accepted message ID; older or equal eligible positions do not rewind. No query or Idempotency-Key. The enabled profile selects either the primary player or the dedicated reader, not both. The owner may opt the dedicated reader into commit ordering; otherwise bookmark comparison uses timestamp and message ID. History page order is unchanged. It is not a read or delivery receipt.",
         "security": [
           {
             "LocalPlayer": []
@@ -1001,7 +1001,7 @@
       ],
       "get": {
         "operationId": "LocalSummarizeWorldBookmark",
-        "description": "Return a bounded count of accepted legacy World messages after the dedicated viewer\u2019s saved position. No request body, query, or Idempotency-Key. This is not an unread or delivery receipt.",
+        "description": "Return a bounded count of accepted legacy World messages after the dedicated viewer\u2019s saved position. No request body, query, or Idempotency-Key. The dedicated viewer uses default timestamp and message ID order unless the owner opts into commit ordering. History page order is unchanged. This is not an unread or delivery receipt.",
         "security": [
           {
             "LocalWorldHistoryViewer": []

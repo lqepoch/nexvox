@@ -40,6 +40,9 @@ func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (ht
 	authority := profile.Authorize
 	var bookmark, summary http.Handler
 	if grant := profile.Bookmark; grant != nil {
+		if grant.CommitOrder && profile.ViewerVerify == nil {
+			return nil, nil, nil, ErrConfig
+		}
 		if grant.Route != profile.Route {
 			return nil, nil, nil, ErrConfig
 		}

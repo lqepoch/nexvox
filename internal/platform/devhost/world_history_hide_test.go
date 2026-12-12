@@ -18,6 +18,12 @@ import (
 )
 
 func TestActualLocalSettledWorldHistoryHide(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testActualLocalSettledWorldHistoryHide(t, false) })
+	t.Run("commit", func(t *testing.T) { testActualLocalSettledWorldHistoryHide(t, true) })
+}
+
+func testActualLocalSettledWorldHistoryHide(t *testing.T, commit bool) {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "nexvox")
 	build, finish := context.WithTimeout(t.Context(), 45*time.Second)
 	out, err := exec.CommandContext(build, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", bin, "../../../cmd/nexvox").CombinedOutput()
@@ -28,6 +34,9 @@ func TestActualLocalSettledWorldHistoryHide(t *testing.T) {
 	doc := fixtureWithAllRoles(t)
 	doc.Tenant, doc.World, doc.Channel = "test-tenant", "test-world", "test-chat"
 	doc.AllowWorldHistory, doc.AllowWorldBookmark, doc.AllowWorldHistoryHide = true, true, true
+	if commit {
+		doc.WorldBookmarkOrder = []byte(`"commit"`)
+	}
 	doc.WorldHistoryViewer = &worldHistoryViewerJSON{Bearer: fixtureWithAllRoles(t).Bearer, Actor: "reader"}
 	file := filepath.Join(t.TempDir(), "owned.json")
 	raw, err := json.Marshal(doc)

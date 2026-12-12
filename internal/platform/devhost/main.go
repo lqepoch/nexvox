@@ -80,6 +80,7 @@ type fixtureJSON struct {
 	MaxTextBytes   jsontext.Value             `json:"maxTextBytes,omitempty"`
 
 	AllowWorldHistory     bool                    `json:"allowWorldHistory,omitempty"`
+	WorldBookmarkOrder    jsontext.Value          `json:"worldBookmarkOrder,omitempty"`
 	AllowWorldBookmark    bool                    `json:"allowWorldBookmark,omitempty"`
 	WorldHistoryViewer    *worldHistoryViewerJSON `json:"worldHistoryViewer,omitempty"`
 	AllowWorldHistoryHide bool                    `json:"allowWorldHistoryHide,omitempty"`
@@ -91,26 +92,27 @@ type legacyQuotaFixtureJSON struct {
 }
 
 type fixture struct {
-	digest                [sha256.Size]byte
-	scope                 channel.WorldChannelKey
-	actor                 send.VerifiedActor
-	canSend, canSubscribe bool
-	allowWorldHistory     bool
-	allowWorldBookmark    bool
-	allowWorldHistoryHide bool
-	worldHistoryViewer    *worldHistoryViewer
-	trade                 *tradeFixture
-	alliance              *allianceFixture
-	guild                 *guildFixture
-	party, raid           *smallGroupFixture
-	location              *locationFixture
-	ownBlocks             *ownBlocksFixture
-	worldDirectQuota      int
-	worldMute             *worldMuteFixture
-	system                *systemFixture
-	contentFilter         contentFilter
-	maxTextBytes          int
-	legacyAcceptance      *memory.AcceptanceQuota
+	digest                   [sha256.Size]byte
+	scope                    channel.WorldChannelKey
+	actor                    send.VerifiedActor
+	canSend, canSubscribe    bool
+	allowWorldHistory        bool
+	allowWorldBookmark       bool
+	worldBookmarkCommitOrder bool
+	allowWorldHistoryHide    bool
+	worldHistoryViewer       *worldHistoryViewer
+	trade                    *tradeFixture
+	alliance                 *allianceFixture
+	guild                    *guildFixture
+	party, raid              *smallGroupFixture
+	location                 *locationFixture
+	ownBlocks                *ownBlocksFixture
+	worldDirectQuota         int
+	worldMute                *worldMuteFixture
+	system                   *systemFixture
+	contentFilter            contentFilter
+	maxTextBytes             int
+	legacyAcceptance         *memory.AcceptanceQuota
 }
 
 type localOptions struct {
@@ -198,6 +200,11 @@ func loadFixture(path string) (fixture, error) {
 	if parsed.AllowWorldBookmark && !parsed.AllowWorldHistory || parsed.AllowWorldHistoryHide && parsed.WorldHistoryViewer == nil {
 		return fixture{}, errFixture
 	}
+	commitOrder := len(parsed.WorldBookmarkOrder) != 0
+	if commitOrder && (string(parsed.WorldBookmarkOrder) != `"commit"` || parsed.WorldHistoryViewer == nil ||
+		!parsed.AllowWorldHistory || !parsed.AllowWorldBookmark) {
+		return fixture{}, errFixture
+	}
 	viewer, err := loadWorldHistoryViewer(parsed, tenant)
 	if err != nil {
 		return fixture{}, err
@@ -282,10 +289,11 @@ func loadFixture(path string) (fixture, error) {
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
 		canSend: parsed.AllowSend, canSubscribe: parsed.AllowSubscribe,
 
-		allowWorldHistory:     parsed.AllowWorldHistory,
-		allowWorldBookmark:    parsed.AllowWorldBookmark,
-		allowWorldHistoryHide: parsed.AllowWorldHistoryHide,
-		worldHistoryViewer:    viewer,
+		allowWorldHistory:        parsed.AllowWorldHistory,
+		allowWorldBookmark:       parsed.AllowWorldBookmark,
+		allowWorldHistoryHide:    parsed.AllowWorldHistoryHide,
+		worldHistoryViewer:       viewer,
+		worldBookmarkCommitOrder: commitOrder,
 	}, nil
 }
 

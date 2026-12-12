@@ -15,14 +15,19 @@ type WorldBookmarkGrant struct {
 	Route   channel.WorldChannelKey
 	Actor   history.Actor
 	Expires time.Time
+	// CommitOrder opts in before any acceptance; it does not change history paging.
+	// CommitOrder 在接收任何记录前启用，并不改变历史分页。
+	CommitOrder bool
 }
 
 // WorldBookmark owns one volatile private position under the acceptance repository lock.
 // WorldBookmark 在接收仓储锁保护下管理单一易失的私有位置。
 type WorldBookmark struct {
-	repo   *Repository
-	grant  WorldBookmarkGrant
-	anchor history.Anchor
+	repo          *Repository
+	grant         WorldBookmarkGrant
+	anchor        history.Anchor
+	anchorOrdinal uint64
+	lastOrdinal   uint64
 }
 
 // NewWorldBookmark reserves one bounded slot in this process owner.
@@ -33,7 +38,7 @@ func (r *Repository) NewWorldBookmark(grant WorldBookmarkGrant) (*WorldBookmark,
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.bookmark != nil {
+	if r.bookmark != nil || (grant.CommitOrder && len(r.byID) != 0) {
 		return nil, ErrConflict
 	}
 	b := &WorldBookmark{repo: r, grant: grant}
@@ -105,7 +110,7 @@ func (b *WorldBookmark) bookmark(ctx context.Context, actor history.Actor, route
 	if err != nil {
 		return history.Anchor{}, err
 	}
-	next := b.anchor
+	next, ordinal := b.anchor, b.anchorOrdinal
 	if advance {
 		row := b.repo.byID[recordKey{tenant: route.Tenant(), id: id}]
 		if row == nil || row.hidden || row.entry.Route != route || row.entry.Envelope.ID() != id {
@@ -115,15 +120,18 @@ func (b *WorldBookmark) bookmark(ctx context.Context, actor history.Actor, route
 		if !validHistoryTime(stamp) || stamp.After(now) {
 			return history.Anchor{}, history.ErrNotFound
 		}
-		if next.ID == (message.ID{}) || newerAnchor(stamp, id, next.AcceptedAt, next.ID) {
-			next = history.Anchor{ID: id, AcceptedAt: stamp}
+		if b.grant.CommitOrder && row.ordinal == 0 {
+			return history.Anchor{}, history.ErrNotFound
+		}
+		if b.isNewer(row) {
+			next, ordinal = history.Anchor{ID: id, AcceptedAt: stamp}, row.ordinal
 		}
 	}
 	if _, err := b.authorizedLocked(ctx, actor, route); err != nil {
 		return history.Anchor{}, err
 	}
 	if advance {
-		b.anchor = next
+		b.anchor, b.anchorOrdinal = next, ordinal
 	}
 	if next.ID != (message.ID{}) {
 		row := b.repo.byID[recordKey{tenant: route.Tenant(), id: next.ID}]
@@ -132,4 +140,11 @@ func (b *WorldBookmark) bookmark(ctx context.Context, actor history.Actor, route
 		}
 	}
 	return next, nil
+}
+
+func (b *WorldBookmark) isNewer(row *record) bool {
+	if b.grant.CommitOrder {
+		return row.ordinal > b.anchorOrdinal
+	}
+	return b.anchor.ID == (message.ID{}) || newerAnchor(row.entry.Envelope.AcceptedAt(), row.entry.Envelope.ID(), b.anchor.AcceptedAt, b.anchor.ID)
 }

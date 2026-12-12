@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/lqepoch/nexvox/internal/domain/channel"
-	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/service/history"
 )
 
@@ -37,11 +36,11 @@ func (b *WorldBookmark) Summary(ctx context.Context, actor history.Actor, route 
 		if row.hidden || row.entry.Route != route {
 			continue
 		}
-		id, at := row.entry.Envelope.ID(), row.entry.Envelope.AcceptedAt()
+		at := row.entry.Envelope.AcceptedAt()
 		if !validHistoryTime(at) || at.After(now) {
 			continue
 		}
-		if b.anchor.ID != (message.ID{}) && !newerAnchor(at, id, b.anchor.AcceptedAt, b.anchor.ID) {
+		if !b.isNewer(row) {
 			continue
 		}
 		if count == worldBookmarkSummaryCap {
