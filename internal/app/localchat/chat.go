@@ -72,7 +72,7 @@ func New(cfg Config) (*Chat, error) {
 	if err != nil {
 		return nil, ErrConfig
 	}
-	appendTo, err := send.NewMemoryAppender(repo)
+	appendTo, err := memory.NewSendAppender(repo)
 	if err != nil {
 		return nil, ErrConfig
 	}

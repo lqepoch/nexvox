@@ -33,7 +33,8 @@ func permitted(packagePath, importPath string) bool {
 	if within(packagePath, "internal/app/dispatch") && within(importPath, module+"/internal/infrastructure/memory") {
 		return false
 	}
-	if within(packagePath, "internal/app/send") && within(importPath, module+"/internal/app/dispatch") {
+	if within(packagePath, "internal/app/send") &&
+		(within(importPath, module+"/internal/app/dispatch") || within(importPath, module+"/internal/infrastructure/memory")) {
 		return false
 	}
 	if within(importPath, "github.com/centrifugal/centrifuge") {
@@ -76,6 +77,8 @@ func TestBoundaryPolicy(t *testing.T) {
 		{"internal/service/chat", module + "/internal/infrastructure/aws", false},
 		{"internal/service/chat", "github.com/aws/aws-sdk-go-v2/aws", false},
 		{"internal/app/send", module + "/internal/app/dispatch", false},
+		{"internal/app/send", module + "/internal/infrastructure/memory", false},
+		{"internal/infrastructure/memory", module + "/internal/app/send", true},
 		{"internal/app/send", module + "/internal/app/publication", true},
 		{"internal/app/dispatch", module + "/internal/app/publication", true},
 		{"internal/app/dispatch", module + "/internal/infrastructure/memory", false},
