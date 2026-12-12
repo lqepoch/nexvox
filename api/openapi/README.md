@@ -13,7 +13,9 @@ The privacy settings route is separately opt-in. GET exposes only the verified a
 
 Timed World mute requires its own operator bearer and exact scope, with a
 single `Idempotency-Key` header. A successful receipt is historical: replay does
-not restart the timer. Only new sends are checked, on the direct and legacy
+not restart the timer. The separate unmute operation authorizes an explicit
+clear and shares the same command-key domain; zero duration is not a clear.
+Only new sends are checked, on the direct and legacy
 World paths alike. The local contract does not advertise moderation to SDKs or
 turn on the route in any runtime.
 

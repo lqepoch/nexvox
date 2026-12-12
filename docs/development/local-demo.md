@@ -243,7 +243,16 @@ with exactly one `Idempotency-Key` and
 duration must be 1–3600 seconds. The reply contains the revision and UTC `mutedUntil`. The first
 revision check uses 0; use the returned revision for a new command. Replaying
 the same authorized command returns the original receipt without restarting
-the timer. Zero does not clear a mute; it expires on its own.
+the timer. Zero does not clear a mute.
+
+To end a mute early, POST to
+`/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/moderation/unmute`
+with `{targetId,expectedRevision}` and one `Idempotency-Key` header. Use a new key
+for the clear. The same scoped operator and local owner apply both operations.
+An authorized clear records a new revision even if the mute already expired;
+it does not assert that there was a current mute. Exact retries return their
+original receipt without reapplying it. Submitting another action with the
+same key conflicts.
 
 While muted, a fresh send is rejected on both World `/broadcasts` and legacy
 `/messages`, with their existing denial formats. The mute does not disconnect
