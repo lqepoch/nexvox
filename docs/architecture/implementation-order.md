@@ -4,7 +4,20 @@ Phase 1 established the modular monolith, standalone local path, pinned
 providers and boundary tests. See the [repo audit](repository-audit.md) for
 the distinction between a verified component and a mounted runtime.
 
-## Phase 2 production integration
+## Phase 3 production runtime and platform integration
+
+The current priority and completion criteria are tracked by [#244](https://github.com/lqepoch/nexvox/issues/244) and the [shared composition decision](../adr/ADR-0019-shared-production-composition.md). Work in parallel only across reviewed, disjoint ownership:
+
+1. **P0-01:** extract production and devhost shared application composition; keep formal lifecycle and no fallback.
+2. **P0-02:** retained-instance Valkey recovery ([#147](https://github.com/lqepoch/nexvox/issues/147)), in parallel with composition; changed topology, intact old sockets and fresh routes have distinct evidence.
+3. **P0-03/P0-04:** unify channel definitions and message policies below profile entry points. Preserve existing distinct wire and reliability contracts until the migration is proved.
+4. **P0-05:** connect bilateral private authority, durable acceptance, offline history and conversations. Do not infer unread or delivery from a marker or a broker reply.
+5. **P0-06:** assemble the approved production provider chain, release package, migrations, discovery and drain. Keep managed calls and spend separately gated.
+6. **P1:** qualify formal systems at 1,000, 10,000 and 30,000 real WebSockets in order. Verify Unreal and Unity deployment artifacts in their actual engines. Do not expand logical simulations.
+
+Pause new local World history/bookmark and detached framework increments; preserve merged sound evidence. A single dependency blockage must not stall any independent reviewed lane.
+
+## Phase 2 production integration (historical)
 
 1. **P0, in parallel:** explicit command and shared composition; simplify the
    app's codec and outbox dependency boundaries; establish causes of the

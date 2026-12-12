@@ -7,9 +7,9 @@ description: Resume a scheduled NexVox lane in NexVox.
 
 - **Use:** Resume a scheduled NexVox lane.
 - **Inputs:** latest issue/PR plus lease, blockers and checkpoints.
-- **Steps:** Renew leases for active scoped tasks; complete and immediately dispatch next eligible issue.
+- **Steps:** Re-fetch remote main/PR/CI, read #244 and relevant ADR/Skills, renew exclusive disjoint leases. Advance a reviewed production-integration slice; finish and immediately dispatch the next eligible dependency. Record blockers and proceed with another lane.
 - **Checks:** Avoid duplicate work; transition only after evidence; use 5-minute check as backlog wake.
 - **Output:** Persist milestone/blocked reason and next dependency.
 - **Tests:** Check tests continue across wake.
-- **Risk / prohibited:** No unrelated projects, paid AWS or duplicate runners.
+- **Risk / prohibited:** No unrelated projects, paid AWS or duplicate runners. Stop new World-history/bookmark and logical-census work in Phase 3; preserve prior proof.
 - **Reference:** https://docs.github.com/en/issues/tracking-your-work-with-issues
