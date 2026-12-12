@@ -18,6 +18,24 @@ The client never retries automatically. Reuse an idempotency key only to replay 
 
 客户端不会自动重试。仅重放未修改的请求可以复用幂等键。404 不公开频道是否存在。跨域部署需另行配置服务端 CORS，本项目源文件不会启用该功能。
 
-`./verify.sh` runs the strict compile and synthetic Node loopback/fault tests. Verified with Node 24.24.0 and TypeScript 5.8.3. Set `TSC_JS` to a preinstalled `typescript/bin/tsc` if it is not on PATH. No real browser sign-in, production server, or deployed CORS behavior is covered by these tests.
+Use the installed Node 24.24.0 executable and an absolute path to the
+trusted TypeScript 5.8.3 JavaScript compiler. Run this native entry point
+from the repository root on Windows, Linux, or macOS:
 
-`./verify.sh` 执行严格编译以及 Node 模拟回环和故障测试。验证版本为 Node 24.24.0 和 TypeScript 5.8.3；如果 PATH 无编译器，可设置 `TSC_JS` 指向已安装的 `typescript/bin/tsc`。测试不涵盖真实浏览器登录、生产服务或部署后的 CORS。
+```text
+node sdk/typescript/verify.mjs --tsc "<absolute path to typescript/bin/tsc>"
+```
+
+The prior `TSC_JS` environment option is also supported; do not combine it
+with `--tsc`. The verifier calls Node directly for strict compilation and
+the existing native Node loopback/fault tests, uses bounded private scratch,
+and does not install dependencies. CI verifies the published archive digests
+before invoking it. No browser sign-in, production server, deployed CORS, or
+Unity/Unreal engine is exercised.
+
+使用已安装的 Node 24.24.0 和可信 TypeScript 5.8.3 JavaScript 编译器的绝对路径，
+可在 Windows、Linux 或 macOS 的仓库根目录直接执行上述命令。
+仍支持旧的 `TSC_JS` 环境变量，请不要与 `--tsc` 同时指定。
+验证直接调用 Node，执行严格编译、原有回环和故障测试；临时目录受限，
+且不会安装依赖。CI 在运行前核验官方发行包摘要。
+这些测试不涵盖浏览器登录、生产服务、部署后的 CORS 或 Unity/Unreal 引擎。

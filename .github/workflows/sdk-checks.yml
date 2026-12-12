@@ -51,8 +51,7 @@ jobs:
           # Do not pass runner tokens or service credentials to checkout-controlled scripts.
           # 不向来自检出的脚本传递运行器令牌或服务凭据。
           env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
-            NODE="$work/node/bin/node" TSC_JS="$work/typescript/bin/tsc" \
-            /bin/sh sdk/typescript/verify.sh
+            "$work/node/bin/node" sdk/typescript/verify.mjs --tsc "$work/typescript/bin/tsc"
 
   csharp:
     runs-on: ubuntu-24.04
