@@ -15,6 +15,7 @@ import (
 
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
 const (
@@ -94,10 +95,17 @@ type Sender interface {
 	SendMessage(context.Context, SendCommand) (SendReceipt, error)
 }
 
+// SendDiagnostics accepts finite events concurrently without blocking.
+// SendDiagnostics 并发接收有限诊断事件，且不得阻塞。
+type SendDiagnostics interface {
+	TryLog(logging.Event)
+}
+
 type sendHandler struct {
-	auth    Authenticator
-	sender  Sender
-	timeout time.Duration
+	auth        Authenticator
+	sender      Sender
+	timeout     time.Duration
+	diagnostics SendDiagnostics
 }
 
 // NewSendHandler builds a POST handler. Dependencies must honor the bounded request context.
@@ -105,10 +113,18 @@ type sendHandler struct {
 // The host must configure header, body-read, and write timeouts for network serving.
 // 若对网络提供服务，宿主须配置请求头、请求体读取及响应写入超时。
 func NewSendHandler(auth Authenticator, sender Sender, timeout time.Duration) (http.Handler, error) {
+	return NewSendHandlerWithDiagnostics(auth, sender, timeout, nil)
+}
+
+// NewSendHandlerWithDiagnostics uses the caller-owned recorder for terminal REST decisions.
+// NewSendHandlerWithDiagnostics 使用调用方持有的记录器记录 REST 的最终响应决策。
+// A nil recorder disables emission and does not alter the REST contract.
+// 记录器为空时关闭日志输出，不改变 REST 契约。
+func NewSendHandlerWithDiagnostics(auth Authenticator, sender Sender, timeout time.Duration, recorder SendDiagnostics) (http.Handler, error) {
 	if auth == nil || sender == nil || timeout <= 0 {
 		return nil, ErrUnavailable
 	}
-	return &sendHandler{auth: auth, sender: sender, timeout: timeout}, nil
+	return &sendHandler{auth: auth, sender: sender, timeout: timeout, diagnostics: recorder}, nil
 }
 
 func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -116,54 +132,55 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeJSON(w, http.StatusMethodNotAllowed, publicError{"invalid_request", "no_retry"})
+		h.recordResponse(http.StatusMethodNotAllowed)
 		return
 	}
 	raw, ok := bearer(r.Header.Values("Authorization"))
 	if !ok {
-		writeFailure(w, ErrUnauthenticated)
+		h.writeFailure(w, ErrUnauthenticated)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
 	defer cancel()
 	actor, err := h.auth.Authenticate(ctx, raw)
 	if ctx.Err() != nil {
-		writeFailure(w, ErrUnavailable)
+		h.writeFailure(w, ErrUnavailable)
 		return
 	}
 	if err != nil {
 		if errors.Is(err, ErrUnauthenticated) {
-			writeFailure(w, ErrUnauthenticated)
+			h.writeFailure(w, ErrUnauthenticated)
 		} else {
-			writeFailure(w, ErrUnavailable)
+			h.writeFailure(w, ErrUnavailable)
 		}
 		return
 	}
 	if actor.Tenant.String() == "" || strings.TrimSpace(actor.Subject) == "" {
-		writeFailure(w, ErrUnauthenticated)
+		h.writeFailure(w, ErrUnauthenticated)
 		return
 	}
 
 	key, err := parseRoute(r)
 	if err != nil {
-		writeFailure(w, err)
+		h.writeFailure(w, err)
 		return
 	}
 	if key.Tenant() != actor.Tenant {
-		writeFailure(w, ErrNotFound)
+		h.writeFailure(w, ErrNotFound)
 		return
 	}
 	id, ok := idempotencyKey(r.Header.Values("Idempotency-Key"))
 	if !ok {
-		writeFailure(w, ErrInvalidRequest)
+		h.writeFailure(w, ErrInvalidRequest)
 		return
 	}
 	body, err := readBody(w, r)
 	if err != nil {
-		writeFailure(w, err)
+		h.writeFailure(w, err)
 		return
 	}
 	if ctx.Err() != nil {
-		writeFailure(w, ErrUnavailable)
+		h.writeFailure(w, ErrUnavailable)
 		return
 	}
 	receipt, err := h.sender.SendMessage(ctx, SendCommand{Actor: actor, Channel: key, IdempotencyKey: id, Body: body})
@@ -171,18 +188,45 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// retry with the same logical request and key can recover that receipt.
 	// 隐藏迟到的响应，不撤销可能已提交的接收；调用方随后使用相同逻辑请求和键才可恢复回执。
 	if ctx.Err() != nil {
-		writeFailure(w, ErrUnavailable)
+		h.writeFailure(w, ErrUnavailable)
 		return
 	}
 	if err != nil {
-		writeFailure(w, err)
+		h.writeFailure(w, err)
 		return
 	}
 	if receipt.ID.String() == "" || !receipt.Delivery.Has(message.Accepted) {
-		writeFailure(w, nil)
+		h.writeFailure(w, nil)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, sendResponse{receipt.ID.String(), milestoneNames(receipt.Delivery)})
+	h.recordResponse(http.StatusAccepted)
+}
+
+func (h *sendHandler) writeFailure(w http.ResponseWriter, err error) {
+	h.recordResponse(writeFailure(w, err))
+}
+
+// recordResponse describes the selected reply, not delivery, a successful write, or rollback.
+// recordResponse 描述已选定的响应，不代表送达、写入成功或回滚。
+func (h *sendHandler) recordResponse(status int) {
+	if h.diagnostics == nil {
+		return
+	}
+	event := logging.Event{Module: logging.API, Code: logging.RequestRejected}
+	switch status {
+	case http.StatusAccepted:
+		event.Code = logging.WorkCompleted
+	case http.StatusBadRequest, http.StatusMethodNotAllowed:
+		event.Reason = logging.InvalidInput
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		event.Reason = logging.NotAllowed
+	case http.StatusConflict:
+		event.Reason = logging.Conflict
+	case http.StatusTooManyRequests:
+		event.Reason = logging.BudgetExceeded
+	}
+	h.diagnostics.TryLog(event)
 }
 
 func bearer(values []string) (string, bool) {
@@ -292,7 +336,7 @@ func milestoneNames(delivery message.Delivery) []string {
 	return out
 }
 
-func writeFailure(w http.ResponseWriter, err error) {
+func writeFailure(w http.ResponseWriter, err error) int {
 	code, response := http.StatusInternalServerError, publicError{"internal", "no_retry"}
 	switch {
 	case errors.Is(err, ErrInvalidRequest):
@@ -312,6 +356,7 @@ func writeFailure(w http.ResponseWriter, err error) {
 		code, response = http.StatusServiceUnavailable, publicError{"unavailable", "retry_with_backoff"}
 	}
 	writeJSON(w, code, response)
+	return code
 }
 
 func writeJSON(w http.ResponseWriter, code int, value any) {

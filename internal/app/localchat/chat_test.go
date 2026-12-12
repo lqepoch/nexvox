@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
@@ -359,5 +361,103 @@ func TestLoopbackGuardAndRequiredAuthority(t *testing.T) {
 		if w.Code != http.StatusForbidden {
 			t.Fatalf("nonloopback request bypassed guard: %d", w.Code)
 		}
+	}
+}
+
+type sendDiagnosticLines chan string
+
+func (lines sendDiagnosticLines) Write(p []byte) (int, error) {
+	select {
+	case lines <- string(p):
+		return len(p), nil
+	default:
+		return 0, io.ErrShortWrite
+	}
+}
+
+func TestLoopbackReplayDiagnosticsReportOnlyRESTDecision(t *testing.T) {
+	const credential, key, body = "owned-fixture-credential", "owned-fixture-key", "owned-fixture-body"
+	scope := channelFor(t, "local")
+	cfg := baseConfig(scope.Tenant())
+	cfg.Verify = func(_ context.Context, token string) (Identity, error) {
+		if token != credential {
+			return Identity{}, httpapi.ErrUnauthenticated
+		}
+		return Identity{Actor: send.VerifiedActor{Tenant: scope.Tenant(), Subject: "fixture-actor"}, ExpiresAt: time.Now().Add(time.Minute)}, nil
+	}
+	cfg.Check = func(context.Context, send.VerifiedActor, channel.WorldChannelKey, authorization.Action) error {
+		return nil
+	}
+	lines := make(sendDiagnosticLines, 8)
+	logger, err := logging.New(logging.Config{Level: logging.Full}, lines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pump, err := logging.NewPump(logger, cap(lines))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		defer cancel()
+		if err := pump.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(stop)
+	cfg.Diagnostics = pump
+	chat, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, endpoint := serveLoopback(t, chat)
+	firstCode, first := post(t, client, endpoint, scope, credential, key, body)
+	replayCode, replay := post(t, client, endpoint, scope, credential, key, body)
+	conflictCode, conflict := post(t, client, endpoint, scope, credential, key, body+" changed")
+	if firstCode != http.StatusAccepted || replayCode != http.StatusAccepted ||
+		first.MessageID == "" || replay.MessageID != first.MessageID ||
+		!slices.Equal(first.Milestones, []string{"DELIVERY_MILESTONE_ACCEPTED"}) ||
+		!slices.Equal(replay.Milestones, first.Milestones) ||
+		conflictCode != http.StatusConflict || conflict.Reason != "conflict" {
+		t.Fatal("REST acceptance, replay or conflict changed")
+	}
+	// Fence REST handlers before draining their recorder and counting records.
+	// 先等待 REST 处理器退出，再排空记录器并计数。
+	drain, cancel := context.WithTimeout(t.Context(), budget)
+	defer cancel()
+	if err := chat.Close(drain); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	for i, expected := range []string{"work_completed", "work_completed", "request_rejected"} {
+		select {
+		case line := <-lines:
+			if strings.Contains(line, credential) || strings.Contains(line, key) || strings.Contains(line, body) ||
+				strings.Contains(line, endpoint) || strings.Contains(line, first.MessageID) || strings.Contains(line, "fixture-actor") {
+				t.Fatal("REST diagnostics contain fixture data")
+			}
+			var fields map[string]string
+			want := map[string]string{"component": "api", "event": expected, "severity": "info"}
+			if i == 2 {
+				want["severity"], want["reason"] = "warning", "conflict"
+			}
+			if err := json.Unmarshal([]byte(line), &fields); err != nil {
+				t.Fatal("invalid REST diagnostics")
+			}
+			if _, err := time.Parse(time.RFC3339Nano, fields["time"]); err != nil {
+				t.Fatal("missing diagnostic timestamp")
+			}
+			delete(fields, "time")
+			if !maps.Equal(fields, want) {
+				t.Fatal("REST diagnostic includes non-allowlisted or unexpected fields")
+			}
+		default:
+			t.Fatalf("missing REST diagnostic %d", i+1)
+		}
+	}
+	select {
+	case <-lines:
+		t.Fatal("extra or duplicate diagnostic for the three REST replies")
+	default:
 	}
 }

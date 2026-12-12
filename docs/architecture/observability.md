@@ -22,6 +22,21 @@ The shared logger's atomic `SetLevel` affects future calls using that instance. 
 
 每个进程共享一个原子级别；改动只影响后续调用，不能撤回已准入的日志，也不会跨进程同步。本地命令启动时读取 `NEXVOX_LOG_LEVEL`，未配置默认 Low，无效值拒绝启动且不回显；诊断输出走 stderr，启动握手仍只占 stdout 一行。其他运行入口尚不由此证明已接入。Full 指注册边界的最大覆盖范围，仍受采样、容量及脱敏约束。
 
+The local WebSocket adapter uses the same process-owned queue for one terminal
+connection or subscription policy outcome per callback (Medium and above).
+It does not record request or topic details, raw SDK messages, or per-delivery
+events. It does not turn a policy allow into a claim of connection or delivery.
+
+本地 WebSocket 的连接及订阅准入使用同一个进程队列，从 Medium 起记录每次回调的最终策略结果。日志不包含请求、主题或 SDK 原文，也不将策略允许视为连接或交付已完成。
+
+Local REST send uses the same queue for the selected terminal response at
+Medium and above. A 202 result describes an acceptance response, including an
+idempotent replay, not message delivery or successful socket writing. A rejected
+response does not imply that an already accepted operation was rolled back.
+Authentication and concealed/not-visible failures use the same diagnostic reason.
+
+本地 REST 发送共用同一队列，从 Medium 起记录选定的最终响应。202 表示接收响应（含幂等重放），不是投递或网络写入成功。失败响应不意味着已接收的操作被回滚；身份验证与不可见资源统一使用同一个日志原因。
+
 ## Records and privacy
 
 Emit one structured JSON object per line. Keys and symbolic values are fixed English ASCII; translate explanatory documentation or comments, not emitted records. Use the typed registry (`time`, `component`, `severity`, `event`, and optional `reason`), with a UTC timestamp and a coarse registered reason in place of any raw error. The core bounds each line at 256 bytes including its newline. Never attach arbitrary data/maps, unreviewed dependency log entries, raw errors or stack traces, URLs/query strings/headers, IPs, credentials, tokens/cookies, user/tenant/channel identifiers, cursors, or message bodies. This applies even in Full, for fixture data, and on failure paths.

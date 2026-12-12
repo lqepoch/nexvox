@@ -15,6 +15,7 @@ import (
 
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
 const (
@@ -45,6 +46,16 @@ type AuthorizeSubscribe func(ctx context.Context, subject Subject, key channel.W
 // 绑定函数不得更改身份验证处理器或启动节点。
 type BrokerAttachment func(*upstream.Node) (release func(), err error)
 
+// DiagnosticRecorder accepts typed events without blocking, even when full or off.
+// DiagnosticRecorder 非阻塞地接收类型化事件，即使队列已满或日志关闭。
+// It must be safe for concurrent callbacks.
+// 记录器必须支持并发回调。
+// The process owns the recorder and its lifetime.
+// 记录器及其生命周期由进程管理。
+type DiagnosticRecorder interface {
+	TryLog(logging.Event)
+}
+
 // Config contains trusted policy hooks and optional process-owned broker wiring.
 // Config 包含可信策略回调及可选的进程自主管理的中间件绑定。
 // Nil Subscribe authorization denies all subscriptions; nil AttachBroker uses the in-memory broker.
@@ -53,6 +64,7 @@ type Config struct {
 	Authenticate       Authenticate
 	AuthorizeSubscribe AuthorizeSubscribe
 	AttachBroker       BrokerAttachment
+	Diagnostics        DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
 
 // Adapter owns the Centrifuge node and any attached broker resources.
@@ -100,14 +112,17 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	node.OnConnecting(func(ctx context.Context, event upstream.ConnectEvent) (upstream.ConnectReply, error) {
 		if event.Token == "" {
+			recordAdmission(cfg.Diagnostics, false)
 			return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
 		}
 		verifyCtx, cancel := context.WithTimeout(ctx, policyTimeout)
 		defer cancel()
 		subject, err := cfg.Authenticate(verifyCtx, event.Token)
 		if err != nil || verifyCtx.Err() != nil || !validSubject(subject, time.Now()) {
+			recordAdmission(cfg.Diagnostics, false)
 			return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
 		}
+		recordAdmission(cfg.Diagnostics, true)
 		return upstream.ConnectReply{
 			Context: context.WithValue(ctx, subjectKey{}, subject),
 			Credentials: &upstream.Credentials{
@@ -121,6 +136,7 @@ func New(cfg Config) (*Adapter, error) {
 		client.OnSubscribe(func(event upstream.SubscribeEvent, reply upstream.SubscribeCallback) {
 			key, err := parseWorldTopic(event.Channel)
 			if !verified || cfg.AuthorizeSubscribe == nil || err != nil || key.Tenant().String() != subject.TenantID || !validSubject(subject, time.Now()) {
+				recordAdmission(cfg.Diagnostics, false)
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
 				return
 			}
@@ -128,9 +144,11 @@ func New(cfg Config) (*Adapter, error) {
 			defer cancel()
 			err = cfg.AuthorizeSubscribe(policyCtx, subject, key)
 			if err != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
+				recordAdmission(cfg.Diagnostics, false)
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
 				return
 			}
+			recordAdmission(cfg.Diagnostics, true)
 			reply(upstream.SubscribeReply{}, nil)
 		})
 		client.OnPublish(func(_ upstream.PublishEvent, reply upstream.PublishCallback) {
@@ -154,6 +172,19 @@ func New(cfg Config) (*Adapter, error) {
 			MessageSizeLimit: maxMessageSize,
 		}),
 	}, nil
+}
+
+// recordAdmission reports only the adapter policy result, not native connection or delivery success.
+// recordAdmission 仅报告适配器策略结果，不代表原生连接或消息投递成功。
+func recordAdmission(recorder DiagnosticRecorder, allowed bool) {
+	if recorder == nil {
+		return
+	}
+	event := logging.Event{Module: logging.Realtime, Code: logging.RequestRejected, Reason: logging.NotAllowed}
+	if allowed {
+		event = logging.Event{Module: logging.Realtime, Code: logging.WorkCompleted}
+	}
+	recorder.TryLog(event)
 }
 
 // ServeHTTP handles the WebSocket upgrade with the upstream same-origin check.
