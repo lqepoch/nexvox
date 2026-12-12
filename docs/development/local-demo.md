@@ -189,3 +189,20 @@ This quota covers only the new direct endpoint. The original idempotent
 `/messages` still returns its unchanged accepted-only receipt and does not
 consume the new quota. Where both paths are explicitly in use, this is not
 an aggregate World ingress limit. Trade's separate direct quota is unchanged.
+
+### Optional Guild membership admission
+
+The owner-only fixture can add a `guild` object with the same field shape as
+`alliance`: its own distinct `writerBearer` and `serverId`, positive
+`writerEpoch`, `groupId`, and the account's independently configured
+`characterId`. The player needs `allowSubscribe`. These credentials and
+state do not substitute for Alliance, Trade manager or player authority.
+
+Use the same bounded revision-and-command request on
+`/v1/tenants/{tenantId}/worlds/{worldId}/guild-channels/{channelId}/membership`.
+The fresh-only topic is `v1:gu:<tenant>:<world>:<channel>`. The configured
+group is limited to one world. Membership changes and replay receipts are
+isolated from Alliance even at the same display alias; no legacy Guild
+key is migrated. Removing a member denies fresh subscriptions, not existing
+ones. No Guild publication, history, presence, recovery or production
+identity/storage is enabled.

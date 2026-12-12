@@ -3,7 +3,7 @@
   "info": {
     "title": "NexVox local opt-in channel operations",
     "version": "1.0.0-local",
-    "description": "Owner-provisioned literal-loopback devhost only. Separate from nexvox-v1.json; not generated SDK, production, or publicly supported surface. No history, recovery, presence or Alliance protected publishing."
+    "description": "Owner-provisioned literal-loopback devhost only. Separate from nexvox-v1.json; not generated SDK, production, or publicly supported surface. No history, recovery, presence or Guild or Alliance protected publishing."
   },
   "servers": [
     {
@@ -356,7 +356,75 @@
             "$ref": "#/components/responses/Conflict"
           },
           "503": {
-            "$ref": "#/components/responses/AllianceUnavailable"
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/guild-channels/{channelId}/membership": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalGuildMembership",
+        "description": "Apply a bounded direct game-server Guild membership delta. The verified Guild writer supplies the exact scope, group, and current epoch, not the request and not an Alliance or legacy World grant. An exact current-authority commandId replay returns the original revision, not a new mutation. Removal affects fresh admission only. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalGuildWriter": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MembershipDelta"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed or exact historical current-authority replay; not evidence of current membership or established-socket termination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipReceipt"
+                },
+                "example": {
+                  "membershipRevision": 1
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
           }
         }
       }
@@ -372,12 +440,17 @@
       "LocalTradeManager": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Owner-provisioned Trade manager bearer, independently scoped. Never a player or Alliance writer credential."
+        "description": "Owner-provisioned Trade manager bearer, independently scoped. Never a player, Alliance writer, or Guild writer credential."
       },
       "LocalAllianceWriter": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Owner-provisioned game writer bearer for exact game-server tenant/world/group/epoch. Never a player or Trade manager credential."
+        "description": "Owner-provisioned game writer bearer for exact Alliance tenant/world/group/epoch. Never a player, Trade manager, or Guild writer credential."
+      },
+      "LocalGuildWriter": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Owner-provisioned game writer bearer for exact Guild tenant/world/group/epoch. Never a player, Trade manager, or Alliance writer credential."
       }
     },
     "parameters": {
@@ -880,7 +953,7 @@
           }
         }
       },
-      "AllianceUnavailable": {
+      "MembershipUnavailable": {
         "description": "Readiness, capacity, authority or command outcome unavailable. On ambiguity only repeat the same commandId, scope, expected revisions and changes while still the current authorized writer; do not submit a fresh command to replace it. Host drain can return plain text.",
         "content": {
           "application/json": {

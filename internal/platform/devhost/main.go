@@ -64,6 +64,7 @@ type fixtureJSON struct {
 	AllowSubscribe bool                       `json:"allowSubscribe"`
 	Trade          *tradeFixtureJSON          `json:"trade"`
 	Alliance       *allianceFixtureJSON       `json:"alliance"`
+	Guild          *guildFixtureJSON          `json:"guild"`
 	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
 }
 
@@ -74,6 +75,7 @@ type fixture struct {
 	canSend, canSubscribe bool
 	trade                 *tradeFixture
 	alliance              *allianceFixture
+	guild                 *guildFixture
 	worldDirectQuota      int
 }
 
@@ -151,6 +153,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	optionalGuild, err := loadGuildFixture(parsed, scope)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -161,6 +167,7 @@ func loadFixture(path string) (fixture, error) {
 	return fixture{
 		worldDirectQuota: worldQuota,
 		alliance:         optionalAlliance,
+		guild:            optionalGuild,
 		trade:            optionalTrade,
 		digest:           digest, scope: scope,
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
@@ -249,6 +256,10 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if err != nil {
 		return errRuntime
 	}
+	guildHTTP, err := cfg.configureGuild(&chatSettings, expiresAt)
+	if err != nil {
+		return errRuntime
+	}
 	chat, err := localchat.New(chatSettings)
 	if err != nil {
 		return errRuntime
@@ -290,6 +301,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 			return errRuntime
 		}
 		mux.Handle("POST "+httpapi.WorldBroadcastPath, commandAdmission(&phase, handler))
+	}
+	if guildHTTP != nil {
+		mux.Handle("POST "+httpapi.GuildMembershipPath, commandAdmission(&phase, guildHTTP))
 	}
 	if allianceHTTP != nil {
 		mux.Handle("POST "+httpapi.AllianceMembershipPath, commandAdmission(&phase, allianceHTTP))

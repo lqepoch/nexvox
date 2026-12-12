@@ -60,19 +60,7 @@ func TestActualNexVoxTypedSDKProtocols(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 12*time.Second)
 	defer done()
 	newClient := func(constructor func(string, sdk.Config) *sdk.Client) *sdk.Client {
-		t.Helper()
-		peer := constructor("ws"+strings.TrimPrefix(origin, "http")+socketPath, sdk.Config{
-			Token: player, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, HandshakeTimeout: 2 * time.Second,
-			Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
-		})
-		t.Cleanup(peer.Close)
-		connected := make(chan struct{}, 1)
-		peer.OnConnected(func(sdk.ConnectedEvent) { offerSDKResult(connected, struct{}{}) })
-		if err := peer.Connect(); err != nil {
-			t.Fatal("start official SDK connection")
-		}
-		awaitSDKResult(t, ctx, connected, "connect reply")
-		return peer
+		return connectFormalSDK(t, ctx, origin, player, constructor)
 	}
 	jsonPeer, protobufPeer := newClient(sdk.NewJsonClient), newClient(sdk.NewProtobufClient)
 	probes := [2]<-chan sdk.PublicationEvent{}
@@ -123,6 +111,22 @@ func TestActualNexVoxTypedSDKProtocols(t *testing.T) {
 	freshPeer.Close()
 	http.DefaultClient.CloseIdleConnections()
 	stop()
+}
+
+func connectFormalSDK(t *testing.T, ctx context.Context, origin, player string, constructor func(string, sdk.Config) *sdk.Client) *sdk.Client {
+	t.Helper()
+	peer := constructor("ws"+strings.TrimPrefix(origin, "http")+socketPath, sdk.Config{
+		Token: player, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, HandshakeTimeout: 2 * time.Second,
+		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
+	})
+	t.Cleanup(peer.Close)
+	connected := make(chan struct{}, 1)
+	peer.OnConnected(func(sdk.ConnectedEvent) { offerSDKResult(connected, struct{}{}) })
+	if err := peer.Connect(); err != nil {
+		t.Fatal("start official SDK connection")
+	}
+	awaitSDKResult(t, ctx, connected, "connect reply")
+	return peer
 }
 
 func acceptedSDKSubscribe(t *testing.T, ctx context.Context, peer *sdk.Client, topic string) <-chan sdk.PublicationEvent {
