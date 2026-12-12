@@ -28,6 +28,17 @@ var typedRoutePlans = [...]typedRoutePlan{
 	{channel.KindSystem, "sy", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeSystemSubscribe }, false},
 }
 
+// hasTypedSubscribe checks configured slots, never invokes an authorizer.
+// hasTypedSubscribe 只检查已配置的入口，不调用授权方。
+func hasTypedSubscribe(cfg *Config) bool {
+	for _, plan := range typedRoutePlans {
+		if plan.subscribe != nil && plan.subscribe(cfg) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // TradeTopic encodes only an exact world-scoped Trade route in a disjoint namespace.
 // TradeTopic 仅将确切且限于单个世界的交易路由编码到独立命名空间。
 func TradeTopic(key channel.RoutingKey) (string, error) {

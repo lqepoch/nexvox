@@ -147,9 +147,7 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ProtectedWorld != nil {
 		protected = *cfg.ProtectedWorld
 		if protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
-			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil ||
-			cfg.AuthorizeGuildSubscribe != nil || cfg.AuthorizePartySubscribe != nil || cfg.AuthorizeRaidSubscribe != nil ||
-			cfg.AuthorizeMapSubscribe != nil || cfg.AuthorizeProximitySubscribe != nil || cfg.AuthorizeSystemSubscribe != nil || cfg.AttachBroker != nil {
+			cfg.AuthorizeSubscribe != nil || hasTypedSubscribe(&cfg) || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
 	} else if cfg.Authenticate == nil {

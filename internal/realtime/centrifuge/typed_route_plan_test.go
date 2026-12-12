@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	upstream "github.com/centrifugal/centrifuge"
+	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 )
 
@@ -123,5 +124,59 @@ func TestTypedRoutePlanGoldenAndExactAuthority(t *testing.T) {
 	if err := authorizeStream(ctx, cfg, sub, upstream.SubscribeEvent{Channel: trade, Data: []byte(tradeV2Offer)}); err != marker ||
 		len(observed) != before+1 || observed[before] != channel.KindTrade {
 		t.Fatal("Trade offer bypassed or missed current authority")
+	}
+}
+
+func TestProtectedWorldRejectsEachTypedSubscribeSlot(t *testing.T) {
+	bind := func(context.Context, string) (identity.SessionReference, error) {
+		t.Error("constructor invoked the protected identity binder")
+		return identity.SessionReference{}, errors.New("unexpected bind")
+	}
+	protected := &ProtectedWorldConfig{
+		Bind: bind,
+		Authorize: func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error {
+			t.Error("constructor invoked the protected World authorizer")
+			return errors.New("unexpected authorization")
+		},
+	}
+	hook := func(context.Context, Subject, channel.RoutingKey) error {
+		t.Error("constructor invoked a typed authorizer")
+		return errors.New("unexpected authorization")
+	}
+	cases := []struct {
+		name string
+		set  func(*Config)
+	}{
+		{"trade", func(cfg *Config) { cfg.AuthorizeTradeSubscribe = hook }},
+		{"alliance", func(cfg *Config) { cfg.AuthorizeAllianceSubscribe = hook }},
+		{"guild", func(cfg *Config) { cfg.AuthorizeGuildSubscribe = hook }},
+		{"party", func(cfg *Config) { cfg.AuthorizePartySubscribe = hook }},
+		{"raid", func(cfg *Config) { cfg.AuthorizeRaidSubscribe = hook }},
+		{"map", func(cfg *Config) { cfg.AuthorizeMapSubscribe = hook }},
+		{"proximity", func(cfg *Config) { cfg.AuthorizeProximitySubscribe = hook }},
+		{"system", func(cfg *Config) { cfg.AuthorizeSystemSubscribe = hook }},
+	}
+	if len(cases) != len(typedRoutePlans) {
+		t.Fatal("test must exercise every live typed namespace")
+	}
+	adapter, err := New(Config{ProtectedWorld: protected})
+	if err != nil {
+		t.Fatalf("protected-only configuration rejected: %v", err)
+	}
+	if err := adapter.Shutdown(t.Context()); err != nil {
+		t.Fatalf("protected-only adapter shutdown: %v", err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{ProtectedWorld: protected}
+			tc.set(&cfg)
+			adapter, err := New(cfg)
+			if adapter != nil {
+				_ = adapter.Shutdown(t.Context())
+			}
+			if adapter != nil || err == nil || err.Error() != "centrifuge: protected world authentication requires exclusive configuration" {
+				t.Fatalf("mixed protected and typed configuration was not rejected at startup: %v", err)
+			}
+		})
 	}
 }
