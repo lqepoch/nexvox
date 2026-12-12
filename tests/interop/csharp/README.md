@@ -47,5 +47,13 @@ cannot create the Trade channel, the manager cannot publish, and native
 client publish is denied. The subscribed official C# client must receive a
 publication with matching message ID and marker body after an authorized REST
 broadcast, with one connect attempt. There is no external endpoint
-parameter, external broker or cloud service; the local broker is in-memory. This does not verify Unity,
-Unreal, WebGL, WSS, reconnect, sustained load, or production compatibility.
+parameter, external broker or cloud service; the local broker is in-memory. The optional runner also starts a separate formal native TLS listener for
+a WSS case. Both probes run with a fresh private home and temporary CA
+environment, without changing the machine trust store. Each process checks
+that its effective Linux machine-root view contains only its test root
+and its user root store adds nothing. The negative probe uses an unrelated
+CA, makes no REST call, holds no app credentials, and rejects the WSS
+handshake before app admission. The positive probe uses the correct CA to
+verify the HTTPS receipt and exact native Protobuf WSS publication.
+These cases do not verify Unity, Unreal, WebGL, Windows, reconnect,
+sustained load, or production compatibility.
