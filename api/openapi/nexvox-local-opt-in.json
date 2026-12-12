@@ -1,0 +1,915 @@
+{
+  "openapi": "3.1.2",
+  "info": {
+    "title": "NexVox local opt-in channel operations",
+    "version": "1.0.0-local",
+    "description": "Owner-provisioned literal-loopback devhost only. Separate from nexvox-v1.json; not generated SDK, production, or publicly supported surface. No history, recovery, presence or Alliance protected publishing."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "variables": {
+        "port": {
+          "default": "1",
+          "description": "Replace with the actual port announced by the owned local host."
+        }
+      }
+    }
+  ],
+  "paths": {
+    "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/broadcasts": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalWorldBroadcast",
+        "description": "World Class A direct broadcast; opt-in only. One independent direct quota, no idempotency or republish after an ambiguous result. Does not replace legacy /messages or consume its old semantics; direct quota does not cover that route. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalPlayer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BroadcastRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Broker publication acknowledged within the deadline, not acceptance to durable storage, delivery or read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Published"
+                },
+                "example": {
+                  "message_id": "local-example",
+                  "status": "published"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/BroadcastUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/trade-channels/{channelId}/broadcasts": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalTradeBroadcast",
+        "description": "Trade Class A direct broadcast; opt-in only. One independent direct quota, no idempotency or republish after an ambiguous result. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalPlayer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BroadcastRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Broker publication acknowledged within the deadline, not acceptance to durable storage, delivery or read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Published"
+                },
+                "example": {
+                  "message_id": "local-example",
+                  "status": "published"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/BroadcastUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/trade-channels/{channelId}/create": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalTradeCreate",
+        "description": "Create the exact configured Trade definition at expectedRevision=0; never recycle a known key. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalTradeManager": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefinitionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Trade definition active at committed revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionActive"
+                },
+                "example": {
+                  "revision": 1,
+                  "state": "active"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/DefinitionUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/trade-channels/{channelId}/archive": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalTradeArchive",
+        "description": "Archive the exact active Trade definition at its expected revision; this denies fresh admissions, not established sockets. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalTradeManager": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefinitionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Trade definition archived at committed revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionArchived"
+                },
+                "example": {
+                  "revision": 2,
+                  "state": "archived"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/DefinitionUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/alliance-channels/{channelId}/membership": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalAllianceMembership",
+        "description": "Apply a bounded direct game-server membership delta. Group assignment, current epoch and writer identity come only from verified server authority. An exact current-authority commandId replay returns the original revision, not a new mutation. Membership removal affects fresh subscription only. No query parameters; a present Idempotency-Key header is rejected.",
+        "security": [
+          {
+            "LocalAllianceWriter": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MembershipDelta"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed or exact historical current-authority replay; not evidence of current membership or established-socket termination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipReceipt"
+                },
+                "example": {
+                  "membershipRevision": 1
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/AllianceUnavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "LocalPlayer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Separately verified player bearer; cannot manage definitions or membership."
+      },
+      "LocalTradeManager": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Owner-provisioned Trade manager bearer, independently scoped. Never a player or Alliance writer credential."
+      },
+      "LocalAllianceWriter": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Owner-provisioned game writer bearer for exact game-server tenant/world/group/epoch. Never a player or Trade manager credential."
+      }
+    },
+    "parameters": {
+      "tenantId": {
+        "name": "tenantId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "worldId": {
+        "name": "worldId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "channelId": {
+        "name": "channelId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "schemas": {
+      "BroadcastRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Nonblank. Maximum HTTP JSON body 16384 bytes; escaped JSON body string at most 16128 bytes including its quotes, and final broker payload at most 16384 bytes."
+          }
+        }
+      },
+      "Published": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "message_id",
+          "status"
+        ],
+        "properties": {
+          "message_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "status": {
+            "type": "string",
+            "const": "published"
+          }
+        }
+      },
+      "DefinitionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedRevision"
+        ],
+        "properties": {
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        }
+      },
+      "DefinitionActive": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "state"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "state": {
+            "type": "string",
+            "const": "active"
+          }
+        }
+      },
+      "DefinitionArchived": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "state"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "state": {
+            "type": "string",
+            "const": "archived"
+          }
+        }
+      },
+      "MembershipDelta": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "commandId",
+          "definitionRevision",
+          "expectedMembershipRevision",
+          "changes"
+        ],
+        "properties": {
+          "commandId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "definitionRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "expectedMembershipRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551614
+          },
+          "changes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "description": "Unique character IDs. Ordering does not change the command; a fixture may set a smaller limit.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "characterId",
+                "present"
+              ],
+              "properties": {
+                "characterId": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "present": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      },
+      "MembershipReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "membershipRevision"
+        ],
+        "properties": {
+          "membershipRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        }
+      }
+    },
+    "responses": {
+      "Invalid": {
+        "description": "Missing or invalid fields, malformed body, unsupported query or Idempotency-Key.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "invalid_request"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "no_retry"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Unauthenticated": {
+        "description": "Missing/invalid credential for this role, including a credential for a different role.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "unauthenticated"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "no_retry"
+                }
+              }
+            }
+          }
+        },
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string",
+              "const": "Bearer"
+            }
+          }
+        }
+      },
+      "RejectedHost": {
+        "description": "Literal local host check rejects foreign or forwarded authority before the handler.",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Absent, concealed, or incorrectly scoped route/authority. A disabled feature is not mounted and the local router may return text.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "not_found"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "no_retry"
+                }
+              }
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Internal": {
+        "description": "Unexpected internal failure.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "internal"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "no_retry"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Current authorized writer supplied a conflicting revision, command identity or mutation.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "conflict"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "no_retry"
+                }
+              }
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "The independent direct-publication quota rejected this request before the broker. Retry only when the response gives a hint; Retry-After is rounded up to seconds.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reason",
+                    "retry"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "resource_exhausted"
+                    },
+                    "retry": {
+                      "type": "string",
+                      "const": "retry_with_hint"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reason",
+                    "retry"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "resource_exhausted"
+                    },
+                    "retry": {
+                      "type": "string",
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "headers": {
+          "Retry-After": {
+            "description": "Present with retry_with_hint only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600
+            }
+          }
+        }
+      },
+      "BroadcastUnavailable": {
+        "description": "Readiness or preflight unavailable. publication_unconfirmed/no_retry means the publish may already have happened; do not repeat automatically. Host drain can return plain text.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reason",
+                    "retry"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "unavailable"
+                    },
+                    "retry": {
+                      "type": "string",
+                      "const": "retry_with_backoff"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reason",
+                    "retry"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "publication_unconfirmed"
+                    },
+                    "retry": {
+                      "type": "string",
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "DefinitionUnavailable": {
+        "description": "Readiness, capacity or authority unavailable. definition_unconfirmed/no_retry means the CAS may already have committed; do not retry automatically. Host drain can return plain text.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reason",
+                    "retry"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "unavailable"
+                    },
+                    "retry": {
+                      "type": "string",
+                      "const": "retry_with_backoff"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reason",
+                    "retry"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "const": "definition_unconfirmed"
+                    },
+                    "retry": {
+                      "type": "string",
+                      "const": "no_retry"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AllianceUnavailable": {
+        "description": "Readiness, capacity, authority or command outcome unavailable. On ambiguity only repeat the same commandId, scope, expected revisions and changes while still the current authorized writer; do not submit a fresh command to replace it. Host drain can return plain text.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "unavailable"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "retry_with_backoff"
+                }
+              }
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}
