@@ -274,6 +274,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		return k
 	}
 	public, next := key(tenant, world, "one"), key(tenant, world, "two")
+	recovered := key(tenant, world, "recovered")
 	foreignAlias, otherWorldAlias := key(foreign, world, "one"), key(tenant, otherWorld, "one")
 	cert, localTrust := ownedProtectedTLS(t)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -287,7 +288,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 25 * time.Second, Timeout: time.Second},
 		Authorize: func(_ context.Context, actor identity.ProtectedActor, key channel.WorldChannelKey) error {
 			policyCalls.Add(1)
-			if actor != bound || (key != public && key != next) {
+			if actor != bound || (key != public && key != next && key != recovered) {
 				return identity.ErrUnauthenticated
 			}
 			return nil
@@ -474,11 +475,70 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		wireReads.sealed.Load() != 2 || policyCalls.Load() != 1 || wireReads.invalidRequest.Load() {
 		t.Fatal("late real response was not denied exactly once without discovery fallback")
 	}
+	subscribe(6, recovered, true)
+	retiring, _, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal("dial the protected connection to revoke")
+	}
+	defer retiring.Close()
+	if retiring.SetReadDeadline(time.Now().Add(2*time.Second)) != nil || retiring.SetWriteDeadline(time.Now().Add(2*time.Second)) != nil {
+		t.Fatal("bound retiring connection operations")
+	}
+	sendRetiring := func(cmd *protocol.Command) {
+		t.Helper()
+		body, err := codec.encoder.Encode(cmd)
+		if err != nil || retiring.WriteMessage(codec.kind, body) != nil {
+			t.Fatal("send retiring protected command")
+		}
+	}
+	sendRetiring(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: issued.Token}})
+	kind, frame, err := retiring.ReadMessage()
+	if err != nil || kind != codec.kind {
+		t.Fatal("retiring connection did not receive native CONNECT")
+	}
+	connected, err := codec.decoder(frame).Decode()
+	if err != nil || connected == nil || connected.Id != 1 || connected.Connect == nil || connected.Error != nil {
+		t.Fatal("retiring connection was not admitted before revocation")
+	}
+	route, err := adapter.WorldTopic(next)
+	if err != nil {
+		t.Fatal("encode retiring same-world route")
+	}
 	rotateOnRead.Store(true)
-	subscribe(6, next, false)
-	if !cutover.Load() || reads.Load() != 4 || wireReads.point.Load() != 1 || wireReads.sealed.Load() != 3 ||
-		policyCalls.Load() != 1 || wireReads.invalidRequest.Load() {
-		t.Fatal("fresh same-world subscription did not deny current authority cutover")
+	sendRetiring(&protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: route}})
+	for {
+		kind, frame, err := retiring.ReadMessage()
+		if err != nil {
+			var closeErr *websocket.CloseError
+			if !errors.As(err, &closeErr) || closeErr.Code != int(upstream.DisconnectInvalidToken.Code) {
+				t.Fatal("authoritatively stale connection did not receive terminal invalid-token close")
+			}
+			break
+		}
+		if kind != codec.kind {
+			t.Fatal("unexpected retiring connection frame")
+		}
+		dec := codec.decoder(frame)
+		for {
+			reply, err := dec.Decode()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil || reply == nil || reply.Push == nil || reply.Push.Disconnect == nil ||
+				reply.Push.Disconnect.Code != upstream.DisconnectInvalidToken.Code {
+				t.Fatal("authoritatively stale connection stayed open or returned a nonterminal reply")
+			}
+		}
+	}
+	if !cutover.Load() || reads.Load() != 6 || wireReads.point.Load() != 2 || wireReads.sealed.Load() != 4 ||
+		policyCalls.Load() != 2 || wireReads.invalidRequest.Load() {
+		t.Fatal("fresh same-world subscription did not withdraw the observed stale connection")
+	}
+	// The other same-actor socket remains open; scope denials cannot start revalidation.
+	// 另一个同主体连接保持开启；作用域拒绝不会触发重新校验。
+	subscribe(9, foreignAlias, false)
+	if reads.Load() != 6 {
+		t.Fatal("denied scope reached authority after revocation")
 	}
 	pub, _ := adapter.WorldTopic(public)
 	result := exchange(&protocol.Command{Id: 7, Publish: &protocol.PublishRequest{Channel: pub, Data: []byte(`{"marker":"disabled"}`)}})
@@ -583,7 +643,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		if err := <-waited; err != nil {
 			t.Fatal("shared protected runtime did not drain after sealed revalidation release", err)
 		}
-		if policyCalls.Load() != 1 {
+		if policyCalls.Load() != 2 {
 			t.Fatal("late sealed revalidation reached policy after draining")
 		}
 	} else if err := host.Wait(); err != nil {
