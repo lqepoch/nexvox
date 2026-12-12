@@ -176,7 +176,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, c outbox.Claim, snapshot outb
 
 	settleCtx, cancel := context.WithDeadline(ctx, expiresAt)
 	defer cancel()
-	if err := settleCtx.Err(); err != nil {
+	if !dispatchContextCurrent(settleCtx, time.Now()) {
 		return errors.Join(result, ErrSettle, ctx.Err())
 	}
 	if result != nil {
