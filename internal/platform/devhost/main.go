@@ -77,6 +77,9 @@ type fixtureJSON struct {
 	System         *systemFixtureJSON         `json:"system"`
 	SensitiveTerms jsontext.Value             `json:"sensitiveTerms,omitempty"`
 	LegacyQuota    jsontext.Value             `json:"legacyWorldAcceptance,omitempty"`
+	MaxTextBytes   jsontext.Value             `json:"maxTextBytes,omitempty"`
+
+	AllowWorldHistory bool `json:"allowWorldHistory,omitempty"`
 }
 
 type legacyQuotaFixtureJSON struct {
@@ -89,6 +92,7 @@ type fixture struct {
 	scope                 channel.WorldChannelKey
 	actor                 send.VerifiedActor
 	canSend, canSubscribe bool
+	allowWorldHistory     bool
 	trade                 *tradeFixture
 	alliance              *allianceFixture
 	guild                 *guildFixture
@@ -99,6 +103,7 @@ type fixture struct {
 	worldMute             *worldMuteFixture
 	system                *systemFixture
 	contentFilter         contentFilter
+	maxTextBytes          int
 	legacyAcceptance      *memory.AcceptanceQuota
 }
 
@@ -224,6 +229,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	textByteLimit, err := loadTextByteLimit(parsed.MaxTextBytes)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -246,6 +255,7 @@ func loadFixture(path string) (fixture, error) {
 		legacyAcceptance: acceptanceQuota,
 		system:           system,
 		contentFilter:    content,
+		maxTextBytes:     textByteLimit,
 		worldDirectQuota: worldQuota,
 		worldMute:        optionalWorldMute,
 		alliance:         optionalAlliance,
@@ -258,6 +268,8 @@ func loadFixture(path string) (fixture, error) {
 		digest:           digest, scope: scope,
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
 		canSend: parsed.AllowSend, canSubscribe: parsed.AllowSubscribe,
+
+		allowWorldHistory: parsed.AllowWorldHistory,
 	}, nil
 }
 
@@ -355,6 +367,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		return errRuntime
 	}
 	cfg.configureWorldDirect(&chatSettings)
+	cfg.configureWorldHistory(&chatSettings, expiresAt)
 	allianceHTTP, err := cfg.configureAlliance(&chatSettings, expiresAt)
 	if err != nil {
 		return errRuntime
@@ -398,6 +411,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	address := listener.Addr().String()
 	mux := http.NewServeMux()
 	mux.Handle("POST "+httpapi.SendMessagePath, commandAdmission(&phase, chat.SendHandler()))
+	if handler := chat.WorldHistoryHandler(); handler != nil {
+		mux.Handle("GET "+httpapi.ListMessagesPath, commandAdmission(&phase, handler))
+	}
 	mux.Handle("GET "+socketPath, socketAdmission(&phase, chat.WebSocketHandler()))
 	if cfg.trade != nil {
 		tradeHTTP, err := cfg.newTradeHTTP(chat, expiresAt, chatSettings.Send.Timeout, chatSettings.Diagnostics)

@@ -1,0 +1,60 @@
+package localchat
+
+import (
+	"crypto/rand"
+	"net/http"
+	"time"
+
+	httpapi "github.com/lqepoch/nexvox/internal/api/http"
+	"github.com/lqepoch/nexvox/internal/app/historyroute"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
+	"github.com/lqepoch/nexvox/internal/service/history"
+)
+
+// WorldHistoryConfig explicitly admits one shared route's volatile accepted records.
+// WorldHistoryConfig 明确允许访问一条共享路由的易失接收记录。
+type WorldHistoryConfig struct {
+	Route     channel.WorldChannelKey
+	Authorize history.Authorizer
+}
+
+func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (http.Handler, error) {
+	profile := cfg.WorldHistory
+	if profile == nil {
+		return nil, nil
+	}
+	if !profile.Route.Valid() || profile.Route.Tenant() != cfg.Dispatch.Tenant || profile.Authorize == nil {
+		return nil, ErrConfig
+	}
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return nil, ErrConfig
+	}
+	const defaultPage, maxPage = 20, 32
+	adapters, err := historyroute.New(repo, profile.Authorize, historyroute.Config{
+		SharedRoutes: []channel.WorldChannelKey{profile.Route},
+		History: history.Config{DefaultPageSize: defaultPage, MaxPageSize: maxPage, Timeout: cfg.Send.Timeout,
+			CursorTTL: time.Minute, CursorKey: key[:], Now: cfg.Send.Now},
+		Diagnostics: cfg.Diagnostics,
+	})
+	if err != nil {
+		return nil, ErrConfig
+	}
+	handler, err := httpapi.NewHistoryHandler(verify, adapters.REST(), httpapi.HistoryConfig{
+		DefaultPageSize: defaultPage, MaxPageSize: maxPage, Timeout: cfg.Send.Timeout, OnlyRoute: profile.Route,
+	})
+	if err != nil {
+		return nil, ErrConfig
+	}
+	return handler, nil
+}
+
+// WorldHistoryHandler is present only for explicitly enabled local shared history.
+// WorldHistoryHandler 只在明确启用本地共享历史时存在。
+func (c *Chat) WorldHistoryHandler() http.Handler {
+	if c == nil || c.worldHistory == nil {
+		return nil
+	}
+	return c.localOnly(c.worldHistory, true)
+}

@@ -79,7 +79,7 @@ func (f fixture) configureTrade(cfg *localchat.Config) {
 			if strings.TrimSpace(body) == "" {
 				return trade.ErrDenied
 			}
-			err := f.contentFilter.check(ctx, body)
+			err := f.checkContent(ctx, body)
 			if errors.Is(err, authorization.ErrDenied) {
 				return trade.ErrDenied
 			}

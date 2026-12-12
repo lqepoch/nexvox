@@ -65,7 +65,7 @@ func (f fixture) configureSystem(cfg *localchat.Config) {
 			if strings.TrimSpace(body) == "" {
 				return systemannouncement.ErrDenied
 			}
-			return f.contentFilter.check(ctx, body)
+			return f.checkContent(ctx, body)
 		},
 	}
 }

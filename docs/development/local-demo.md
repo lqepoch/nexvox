@@ -444,3 +444,34 @@ Trade history, recovery, or a shared broker. A first-connection native recovery
 request cannot bypass the offer or recover frames; a valid offer still permits
 only fresh subscription. The existing HTTP publish
 receipt is unchanged and does not imply persistence or peer delivery.
+
+### Optional World acceptance history
+
+Set the owner-only fixture field `"allowWorldHistory": true` to opt the verified
+local player into history for the fixture's exact World route. Neither
+permission to publish nor permission to subscribe implies this grant. The
+formal command exposes GET on the same canonical `/messages` path as legacy
+POST. Requests are reauthorized on every page. Use `pageSize` (default 20,
+maximum 32) and, when returned, the exact opaque `nextPageToken` as
+`pageToken` on the next request with the same page size. The token expires
+after one minute, is bound to the actor and route, and never grants access.
+Responses from mounted history are private and not cached.
+
+The page contains accepted legacy messages, even if not broker-published.
+Direct World and Trade publications and System announcements never enter this
+history. Data and cursors do not survive a process restart. This is not a
+read marker, delivery receipt, replay guarantee or persistent history service.
+
+### Optional UTF-8 message body limit
+
+Set `"maxTextBytes": 512` in the owner-only formal local fixture to lower the
+allowed text body size on legacy `/messages`, direct World, Trade, and ordinary
+System sends. The value is an integer from 1 to 16384; omission preserves the
+existing behavior. This counts the original UTF-8 body bytes, not Unicode
+characters, JSON escapes, the WebSocket envelope, or a send rate. Any existing
+validation, encoded size limit, authorization or rate limit still applies.
+
+An over-limit body is treated as a content-policy rejection, just like the
+existing literal filter (403 on legacy, concealed 404 on direct publication).
+It does not get a receipt, publish a frame, or reserve a legacy idempotency
+key. Rejection diagnostics do not include the message body.

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	appPublication "github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
 
@@ -50,9 +51,34 @@ func (f contentFilter) check(ctx context.Context, body string) error {
 	return ctx.Err()
 }
 
+// loadTextByteLimit leaves the existing limit unchanged unless explicitly narrowed.
+// loadTextByteLimit 仅在显式配置时收紧现有上限。
+func loadTextByteLimit(raw jsontext.Value) (int, error) {
+	if len(raw) == 0 {
+		return 0, nil
+	}
+	var limit int
+	if json.Unmarshal(raw, &limit) != nil || limit < 1 || limit > appPublication.MaxBytes {
+		return 0, errFixture
+	}
+	return limit, nil
+}
+
+// checkContent counts original UTF-8 body bytes, without normalization or diagnostics.
+// checkContent 按原始 UTF-8 正文计字节，不进行归一化或诊断输出。
+func (f fixture) checkContent(ctx context.Context, body string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.maxTextBytes > 0 && len(body) > f.maxTextBytes {
+		return authorization.ErrDenied
+	}
+	return f.contentFilter.check(ctx, body)
+}
+
 func (f fixture) legacyContentCheck() func(context.Context, string) error {
-	if len(f.contentFilter) == 0 {
+	if f.maxTextBytes == 0 && len(f.contentFilter) == 0 {
 		return nil
 	}
-	return f.contentFilter.check
+	return f.checkContent
 }

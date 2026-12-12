@@ -38,7 +38,7 @@ func (f fixture) configureWorldDirect(cfg *localchat.Config) {
 			if strings.TrimSpace(body) == "" {
 				return authorization.ErrDenied
 			}
-			return f.contentFilter.check(ctx, body)
+			return f.checkContent(ctx, body)
 		},
 	}
 }
