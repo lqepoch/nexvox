@@ -18,3 +18,5 @@
 - [Proposed: bounded outbox discovery](ADR-0016-bounded-outbox-discovery.md)
 - [Proposed: session revocation and bounded forced logout](ADR-0017-session-revocation.md)
 - [Proposed: private-message delivery without counterpart disclosure](ADR-0018-private-message-delivery.md)
+- [Shared production application composition](ADR-0019-shared-production-composition.md)
+- [Proposed: durable private-send acceptance and expiry](ADR-0020-private-acceptance-linearization.md)
