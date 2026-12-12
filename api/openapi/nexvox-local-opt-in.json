@@ -870,6 +870,63 @@
         }
       }
     },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/location-assignments": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        }
+      ],
+      "get": {
+        "operationId": "LocalReadOwnLocationAssignments",
+        "description": "Read the authenticated local player's own current Map and Proximity assignments from the same authority snapshot. No query, request body, or Idempotency-Key. A returned destination is not a subscription grant. No caching or conditional response.",
+        "security": [
+          {
+            "LocalPlayer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Own current assignment metadata only; private, no-store.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalCurrentAssignments"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      }
+    },
     "/v1/tenants/{tenantId}/worlds/{worldId}/system-channels/{channelId}/announcements": {
       "parameters": [
         {
@@ -1402,6 +1459,55 @@
             "type": "string",
             "format": "date-time",
             "description": "Exclusive expiry in UTC, using RFC 3339 with optional fractional seconds."
+          }
+        }
+      },
+      "LocalCurrentAssignments": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "map",
+          "proximity"
+        ],
+        "properties": {
+          "map": {
+            "$ref": "#/components/schemas/LocalCurrentAssignment"
+          },
+          "proximity": {
+            "$ref": "#/components/schemas/LocalCurrentAssignment"
+          }
+        }
+      },
+      "LocalCurrentAssignment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "revision",
+          "destinationId"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "disabled",
+              "unassigned",
+              "assigned",
+              "cleared"
+            ],
+            "description": "Disabled and unassigned have revision zero. Assigned and cleared have a positive slot revision."
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "uint64"
+          },
+          "destinationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only assigned exposes a kind-scoped destination ID. No raw broker topic."
           }
         }
       },
