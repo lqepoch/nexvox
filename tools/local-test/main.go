@@ -28,8 +28,11 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 1 && args[0] == "rest-interop" {
 		return restInterop(ctx, stdout)
 	}
+	if len(args) > 0 && args[0] == "browser-node" {
+		return browserNode(ctx, args[1:], stdout)
+	}
 	if len(args) == 0 || args[0] != "dynamodb" {
-		return errors.New("usage: go run ./tools/local-test dynamodb --archive PATH [--valkey-archive PATH], or go run ./tools/local-test rest-interop")
+		return errors.New("usage: go run ./tools/local-test dynamodb --archive PATH [--valkey-archive PATH], or local-test rest-interop, or local-test browser-node --go PATH --node PATH --tsc PATH")
 	}
 	flags := flag.NewFlagSet("local-test dynamodb", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)

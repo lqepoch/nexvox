@@ -41,12 +41,22 @@ References: [Debian Chromium package](https://packages.debian.org/en/stable/chro
 
 ## Owned loopback fixture (no Chromium launch)
 
-On Linux with previously verified Go 1.27.5, Node 24.24.0, TypeScript 5.8.3
-and a warmed Go module cache, run:
+With previously verified Go 1.27.5, Node 24.24.0, TypeScript 5.8.3,
+a warmed Go module cache, and the native Go race-test prerequisites, run
+from the repository root:
 
-```sh
-tests/interop/browser/verify-local.sh /absolute/go /absolute/node /absolute/tsc
+```text
+go run -mod=readonly ./tools/local-test browser-node --go "<absolute Go executable>" --node "<absolute Node executable>" --tsc "<absolute TypeScript compiler script>"
 ```
+
+The native launcher uses private scratch and direct subprocess arguments,
+accepts only the canonical literal loopback readiness reported by its own
+relay, and supplies a scrubbed environment. Native execution was verified
+on Linux only. Windows and macOS runtime behavior is not qualified.
+
+原生启动器通过直接参数启动受控子进程，使用私有临时目录；仅接受自有中继的
+规范字面回环就绪地址，并清理传入子进程的环境。本次仅实测 Linux，
+未验证 Windows 和 macOS 上的运行行为。
 
 This builds the actual `cmd/nexvox-local` and browser SDK, checks relay
 rejections, and runs the checked-in page assertions with a small **Node-only**
