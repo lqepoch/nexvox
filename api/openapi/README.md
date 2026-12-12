@@ -1,7 +1,7 @@
 # NexVox HTTP contracts
 
 - [Existing v1 message contract](nexvox-v1.json): unchanged World message send and its historical acceptance and replay semantics.
-- [Local opt-in channel operations](nexvox-local-opt-in.json): six channel POST operations and owner privacy settings, available in the explicit local devhost only when the corresponding owner-only fixture is configured. Use the listener address the process announces; the spec does not identify a deployed server. These operations are not advertised by the checked-in SDKs or supported in production profiles.
+- [Local opt-in channel operations](nexvox-local-opt-in.json): channel operations, local moderation and owner privacy settings, available in the explicit local devhost only when the corresponding owner-only fixture is configured. Use the listener address the process announces; the spec does not identify a deployed server. These operations are not advertised by the checked-in SDKs or supported in production profiles.
 
 The broadcast responses describe broker acknowledgment only. Neither broadcast accepts an idempotency key or can safely replay an unconfirmed publication. Legacy World `/messages` is separate; its compatibility path is not counted in the World direct quota.
 
@@ -10,3 +10,9 @@ Trade management uses its own scoped service bearer. Alliance and Guild each req
 Go tests in this directory check the documented routes, credential roles and observable wire outcomes. They do not generate or publish clients.
 
 The privacy settings route is separately opt-in. GET exposes only the verified account’s outgoing blocked peer IDs and edge revisions, with no incoming, aggregate, audit or messaging state. POST requires one `Idempotency-Key` plus the exact peer, change and expected revision. After an uncertain result, replay only that same command while still authorized. This contract does not enable the route in a runtime by itself.
+
+Timed World mute requires its own operator bearer and exact scope, with a
+single `Idempotency-Key` header. A successful receipt is historical: replay does
+not restart the timer. Only new sends are checked, on the direct and legacy
+World paths alike. The local contract does not advertise moderation to SDKs or
+turn on the route in any runtime.

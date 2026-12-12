@@ -542,6 +542,73 @@
           }
         }
       }
+    },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/moderation/mute": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "post": {
+        "operationId": "LocalMuteWorldPlayer",
+        "description": "Apply a bounded opt-in timed mute to the configured local player account on one exact World channel. For new send decisions while active it affects both World /broadcasts and legacy /messages, not subscription or already accepted messages. Expiry alone ends the restriction; this is not a clear endpoint. An authorized exact Idempotency-Key replay returns the original historical receipt and does not extend or revive a mute. No query parameters.",
+        "security": [
+          {
+            "LocalWorldMuteOperator": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorldMuteCommandKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorldMuteChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "New or exact replayed local policy receipt; not current state or delivered-message evidence.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldMuteReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorldMuteUnavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -570,6 +637,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Verified local account bearing a current generation and validity for its own tenant. Service-management credentials do not authorize another account’s settings."
+      },
+      "LocalWorldMuteOperator": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Distinct owner-provisioned local operator credential for the exact configured World route and fixture player. Never a player, privacy owner, Trade manager, Alliance writer, or Guild writer credential."
       }
     },
     "parameters": {
@@ -617,6 +689,18 @@
           "maxLength": 128
         },
         "description": "Provide exactly one opaque command key. Reuse it with the exact original owner scope, peer, blocked flag and expected revision when reconciling an uncertain result; never change the intent under that key."
+      },
+      "WorldMuteCommandKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "description": "Provide exactly one command key. For an uncertain result, reconcile only with the same key, target, duration, exact route and expected revision while still authorized."
       }
     },
     "schemas": {
@@ -845,6 +929,55 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 18446744073709551615
+          }
+        }
+      },
+      "WorldMuteChange": {
+        "type": "object",
+        "description": "The UTF-8 application/json request is limited to 1024 bytes.",
+        "additionalProperties": false,
+        "required": [
+          "targetId",
+          "durationSeconds",
+          "expectedRevision"
+        ],
+        "properties": {
+          "targetId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The configured local actor (account subject), not a character or GameLift ID."
+          },
+          "durationSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551614
+          }
+        }
+      },
+      "WorldMuteReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "mutedUntil"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          },
+          "mutedUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Exclusive expiry in UTC, using RFC 3339 with optional fractional seconds."
           }
         }
       }
@@ -1265,6 +1398,36 @@
                   "const": "no_retry"
                 }
               }
+            }
+          }
+        }
+      },
+      "WorldMuteUnavailable": {
+        "description": "The local authority or result is unavailable. It may have committed; reconcile only the same intent and Idempotency-Key while authorized. A draining host may answer plain text.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "unavailable"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "retry_with_backoff"
+                }
+              }
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
             }
           }
         }

@@ -67,6 +67,7 @@ type fixtureJSON struct {
 	Guild          *guildFixtureJSON          `json:"guild"`
 	OwnBlocks      *ownBlocksFixtureJSON      `json:"ownBlocks"`
 	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
+	WorldMute      *worldMuteFixtureJSON      `json:"worldMute"`
 }
 
 type fixture struct {
@@ -79,6 +80,7 @@ type fixture struct {
 	guild                 *guildFixture
 	ownBlocks             *ownBlocksFixture
 	worldDirectQuota      int
+	worldMute             *worldMuteFixture
 }
 
 func input(args []string) (netip.AddrPort, string, error) {
@@ -163,6 +165,10 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	optionalWorldMute, err := loadWorldMuteFixture(parsed)
+	if err != nil {
+		return fixture{}, err
+	}
 	worldQuota := 0
 	if parsed.WorldBroadcast != nil {
 		worldQuota = parsed.WorldBroadcast.Quota
@@ -172,6 +178,7 @@ func loadFixture(path string) (fixture, error) {
 	}
 	return fixture{
 		worldDirectQuota: worldQuota,
+		worldMute:        optionalWorldMute,
 		alliance:         optionalAlliance,
 		guild:            optionalGuild,
 		ownBlocks:        optionalOwnBlocks,
@@ -255,10 +262,14 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	expiresAt := time.Now().Add(30 * time.Minute)
 	chatSettings := chatConfig(cfg, expiresAt)
 	cfg.configureTrade(&chatSettings)
-	cfg.configureWorldDirect(&chatSettings)
 	if diagnostics != nil {
 		chatSettings.Diagnostics = diagnostics
 	}
+	worldMuteHTTP, err := cfg.configureWorldMute(&chatSettings, expiresAt)
+	if err != nil {
+		return errRuntime
+	}
+	cfg.configureWorldDirect(&chatSettings)
 	allianceHTTP, err := cfg.configureAlliance(&chatSettings, expiresAt)
 	if err != nil {
 		return errRuntime
@@ -319,6 +330,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if guildHTTP != nil {
 		mux.Handle("POST "+httpapi.GuildMembershipPath, commandAdmission(&phase, guildHTTP))
+	}
+	if worldMuteHTTP != nil {
+		mux.Handle("POST "+httpapi.WorldMutePath, commandAdmission(&phase, worldMuteHTTP))
 	}
 	if allianceHTTP != nil {
 		mux.Handle("POST "+httpapi.AllianceMembershipPath, commandAdmission(&phase, allianceHTTP))
