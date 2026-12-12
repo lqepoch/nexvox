@@ -147,7 +147,7 @@ type Repository struct {
 	cfg                   Config
 	lastNow               time.Time
 	quotaSeen, quotaStart time.Time
-	quotaUsed             int
+	quotaUsed, quotaBytes int
 	byID                  map[recordKey]*record
 	byRequest             map[idemKey]*record
 	// History may retain a prefix of each slice after unlocking. Append only;
@@ -217,7 +217,7 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 	if ordered && owner.lastOrdinal == ^uint64(0) {
 		return AppendResult{}, ErrFull
 	}
-	if err := r.chargeAcceptance(ctx, route, actor); err != nil {
+	if err := r.chargeAcceptance(ctx, route, actor, len(envelope.Body())); err != nil {
 		return AppendResult{}, err
 	}
 	rec := &record{entry: Entry{Route: route, Envelope: envelope, State: Pending}, digest: digest, author: actor}
