@@ -43,7 +43,7 @@ func validateTradeHistory(cfg Config) error {
 
 type tradeHistoryReader func(string, upstream.HistoryFilter) (upstream.HistoryResult, error)
 
-func readTradeHistory(ctx context.Context, cfg TradeHistoryConfig, subject Subject, event upstream.HistoryEvent, read tradeHistoryReader) (upstream.HistoryReply, error) {
+func readTradeHistory(ctx context.Context, cfg TradeHistoryConfig, subject Subject, event upstream.HistoryEvent, budget *operationBucket, read tradeHistoryReader) (upstream.HistoryReply, error) {
 	key, err := parseTypedTopic(event.Channel)
 	if err != nil || key != cfg.Route || key.Scope().Tenant().String() != subject.TenantID ||
 		event.Filter.Since != nil || event.Filter.Reverse || event.Filter.Limit < 0 || event.Filter.Limit > cfg.Size ||
@@ -53,6 +53,15 @@ func readTradeHistory(ctx context.Context, cfg TradeHistoryConfig, subject Subje
 	recheck, err := cfg.Authorize(ctx, subject, key)
 	if err != nil || recheck == nil || !tradeHistoryCurrent(ctx, subject) {
 		return upstream.HistoryReply{}, upstream.ErrorPermissionDenied
+	}
+	if budget != nil {
+		allowed := budget.take(time.Now)
+		if !tradeHistoryCurrent(ctx, subject) {
+			return upstream.HistoryReply{}, upstream.ErrorPermissionDenied
+		}
+		if !allowed {
+			return upstream.HistoryReply{}, upstream.ErrorTooManyRequests
+		}
 	}
 	result, err := read(event.Channel, event.Filter)
 	valid := err == nil && len(result.Publications) <= event.Filter.Limit

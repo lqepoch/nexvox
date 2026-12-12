@@ -52,7 +52,7 @@ func TestTradeHistoryRechecksExactPermitAfterOwnedRead(t *testing.T) {
 					return nil
 				}, nil
 			}}
-			reply, err := readTradeHistory(ctx, cfg, actor, upstream.HistoryEvent{Channel: tc.topic, Filter: tc.filter}, func(topic string, filter upstream.HistoryFilter) (upstream.HistoryResult, error) {
+			reply, err := readTradeHistory(ctx, cfg, actor, upstream.HistoryEvent{Channel: tc.topic, Filter: tc.filter}, nil, func(topic string, filter upstream.HistoryFilter) (upstream.HistoryResult, error) {
 				if topic != tc.topic || filter != tc.filter || checks != 1 {
 					t.Fatal("unapproved or changed history query reached ownership")
 				}
@@ -95,5 +95,44 @@ func TestTradeHistoryAgeBoundDuringAnActiveStream(t *testing.T) {
 	}
 	if _, ok := filterTradeHistoryAge(upstream.HistoryResult{Publications: []*upstream.Publication{{Time: now.Add(time.Millisecond).UnixMilli()}}}, now, time.Second); ok {
 		t.Fatal("future memory-broker timestamp accepted")
+	}
+}
+
+func TestTradeHistoryOperationBudgetStaysAfterAuthorityAndBeforeProvider(t *testing.T) {
+	key, err := parseTypedTopic(tradeFixtureTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := Subject{TenantID: "team-a", UserID: "one-account", ExpiresAt: time.Now().Add(time.Minute)}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	bucket := &operationBucket{limit: OperationLimit{Rate: 1, Interval: time.Minute}}
+	var reads, checks int
+	authorized := false
+	cfg := TradeHistoryConfig{Route: key, Size: 1, TTL: time.Minute, Authorize: func(context.Context, Subject, channel.RoutingKey) (func(context.Context) error, error) {
+		checks++
+		if !authorized {
+			return nil, upstream.ErrorPermissionDenied
+		}
+		return func(context.Context) error { return nil }, nil
+	}}
+	event := upstream.HistoryEvent{Channel: tradeFixtureTopic, Filter: upstream.HistoryFilter{Limit: 1}}
+	reader := func(string, upstream.HistoryFilter) (upstream.HistoryResult, error) {
+		reads++
+		return upstream.HistoryResult{}, nil
+	}
+	if got, err := readTradeHistory(ctx, cfg, subject, event, bucket, reader); err != upstream.ErrorPermissionDenied || got.Result != nil || reads != 0 {
+		t.Fatal("policy denial was masked or reached provider")
+	}
+	authorized = true
+	if got, err := readTradeHistory(ctx, cfg, subject, event, bucket, reader); err != nil || got.Result == nil || reads != 1 {
+		t.Fatal("initial denial consumed the authorized token or left a fallback result")
+	}
+	if got, err := readTradeHistory(ctx, cfg, subject, event, bucket, reader); err != upstream.ErrorTooManyRequests || got.Result != nil || reads != 1 || checks != 3 {
+		t.Fatal("exhausted authorized read did not stop before provider")
+	}
+	authorized = false
+	if got, err := readTradeHistory(ctx, cfg, subject, event, bucket, reader); err != upstream.ErrorPermissionDenied || got.Result != nil || reads != 1 || checks != 4 {
+		t.Fatal("exhausted bucket overrode the authoritative concealed denial")
 	}
 }

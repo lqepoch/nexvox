@@ -582,3 +582,26 @@ choose whether to display a correction by exact message ID. Original receipts,
 bookmarks, and previously published frames are unchanged. There is no edit
 broadcast, recall, moderation edit, erasure, or durability; restarting the
 local host discards the overlay.
+
+### Optional native operation budgets / 可选原生操作配额
+
+For an owned local fixture, optionally configure
+`"realtimeOperationBudget": {"subscribe":{"rate":16,"intervalMs":1000},
+"tradeHistory":{"rate":4,"intervalMs":1000}}`. Each key is optional, but at
+least one must be selected. Rate is 1–128 and interval is 100–60000 whole
+milliseconds. An enabled Trade History bucket requires the existing exact
+Trade short-history option; it does not enable history itself.
+
+The per-connection buckets start full and refill continuously at rate per
+interval. Only an otherwise authorized native callback consumes a token,
+before subscription registration or a provider history read. An exhausted
+bucket returns native temporary code `111`; existing subscriptions stay
+open. The limit does not protect authentication or authorization callbacks.
+No grant, retained recovery, default behavior, protected session behavior,
+or HTTP send quota changes. Not a total-command, global, namespace, user,
+or deployed ingress limit.
+
+可在属主专用本地夹具中显式配置订阅与交易历史两个独立额度；仅在既有授权
+通过后、注册订阅或读取历史前计数。令牌按配置连续补充，超出返回原生临时错误
+`111`，不主动关闭现有连接。此配置不启用历史、恢复或任何授权，不限制鉴权
+本身或 HTTP 发送，也不是全命令、全局、命名空间、逐用户或部署入口限流。
