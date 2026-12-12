@@ -67,6 +67,7 @@ type Repository struct {
 	table       string
 	layout      OutboxLayout
 	diagnostics *logging.Pump
+	legacyFence *legacyWriteFence
 }
 
 // Receipt is the confirmed original message for a logical write request.
@@ -92,10 +93,11 @@ func NewRepositoryWithLayout(client Client, table string, layout OutboxLayout) (
 	return &Repository{client: client, table: table, layout: layout}, nil
 }
 
-// Append commits three conditional puts. If the write may have succeeded, it
+// Append commits three conditional puts and optionally checks the writer epoch.
+// If the write may have succeeded, it
 // reads the authoritative receipt with strong consistency. An absent receipt
 // cannot disprove an ambiguous write still in flight.
-// Append 提交三个条件写入。如写入可能成功，则强一致读取权威回执。
+// Append 提交三个条件写入，可选校验写入代次。如写入可能成功，则强一致读取权威回执。
 // 没有读到回执，并不证明尚在途中的写入一定失败。
 func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
 	receipt, err := r.append(ctx, route, actor, idempotencyKey, envelope)
@@ -108,7 +110,7 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
 	body := envelope.Body()
 	accepted, err := envelope.AcceptedAt().MarshalText()
-	if err != nil || !route.Valid() || !validID(actor) || !validID(idempotencyKey) ||
+	if err != nil || !route.Valid() || (r.legacyFence != nil && route != r.legacyFence.route) || !validID(actor) || !validID(idempotencyKey) ||
 		envelope.ID().String() == "" || envelope.AcceptedAt().IsZero() || len(body) > maxBodyBytes || !utf8.ValidString(body) {
 		return Receipt{}, ErrInvalid
 	}
@@ -134,9 +136,16 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	receipt["intent"] = str(intent)
 	receipt["body_hash"] = str(hash(body))
 
+	items := []types.TransactWriteItem{r.put(msg), r.put(outbox), r.put(receipt)}
+	if r.legacyFence != nil {
+		// Version the SDK request, not its logical receipt key or intent.
+		// 对 SDK 请求分版本，不更改逻辑回执键或意图。
+		items = append([]types.TransactWriteItem{r.legacyFence.condition(r.table)}, items...)
+		token = r.legacyFence.writeToken(token)
+	}
 	_, writeErr := r.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		ClientRequestToken: &token,
-		TransactItems:      []types.TransactWriteItem{r.put(msg), r.put(outbox), r.put(receipt)},
+		TransactItems:      items,
 	}, singleAttempt)
 	if writeErr == nil {
 		return Receipt{Route: route, Envelope: envelope}, nil
@@ -158,6 +167,9 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	if len(out.Item) != 0 {
 		return replay(out.Item, route, receiptPK, intent, body)
 	}
+	// A conditional cancellation without a receipt (fence or item
+	// collision) retains the existing sanitized conflict classification.
+	// 缺少回执的条件拒绝（栅栏或条目冲突）仍使用现有脱敏冲突分类。
 	return Receipt{}, classify(writeErr)
 }
 
