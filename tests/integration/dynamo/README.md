@@ -46,3 +46,27 @@ no partial replay writes, exact receipt/message preservation, and terminal marke
 removal. This is a fixed small emulator contract test, not a workload benchmark.
 It does not execute a worker, publish to a broker, authorize a caller, or grant
 any runtime/hosted capabilities.
+
+## Opt-in DynamoDB Local → Valkey → cross-node WebSocket
+
+Set both official archive paths to run the two owned local services together:
+
+```sh
+NEXVOX_DYNAMO_LOCAL_ARCHIVE=/absolute/path/to/dynamodb-local.tar.gz \
+NEXVOX_DYNAMO_VALKEY_ARCHIVE=/absolute/path/to/valkey-9.2.2-jammy-x86_64.tar.gz \
+  tests/integration/dynamo/verify.sh
+```
+
+The optional launcher checks the same Valkey 9.2.2 archive digest pinned in
+[the realtime load fixture](../../../tools/realtime-load/testdata/valkey-9.2.2-jammy-x86_64.tar.gz.sha256)
+and extracts only the server into its private workspace. The test binds the
+two app nodes and Valkey to IPv4 loopback, uses one subscribed socket on the
+receiving node and an in-memory DynamoDB Local table. It exercises the explicit
+known-key **unscheduled** V2 outbox adapter: atomic accept, independently
+confirmed lease, exact immutable body hydration, Valkey fanout with the same
+message ID/body/acceptance time over WebSocket, then fenced acknowledgement.
+It also discards a successful real Local claim response at the fixture port
+and verifies no body read, broker call, retry or settlement is authorized.
+This is fixture behavior, not activation of durable dispatch or scheduled
+discovery, and not an application delivery/read receipt or a cross-system
+transaction. No hosted AWS, load, production capacity or exactly-once claims.
