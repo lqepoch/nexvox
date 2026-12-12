@@ -7,6 +7,7 @@ on:
       - 'deploy/terraform/modules/message-store/**'
       - 'deploy/terraform/modules/identity-store/**'
       - 'deploy/terraform/modules/identity-table-shape/**'
+      - 'deploy/terraform/stacks/standalone-dynamodb/**'
   push:
     branches: [main]
     paths:
@@ -14,6 +15,7 @@ on:
       - 'deploy/terraform/modules/message-store/**'
       - 'deploy/terraform/modules/identity-store/**'
       - 'deploy/terraform/modules/identity-table-shape/**'
+      - 'deploy/terraform/stacks/standalone-dynamodb/**'
 
 permissions:
   contents: read
@@ -69,16 +71,17 @@ jobs:
           tools="$RUNNER_TEMP/nexvox-terraform-tools"
           work="$(mktemp -d "$RUNNER_TEMP/nexvox-dynamo-check.XXXXXXXX")"
           trap 'rm -rf -- "$work"' EXIT
-          mkdir -p "$work/home" "$work/tmp" "$work/modules"
+          mkdir -p "$work/home" "$work/tmp" "$work/modules" "$work/stacks"
           source_modules="$GITHUB_WORKSPACE/deploy/terraform/modules"
           cp -R -- "$source_modules/message-store" "$source_modules/identity-store" \
             "$source_modules/identity-table-shape" "$work/modules/"
+          cp -R -- "$GITHUB_WORKSPACE/deploy/terraform/stacks/standalone-dynamodb" "$work/stacks/"
 
           # The provider's local Unix socket still works in an isolated network namespace.
           # 独立网络命名空间不影响提供程序通过本地 Unix 套接字通信。
           # Drop privilege and the runner environment before invoking repository-controlled tests.
           # 运行仓库内测试前降权，并清除继承的运行器环境。
-          terraform_offline() {
+          run_offline() {
             local data_dir="$1"
             shift
             sudo -n /usr/bin/unshare --net -- \
@@ -86,7 +89,13 @@ jobs:
               /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
                 CHECKPOINT_DISABLE=1 TF_IN_AUTOMATION=1 AWS_EC2_METADATA_DISABLED=true \
                 TF_CLI_CONFIG_FILE="$tools/offline.tfrc" TF_DATA_DIR="$data_dir" \
-                "$tools/terraform" "$@"
+                "$@"
+          }
+
+          terraform_offline() {
+            local data_dir="$1"
+            shift
+            run_offline "$data_dir" "$tools/terraform" "$@"
           }
 
           verify_provider_module() {
@@ -108,3 +117,10 @@ jobs:
           terraform_offline "$work/identity-shape-data" -chdir="$shape" init -backend=false -input=false -no-color
           terraform_offline "$work/identity-shape-data" -chdir="$shape" validate -no-color
           terraform_offline "$work/identity-shape-data" -chdir="$shape" test -no-color
+
+          stack="$work/stacks/standalone-dynamodb"
+          run_offline "$work/dynamo-stack-data" /usr/bin/python3 -B "$stack/tests/verify_structure.py"
+          terraform_offline "$work/dynamo-stack-data" -chdir="$stack" fmt -check -recursive
+          terraform_offline "$work/dynamo-stack-data" -chdir="$stack" init -backend=false -input=false -no-color
+          terraform_offline "$work/dynamo-stack-data" -chdir="$stack" validate -no-color
+          terraform_offline "$work/dynamo-stack-data" -chdir="$stack" test -no-color

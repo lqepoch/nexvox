@@ -1,0 +1,28 @@
+{
+  "locals": {
+    "names": {
+      "messages": "${var.target.message_table}",
+      "directory": "${var.target.directory_table}",
+      "authority": "${var.target.authority_table}"
+    },
+    "tables": {
+      "messages": {
+        "name": "${module.message_store.table_name}",
+        "arn": "${module.message_store.table_arn}",
+        "region": "${module.message_store.table_region}"
+      },
+      "directory": "${module.identity_store.tables.directory}",
+      "authority": "${module.identity_store.tables.authority}"
+    }
+  },
+  "output": {
+    "tables": {
+      "description": "Observed resources for this greenfield datastore. Success does not attest workload IAM or application readiness.",
+      "value": "${local.tables}",
+      "precondition": {
+        "condition": "${alltrue([for purpose, table in local.tables : table.name == local.names[purpose] && table.region == var.target.region && table.arn == format(\"arn:aws:dynamodb:%s:%s:table/%s\", var.target.region, var.target.account, local.names[purpose])])}",
+        "error_message": "Observed table names, ARNs and Regions do not match the approved greenfield tuple."
+      }
+    }
+  }
+}

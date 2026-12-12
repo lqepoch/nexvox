@@ -1,0 +1,41 @@
+{
+  "terraform": {
+    "required_version": ">= 1.10.0, < 2.0.0",
+    "required_providers": {
+      "aws": {
+        "source": "hashicorp/aws",
+        "version": "6.75.0"
+      }
+    }
+  },
+  "provider": {
+    "aws": {
+      "alias": "deployment",
+      "region": "${var.target.region}",
+      "allowed_account_ids": [
+        "${var.target.account}"
+      ]
+    }
+  },
+  "module": {
+    "message_store": {
+      "source": "../../modules/message-store",
+      "providers": {
+        "aws.message_store": "aws.deployment"
+      },
+      "region": "${var.target.region}",
+      "table_name": "${var.target.message_table}",
+      "writer_tenant_id": "${var.writer_tenant_id}",
+      "max_read_request_units": "${var.message_limits.max_read_request_units}",
+      "max_write_request_units": "${var.message_limits.max_write_request_units}"
+    },
+    "identity_store": {
+      "source": "../../modules/identity-store",
+      "providers": {
+        "aws.identity_store": "aws.deployment"
+      },
+      "target": "${var.target}",
+      "limits": "${var.identity_limits}"
+    }
+  }
+}

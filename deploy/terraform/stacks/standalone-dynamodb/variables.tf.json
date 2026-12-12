@@ -1,0 +1,28 @@
+{
+  "variable": {
+    "target": {
+      "description": "Independently approved commercial AWS account, Region and three distinct literal names; greenfield only.",
+      "type": "object({ partition = string, region = string, account = string, directory_table = string, authority_table = string, message_table = string })",
+      "nullable": false,
+      "validation": {
+        "condition": "${try(var.target.partition == \"aws\" && length(var.target.region) <= 64 && can(regex(\"^[a-z]{2}-[a-z0-9]+-[1-9][0-9]?$\", var.target.region)) && !startswith(var.target.region, \"cn-\") && can(regex(\"^[0-9]{12}$\", var.target.account)) && alltrue([for name in [var.target.directory_table, var.target.authority_table, var.target.message_table] : can(regex(\"^[A-Za-z0-9_.-]{3,255}$\", name))]) && length(distinct([var.target.directory_table, var.target.authority_table, var.target.message_table])) == 3, false)}",
+        "error_message": "Set one independently approved commercial AWS account and Region with three distinct literal DynamoDB table names."
+      }
+    },
+    "writer_tenant_id": {
+      "description": "Approved writer tenant for the existing message-store child policy contract. No policy is attached.",
+      "type": "string",
+      "nullable": false
+    },
+    "message_limits": {
+      "description": "Explicit message table throughput ceilings.",
+      "type": "object({ max_read_request_units = number, max_write_request_units = number })",
+      "nullable": false
+    },
+    "identity_limits": {
+      "description": "Independent approved throughput ceilings and PITR retention for the directory and authority.",
+      "type": "object({ directory = object({ max_read_request_units = number, max_write_request_units = number, recovery_period_days = number }), authority = object({ max_read_request_units = number, max_write_request_units = number, recovery_period_days = number }) })",
+      "nullable": false
+    }
+  }
+}
