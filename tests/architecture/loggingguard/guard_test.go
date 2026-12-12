@@ -1,0 +1,170 @@
+// Package loggingguard checks direct diagnostic bypasses in runtime Go source.
+// loggingguard 包检查 Go 运行时代码直接绕过诊断管线的情况。
+package loggingguard
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// TestRuntimeUsesDiagnosticBoundary guards obvious source-level bypasses, not
+// arbitrary writer dataflow or third-party logging behavior.
+// TestRuntimeUsesDiagnosticBoundary 约束显而易见的源码绕过，不分析任意写入器
+// 的数据流，也不判断第三方日志行为。
+func TestRuntimeUsesDiagnosticBoundary(t *testing.T) {
+	root := filepath.Join("..", "..", "..")
+	for _, dir := range []string{"cmd/nexvox-local", "internal"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			problems, err := checkSource(filepath.ToSlash(rel), src)
+			for _, problem := range problems {
+				t.Error(problem)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func checkSource(path string, source []byte) ([]string, error) {
+	set := token.NewFileSet()
+	file, err := parser.ParseFile(set, path, source, 0)
+	if err != nil {
+		return nil, err
+	}
+	var bad []string
+	report := func(pos token.Pos, what string) {
+		bad = append(bad, fmt.Sprintf("%s: direct diagnostic bypass: %s", set.Position(pos), what))
+	}
+	imports := make(map[string]string)
+	for _, spec := range file.Imports {
+		pkg, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return nil, err
+		}
+		name := pkg[strings.LastIndexByte(pkg, '/')+1:]
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		switch pkg {
+		case "fmt", "os", "log", "log/slog":
+			if name == "." || name == "_" && (pkg == "log" || pkg == "log/slog") {
+				report(spec.Pos(), pkg+" import without a usable qualifier")
+			}
+		}
+		imports[name] = pkg
+	}
+	sel := func(expr ast.Expr, pkg, name string) bool {
+		s, ok := expr.(*ast.SelectorExpr)
+		if !ok || s.Sel.Name != name {
+			return false
+		}
+		id, ok := s.X.(*ast.Ident)
+		return ok && id.Obj == nil && imports[id.Name] == pkg
+	}
+	exempt := make(map[ast.Node]bool)
+	for _, decl := range file.Decls {
+		f, ok := decl.(*ast.FuncDecl)
+		if !ok || f.Recv != nil || f.Body == nil {
+			continue
+		}
+		ast.Inspect(f.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.CallExpr:
+				if path == "cmd/nexvox-local/main.go" && f.Name.Name == "main" &&
+					isName(n.Fun, "runCommand") && len(n.Args) == 5 &&
+					sel(n.Args[2], "os", "Stdout") && sel(n.Args[3], "os", "Stderr") && sel(n.Args[4], "os", "LookupEnv") {
+					exempt[n.Args[2]], exempt[n.Args[3]] = true, true
+				}
+				if len(n.Args) == 2 && sel(n.Fun, "fmt", "Fprintln") {
+					switch {
+					case path == "cmd/nexvox-local/main.go" && f.Name.Name == "run" && isName(n.Args[0], "output"):
+						if add, ok := n.Args[1].(*ast.BinaryExpr); ok && add.Op == token.ADD &&
+							isLiteral(add.X, token.STRING, `"http://"`) && isName(add.Y, "address") {
+							exempt[n.Fun] = true
+						}
+					case path == "cmd/nexvox-local/diagnostics.go" && f.Name.Name == "runCommand" && isName(n.Args[0], "stderr"):
+						switch {
+						case isName(n.Args[1], "errDiagnostics"), isName(n.Args[1], "errUsage"),
+							isName(n.Args[1], "errBind"), isName(n.Args[1], "errFixture"), isName(n.Args[1], "errRuntime"),
+							sel(n.Args[1], "github.com/lqepoch/nexvox/internal/observability/logging", "ErrLevel"):
+							exempt[n.Fun] = true
+						}
+					}
+				}
+			case *ast.CompositeLit:
+				if path != "cmd/nexvox-local/main.go" || f.Name.Name != "run" || !sel(n.Type, "net/http", "Server") {
+					break
+				}
+				for _, elt := range n.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok || !isName(kv.Key, "ErrorLog") {
+						continue
+					}
+					c, ok := kv.Value.(*ast.CallExpr)
+					if ok && len(c.Args) == 3 && sel(c.Fun, "log", "New") && sel(c.Args[0], "io", "Discard") &&
+						isLiteral(c.Args[1], token.STRING, `""`) && isLiteral(c.Args[2], token.INT, "0") {
+						exempt[c.Fun] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if exempt[n] {
+			return true
+		}
+		switch n := n.(type) {
+		case *ast.SelectorExpr:
+			id, ok := n.X.(*ast.Ident)
+			if !ok || id.Obj != nil {
+				break
+			}
+			pkg, name := imports[id.Name], n.Sel.Name
+			switch {
+			case pkg == "log", pkg == "log/slog",
+				pkg == "os" && (name == "Stdout" || name == "Stderr"),
+				pkg == "fmt" && strings.HasPrefix(name, "Print"),
+				pkg == "fmt" && strings.HasPrefix(name, "Fprint") && strings.HasPrefix(path, "cmd/nexvox-local/"):
+				report(n.Pos(), pkg+"."+name)
+			}
+		case *ast.CallExpr:
+			if id, ok := n.Fun.(*ast.Ident); ok && id.Obj == nil && (id.Name == "print" || id.Name == "println") {
+				report(id.Pos(), id.Name)
+			}
+		}
+		return true
+	})
+	return bad, nil
+}
+
+func isName(expr ast.Expr, name string) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == name
+}
+
+func isLiteral(expr ast.Expr, kind token.Token, value string) bool {
+	lit, ok := expr.(*ast.BasicLit)
+	return ok && lit.Kind == kind && lit.Value == value
+}
