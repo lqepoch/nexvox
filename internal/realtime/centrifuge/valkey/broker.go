@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/centrifugal/centrifuge"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
 // Mode is the configured Valkey topology.
@@ -45,6 +46,9 @@ type Config struct {
 	IOTimeout             time.Duration
 	PresenceTTL           time.Duration
 	AuthCredentials       func(centrifuge.RedisAuthCredentialsContext) (centrifuge.RedisAuthCredentials, error)
+	// Diagnostics is a borrowed pump for shard initialization failure only.
+	// Diagnostics 是应用注入的日志队列，仅记录分片初始化失败。
+	Diagnostics *logging.Pump
 }
 
 // Attach sets the broker, controller and presence manager before the node is started.
@@ -64,6 +68,10 @@ func Attach(node *centrifuge.Node, cfg Config) (func(), error) {
 	if err != nil {
 		// Upstream dial errors can embed credentials from authentication callbacks.
 		// 上游连接错误可能包含身份验证回调提供的凭证。
+		// This says only that initialization failed, not that an existing
+		// broker became unavailable. Success is not a health observation.
+		// 这里只表示初始化失败，不表示现有中间件中断；成功也不代表健康。
+		cfg.Diagnostics.TryLog(logging.Event{Module: logging.Broker, Code: logging.DependencyUnavailable, Reason: logging.DependencyFailed})
 		return nil, errConnect
 	}
 	if got := shard.Mode(); (cfg.Mode == Standalone && got != centrifuge.RedisShardModeStandalone) ||

@@ -79,10 +79,13 @@ data.
 
 ## Opt-in composition and adapter evidence
 
+See the [diagnostic coverage matrix](diagnostic-coverage.md) for event floors, owners, evidence and remaining gaps.
+
 - **Session revocation:** The application owner may record one High-level state signal after this call confirms its own generation advance. Reading a newer generation after a lost response does not prove ownership. A confirmed advance does not imply local socket closure or cluster-wide completion. Verified against a local authority fixture without provider activation.
 - **Membership:** The application composer may report one timely confirmed update result, not a durability guarantee. Denied, stale, canceled and uncertain updates stay silent; no identities, revisions or membership details are emitted. Verified on real JSON and Protobuf loopback with a fixture authority, not a mounted production membership API.
 - **History:** REST and gRPC use one application outcome after transport admission, not two transport-level records. Concealed and denied history share the same reason. A foreign request rejected before composition emits no history application event. Verified on real local REST/gRPC with an owned policy fixture, not a mounted production history endpoint.
 - **DynamoDB:** The append adapter reports a confirmed receipt (including an exact replay) or a definitive conflict. Uncertain, corrupt and deferred results are not evidence of failure or success and are not labeled as either. Verified with the pinned DynamoDB Local emulator; this does not enable AWS traffic or SDK logging.
+- **Valkey:** The opt-in shard initializer can report a fixed Low-level initialization failure after the native constructor returns an error. Success does not prove ongoing health. Verified against pinned Valkey 9.2.2 on protected loopback, with no credentials or endpoint in the record.
 - **GameLift:** The application adapter may use the caller's same pump for local ready, clean stop and coarse lifecycle failures. A lifecycle failure is not proof of a provider outage. Native SDK logs, callbacks, and separate process-level sinks are not controlled by this option; no native provider readiness is claimed. Verified offline with an injected SDK fake.
 
 Each outcome is emitted only after reaching the stated semantic boundary. A panic that does not return normally cannot be reported as successful. None of these adapters is automatically mounted by the local host.
