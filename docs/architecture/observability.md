@@ -16,7 +16,7 @@ Use one process-owned logger, shared by all components. The only verbosity level
 | High | Retry decisions, state transitions and policy outcomes. |
 | Full | All registered boundary diagnostics, including safe step observations. |
 
-Full does not waive sampling, capacity limits or redaction. “Across the codebase” means coverage at meaningful boundaries: startup/readiness/drain, identity/session/admission, membership and channel policy, REST/gRPC/WebSocket, message and moderation workflows, storage/outbox, broker and recovery. It does not mean every code line, frame, heartbeat, user, recipient, retry or payload. Prefer a single owning layer per event; do not record the same failure once at each layer.
+Full does not waive sampling, capacity limits or redaction. “Across the codebase” means coverage at meaningful boundaries: startup/readiness/drain, identity/session/admission, membership and channel policy, REST/gRPC/WebSocket, message and moderation workflows, storage/outbox, broker and recovery. It does not mean every code line, frame, heartbeat, user, recipient, retry or payload. Prefer a single owning application or adapter layer per event; pure domain and service packages do not import observability. Do not record the same failure once at each layer.
 
 The shared logger's atomic `SetLevel` affects future calls using that instance. An event already admitted or a write already started may complete; it is not retroactive erasure or synchronization across processes. No per-module setting, public control endpoint or remote override is part of this contract. The local CLI `cmd/nexvox-local` reads `NEXVOX_LOG_LEVEL` at startup: absent means Low; an explicitly invalid value fails before serving, with a fixed English error and no input echo. Diagnostics go to stderr; the successful stdout handshake stays one protocol line. This is startup configuration only, not hot reload or proof of wiring in other runtimes. Invalid runtime updates leave the previous level unchanged.
 
@@ -54,6 +54,10 @@ Diagnostics may use an explicitly owned stderr or a dedicated collector, not mac
 
 请求和实时回调不等待日志输出。队列满或输出故障时统计损失，不能更改业务判断，也不能伪造送达。任意阻塞写入不保证可取消。必需审计则必须与状态和重放回执原子提交，不受 Off 影响。
 
+A panic specifically inside the diagnostic writer's Write call is counted as a fixed sink failure. Its value is not rendered or retried, and later queued records can still drain. This does not retract partial bytes already written or interrupt a blocked writer; business/application panics are not caught by this boundary.
+
+诊断目的地的 Write 自身触发 panic 时，仅统计固定的输出故障，不回显或重试；后续排队日志仍可处理。已经写出的部分数据无法撤回，阻塞写入无法强行结束；业务层 panic 不在捕获范围内。
+
 ## Rollout and evidence
 
 - **Development and CI:** Use Low by default; temporarily raise one local process for bounded synthetic debugging. Test nested level matrix and concurrent switching, line size and ASCII schema, no sensitive data under errors, invalid startup without echo, and unchanged machine stdout/probe responses.
@@ -75,6 +79,8 @@ data.
 
 ## Opt-in composition and adapter evidence
 
+- **Session revocation:** The application owner may record one High-level state signal after this call confirms its own generation advance. Reading a newer generation after a lost response does not prove ownership. A confirmed advance does not imply local socket closure or cluster-wide completion. Verified against a local authority fixture without provider activation.
+- **Membership:** The application composer may report one timely confirmed update result, not a durability guarantee. Denied, stale, canceled and uncertain updates stay silent; no identities, revisions or membership details are emitted. Verified on real JSON and Protobuf loopback with a fixture authority, not a mounted production membership API.
 - **History:** REST and gRPC use one application outcome after transport admission, not two transport-level records. Concealed and denied history share the same reason. A foreign request rejected before composition emits no history application event. Verified on real local REST/gRPC with an owned policy fixture, not a mounted production history endpoint.
 - **DynamoDB:** The append adapter reports a confirmed receipt (including an exact replay) or a definitive conflict. Uncertain, corrupt and deferred results are not evidence of failure or success and are not labeled as either. Verified with the pinned DynamoDB Local emulator; this does not enable AWS traffic or SDK logging.
 - **GameLift:** The application adapter may use the caller's same pump for local ready, clean stop and coarse lifecycle failures. A lifecycle failure is not proof of a provider outage. Native SDK logs, callbacks, and separate process-level sinks are not controlled by this option; no native provider readiness is claimed. Verified offline with an injected SDK fake.

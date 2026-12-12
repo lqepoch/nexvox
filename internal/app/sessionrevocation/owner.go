@@ -10,6 +10,7 @@ import (
 
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/domain/session"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
 var (
@@ -47,6 +48,9 @@ type Config struct {
 	AuthorityTimeout time.Duration
 	ReconcileTimeout time.Duration
 	Registry         sessionregistry.Config
+	// Diagnostics is an optional borrowed application pump.
+	// Diagnostics 是由应用注入的可选诊断队列。
+	Diagnostics *logging.Pump
 }
 
 // Evidence distinguishes our confirmed CAS from observing an already newer generation.
@@ -129,6 +133,17 @@ func (o *Owner) Registry() *sessionregistry.Registry {
 // The privileged caller must authorize this exact tenant/account and reuse expected on retries.
 // 特权调用方必须授权确切租户账户，并在重试时使用同一个预期值。
 func (o *Owner) Revoke(ctx context.Context, principal sessionregistry.Principal, expected session.Generation) (Result, error) {
+	result, err := o.revoke(ctx, principal, expected)
+	// A normal return with our proven CAS justifies this coarse state signal,
+	// even when local reconciliation is pending. It records no closure result.
+	// 正常返回且确证本次 CAS 后才发送粗粒度状态事件，即使本地协调仍待完成；不记录关闭结果。
+	if result.Evidence == AdvancedByThisCall {
+		o.cfg.Diagnostics.TryLog(logging.Event{Module: logging.Session, Code: logging.StateTransition})
+	}
+	return result, err
+}
+
+func (o *Owner) revoke(ctx context.Context, principal sessionregistry.Principal, expected session.Generation) (Result, error) {
 	if o == nil || o.registry == nil || ctx == nil || expected == 0 || principal.Tenant().String() == "" || principal.User() == "" {
 		return Result{}, ErrInvalid
 	}

@@ -95,8 +95,8 @@ type record struct {
 
 // Emit ignores disabled events before serialization and never retries sink writes.
 // Emit 在序列化前跳过已禁用事件，绝不重试输出写入。
-// A failed or short write may have left a partial record in the sink.
-// 写入失败或截断时，输出目标可能保留不完整记录。
+// A failed, short or panicking write may have left a partial record in the sink.
+// 写入失败、截断或触发 panic 时，输出目标可能保留不完整记录。
 func (l *Logger) Emit(event Event) error {
 	_, err := l.emit(event)
 	return err
@@ -129,9 +129,27 @@ func (l *Logger) emit(event Event) (filtered bool, err error) {
 	out = append(out, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	n, err := l.sink.Write(out)
-	if err != nil || n != len(out) {
-		return false, ErrSink
+	return false, writeSink(l.sink, out)
+}
+
+// writeSink contains only panics from the caller-owned writer; it cannot undo
+// partial writes, cancel blocked I/O, or turn runtime.Goexit into a return.
+// writeSink 仅隔离调用方写入目标的 panic，不能撤销部分写入、取消阻塞 I/O
+// 或把 runtime.Goexit 转换成正常返回。
+func writeSink(sink io.Writer, line []byte) (result error) {
+	returned := false
+	defer func() {
+		// Track return rather than testing the recovered value (including panic(nil)).
+		// 判断 Write 是否返回，而不依赖被捕获的值（包括 panic(nil)）。
+		if !returned {
+			_ = recover()
+			result = ErrSink
+		}
+	}()
+	n, err := sink.Write(line)
+	returned = true
+	if err != nil || n != len(line) {
+		return ErrSink
 	}
-	return false, nil
+	return nil
 }
