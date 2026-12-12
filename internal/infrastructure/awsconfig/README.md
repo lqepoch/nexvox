@@ -7,3 +7,17 @@ The pinned AWS Go v2 config loader supplies the official default provider chain.
 Before mounting, the operator must prove the workload attachment/account and actual role, resource ownership and scoped table privileges using separately authorized evidence, control environment and IMDSv2 on the owned host, and verify usable scoped readiness with deadlines. The account and role declarations do not replace IAM or an identity check; port/TLS and route checks do not prove destination ownership by themselves. The message adapter retains its preexisting default repository behavior; no write-profile cutover, dispatch, history or production activation is implied. Rollback is to leave the constructor unmounted, not to activate a local/fake provider.
 
 Tests construct through the pinned real config loader in a clean subprocess with synthetic inputs only; no Retrieve or service call. They independently exercise exact SDK client options and the final no-dial route policy through an in-process transport test double. They do not prove an AWS connection or instance-profile authorization.
+
+## Optional same-region Cognito directory
+
+`NewDynamoDirectory` is a separate, unmounted capability. One preflight
+approval seals the workload, exact Cognito issuer and tenant, a third literal
+directory table distinct from both existing tables, and a lookup budget within
+both the deployment authority budget and the resolver's 3-second cap. Only the
+selected canonical commercial Cognito issuer in the same Region is accepted.
+The verified policy and directory resolver can be retrieved together without
+exposing a mutable policy slice or the SDK client. The three adapters share the
+same guarded client and endpoint; the existing two-table constructor is
+unchanged. Neither constructor loads JWKS, issues a session, or enables a
+provider. Trusted approval ingestion, exact role/table attestation and
+independent directory provisioning remain deployment gates.

@@ -18,6 +18,12 @@ func ProjectIssuerBinding(candidate Config, approval Approval, issuer string) (I
 	if err := Validate(candidate, approval); err != nil {
 		return IssuerBinding{}, err
 	}
+	return projectValidatedIssuerBinding(candidate, approval, issuer)
+}
+
+// The caller must already have validated both sides of the same deployment.
+// 调用方必须已验证同一部署的候选和批准配置。
+func projectValidatedIssuerBinding(candidate Config, approval Approval, issuer string) (IssuerBinding, error) {
 	for _, selected := range candidate.Issuers {
 		if selected.Cognito.Issuer != issuer {
 			continue

@@ -45,8 +45,16 @@ func NewDynamo(ctx context.Context, approved preflight.ApprovedDynamoTarget) (Dy
 
 func newDynamo(ctx context.Context, approved preflight.ApprovedDynamoTarget, load loadConfig) (Dynamo, error) {
 	target, ok := approved.Value()
-	if !ok || ctx == nil || ctx.Err() != nil || load == nil {
+	if !ok {
 		return Dynamo{}, ErrConfiguration
+	}
+	adapters, _, err := buildDynamo(ctx, target, load)
+	return adapters, err
+}
+
+func buildDynamo(ctx context.Context, target preflight.DynamoTarget, load loadConfig) (Dynamo, *dynamodb.Client, error) {
+	if ctx == nil || ctx.Err() != nil || load == nil {
+		return Dynamo{}, nil, ErrConfiguration
 	}
 	metadata := guardedHTTP(func(r *http.Request) bool { return allowIMDS(r, target.Role) })
 	sdk, err := load(ctx,
@@ -58,27 +66,27 @@ func newDynamo(ctx context.Context, approved preflight.ApprovedDynamoTarget, loa
 		config.WithHTTPClient(metadata), config.WithClientLogMode(0), config.WithLogger(logging.Nop{}),
 	)
 	if err != nil || ctx.Err() != nil || sdk.Region != target.Region {
-		return Dynamo{}, ErrConfiguration
+		return Dynamo{}, nil, ErrConfiguration
 	}
 	source, ok := sdk.Credentials.(interface{ ProviderSources() []aws.CredentialSource })
 	if !ok {
-		return Dynamo{}, ErrConfiguration
+		return Dynamo{}, nil, ErrConfiguration
 	}
 	available := source.ProviderSources()
 	if len(available) != 1 || available[0] != aws.CredentialSourceIMDS {
-		return Dynamo{}, ErrConfiguration
+		return Dynamo{}, nil, ErrConfiguration
 	}
 
 	client := dynamoClient(sdk, target.Region)
 	auth, err := dynamo.NewSessionAuthority(target.AuthorityTable, client)
 	if err != nil {
-		return Dynamo{}, ErrConfiguration
+		return Dynamo{}, nil, ErrConfiguration
 	}
 	messages, err := dynamo.NewRepository(client, target.MessageTable)
 	if err != nil {
-		return Dynamo{}, ErrConfiguration
+		return Dynamo{}, nil, ErrConfiguration
 	}
-	return Dynamo{Authority: auth, Messages: messages}, nil
+	return Dynamo{Authority: auth, Messages: messages}, client, nil
 }
 
 func dynamoClient(sdk aws.Config, region string) *dynamodb.Client {

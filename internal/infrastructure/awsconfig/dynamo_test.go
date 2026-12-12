@@ -19,7 +19,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/platform/preflight"
 )
 
-func approvedFixture(t *testing.T) preflight.ApprovedDynamoTarget {
+func dynamoFixture(t *testing.T) (preflight.Config, preflight.Approval, preflight.DynamoTarget) {
 	t.Helper()
 	tenant, err := channel.ParseTenantID("synthetic-tenant")
 	if err != nil {
@@ -36,6 +36,12 @@ func approvedFixture(t *testing.T) preflight.ApprovedDynamoTarget {
 	a := preflight.Approval{Deployment: d, ListenerPort: 8443, PrivateNetworks: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")},
 		TLS: c.TLS, PublicWSSOrigin: c.PublicWSSOrigin, Issuers: b, Timeouts: preflight.TimeoutBounds{Min: limits, Max: limits}}
 	p := preflight.DynamoTarget{Partition: "aws", Region: d.Region, Account: "123456789012", Role: "SyntheticRole", AuthorityTable: "SyntheticAuthority", MessageTable: "SyntheticMessages"}
+	return c, a, p
+}
+
+func approvedFixture(t *testing.T) preflight.ApprovedDynamoTarget {
+	t.Helper()
+	c, a, p := dynamoFixture(t)
 	token, err := preflight.ApproveDynamoTarget(c, a, p, p)
 	if err != nil {
 		t.Fatal(err)
