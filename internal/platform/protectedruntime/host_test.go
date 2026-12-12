@@ -137,6 +137,25 @@ func TestProtectedHTTPSRejectsForwardedPlainOrForeignIngress(t *testing.T) {
 	}
 }
 
+func TestProtectedHTTPSRejectsForwardingHeaderNamesRegardlessOfValue(t *testing.T) {
+	addr := netip.MustParseAddrPort("127.0.0.1:4550")
+	for _, header := range []string{"fOrWaRdEd", "x-fOrWaRdEd-fixture"} {
+		t.Run(header, func(t *testing.T) {
+			handler := localHTTPS(addr, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Fatal("forwarded request reached protected routing")
+			}))
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "https://"+addr.String()+"/local", nil)
+			r.RemoteAddr = "127.0.0.1:12000"
+			r.Header[header] = nil
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || w.Header().Get("Cache-Control") != "private, no-store" || w.Body.Len() != 0 {
+				t.Fatal("forwarding header did not receive the identical protected rejection")
+			}
+		})
+	}
+}
+
 func TestProtectedRuntimeRejectsTypedNilOwners(t *testing.T) {
 	var listener *guardedListener
 	var authority *neverAuthority

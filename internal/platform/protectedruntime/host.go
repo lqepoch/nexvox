@@ -294,10 +294,8 @@ func localHTTPS(addr netip.AddrPort, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer, err := netip.ParseAddrPort(r.RemoteAddr)
 		origins := r.Header.Values("Origin")
-		if err != nil || !peer.Addr().IsLoopback() || r.TLS == nil || r.Host != host ||
-			len(origins) > 1 || len(origins) == 1 && origins[0] != origin ||
-			len(r.Header.Values("Forwarded")) != 0 || len(r.Header.Values("X-Forwarded-For")) != 0 ||
-			len(r.Header.Values("X-Forwarded-Host")) != 0 || len(r.Header.Values("X-Forwarded-Proto")) != 0 {
+		if err != nil || !peer.Addr().IsLoopback() || r.TLS == nil || !transporthost.MatchesDirectAuthority(r, host) ||
+			len(origins) > 1 || len(origins) == 1 && origins[0] != origin {
 			w.Header().Set("Cache-Control", "private, no-store")
 			w.WriteHeader(http.StatusForbidden)
 			return
