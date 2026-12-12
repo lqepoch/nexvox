@@ -17,9 +17,15 @@ import (
 )
 
 type tradeFixtureJSON struct {
-	ManagerBearer string `json:"managerBearer"`
-	ManagerActor  string `json:"managerActor"`
-	Quota         int    `json:"publicationsPerMinute"`
+	ManagerBearer string                   `json:"managerBearer"`
+	ManagerActor  string                   `json:"managerActor"`
+	Quota         int                      `json:"publicationsPerMinute"`
+	History       *tradeHistoryFixtureJSON `json:"history,omitempty"`
+}
+
+type tradeHistoryFixtureJSON struct {
+	MaxMessages int `json:"maxMessages"`
+	TTLSeconds  int `json:"ttlSeconds"`
 }
 
 type tradeFixture struct {
@@ -27,6 +33,7 @@ type tradeFixture struct {
 	managerActor  string
 	key           channel.RoutingKey
 	quota         int
+	history       *tradeHistoryFixtureJSON
 }
 
 func loadTradeFixture(doc fixtureJSON, world channel.WorldChannelKey) (*tradeFixture, error) {
@@ -42,7 +49,11 @@ func loadTradeFixture(doc fixtureJSON, world channel.WorldChannelKey) (*tradeFix
 		in.ManagerBearer == doc.Bearer || actorErr != nil || in.ManagerActor == doc.Actor || !scoped || !keyed || in.Quota < 1 || in.Quota > 1000 {
 		return nil, errFixture
 	}
-	return &tradeFixture{digest, in.ManagerActor, key, in.Quota}, nil
+	if h := in.History; h != nil && (!doc.AllowSubscribe || !doc.AllowSend ||
+		h.MaxMessages < 1 || h.MaxMessages > 32 || h.TTLSeconds < 1 || h.TTLSeconds > 60) {
+		return nil, errFixture
+	}
+	return &tradeFixture{digest, in.ManagerActor, key, in.Quota, in.History}, nil
 }
 
 func (f fixture) configureTrade(cfg *localchat.Config) {
@@ -51,7 +62,7 @@ func (f fixture) configureTrade(cfg *localchat.Config) {
 	}
 	cfg.Trade = &trade.Config{
 		Scope: f.trade.key.Scope(), PlayerSubject: f.actor.Subject, ManagerSubject: f.trade.managerActor,
-		AllowBroadcast: f.canSend, AllowSubscribe: f.canSubscribe,
+		AllowBroadcast: f.canSend, AllowSubscribe: f.canSubscribe, AllowHistory: f.trade.history != nil,
 		MaxDefinitions: 1, PublicationsPerWindow: f.trade.quota, Window: time.Minute, Timeout: cfg.Send.Timeout,
 		Now: cfg.Send.Now, NewID: cfg.Send.NewID,
 		CheckContent: func(ctx context.Context, _ trade.Player, _ channel.RoutingKey, body string) error {
@@ -65,6 +76,9 @@ func (f fixture) configureTrade(cfg *localchat.Config) {
 			}
 			return nil
 		},
+	}
+	if h := f.trade.history; h != nil {
+		cfg.TradeHistory = &localchat.TradeHistoryConfig{Route: f.trade.key, Size: h.MaxMessages, TTL: time.Duration(h.TTLSeconds) * time.Second}
 	}
 }
 

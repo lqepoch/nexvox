@@ -78,6 +78,7 @@ type ProtectedWorldConfig struct {
 // 未设置某个订阅授权时拒绝其命名空间内的订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
 	ProtectedWorld             *ProtectedWorldConfig
+	TradeHistory               *TradeHistoryConfig
 	Authenticate               Authenticate
 	AuthorizeSubscribe         AuthorizeSubscribe
 	AuthorizeTradeSubscribe    AuthorizeTypedSubscribe
@@ -94,6 +95,7 @@ type Config struct {
 type Adapter struct {
 	node           *upstream.Node
 	tradeEnabled   bool
+	tradeHistory   TradeHistoryConfig
 	protectedWorld bool
 	handler        http.Handler
 	release        func()
@@ -115,6 +117,13 @@ type connectionSubject struct {
 // New starts an authorized transport with its selected broker or returns a startup error.
 // New 使用所选中间件启动受授权保护的传输；启动失败时返回错误。
 func New(cfg Config) (*Adapter, error) {
+	if err := validateTradeHistory(cfg); err != nil {
+		return nil, err
+	}
+	var tradeHistory TradeHistoryConfig
+	if cfg.TradeHistory != nil {
+		tradeHistory = *cfg.TradeHistory
+	}
 	var protected ProtectedWorldConfig
 	if cfg.ProtectedWorld != nil {
 		protected = *cfg.ProtectedWorld
@@ -194,6 +203,26 @@ func New(cfg Config) (*Adapter, error) {
 			recordAdmission(cfg.Diagnostics, true)
 			reply(upstream.SubscribeReply{}, nil)
 		})
+		if tradeHistory.Authorize != nil {
+			client.OnHistory(func(event upstream.HistoryEvent, reply upstream.HistoryCallback) {
+				if !verified {
+					recordAdmission(cfg.Diagnostics, false)
+					reply(upstream.HistoryReply{}, upstream.ErrorPermissionDenied)
+					return
+				}
+				ctx, cancel := context.WithTimeout(client.Context(), policyTimeout)
+				defer cancel()
+				result, err := readTradeHistory(ctx, tradeHistory, subject, event, func(topic string, filter upstream.HistoryFilter) (upstream.HistoryResult, error) {
+					return node.History(topic, upstream.WithHistoryFilter(filter))
+				})
+				if cfg.Diagnostics != nil && errors.Is(err, upstream.ErrorInternal) {
+					cfg.Diagnostics.TryLog(logging.Event{Module: logging.Realtime, Code: logging.DependencyUnavailable, Reason: logging.DependencyFailed})
+				} else {
+					recordAdmission(cfg.Diagnostics, err == nil)
+				}
+				reply(result, err)
+			})
+		}
 		client.OnPublish(func(_ upstream.PublishEvent, reply upstream.PublishCallback) {
 			reply(upstream.PublishReply{}, upstream.ErrorPermissionDenied)
 		})
@@ -210,6 +239,7 @@ func New(cfg Config) (*Adapter, error) {
 	return &Adapter{
 		node:           node,
 		tradeEnabled:   cfg.AuthorizeTradeSubscribe != nil,
+		tradeHistory:   tradeHistory,
 		protectedWorld: protected.Bind != nil,
 		release:        release,
 		done:           make(chan struct{}),
@@ -344,10 +374,13 @@ func (a *Adapter) PublishTrade(ctx context.Context, key channel.RoutingKey, payl
 	if !a.tradeEnabled {
 		err = upstream.ErrorPermissionDenied
 	}
+	if err == nil && key == a.tradeHistory.Route {
+		return a.publishJSON(ctx, topic, nil, payload, upstream.WithHistory(a.tradeHistory.Size, a.tradeHistory.TTL))
+	}
 	return a.publishJSON(ctx, topic, err, payload)
 }
 
-func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error, payload []byte) error {
+func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error, payload []byte, opts ...upstream.PublishOption) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -357,7 +390,7 @@ func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error,
 	if topicErr != nil || len(payload) > maxMessageSize || !json.Valid(payload) {
 		return errors.New("centrifuge: invalid channel or JSON publication")
 	}
-	_, err := a.node.Publish(topic, payload)
+	_, err := a.node.Publish(topic, payload, opts...)
 	return err
 }
 
