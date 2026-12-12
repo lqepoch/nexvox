@@ -95,7 +95,7 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		httpapi.ProximityAssignmentPath: "LocalProximityWriter",
 		httpapi.SystemAnnouncementPath:  "LocalSystemWriter",
 	}
-	if len(paths) != len(roles)+6 || paths[route] != nil || doc["security"] != nil {
+	if len(paths) != len(roles)+7 || paths[route] != nil || doc["security"] != nil {
 		t.Fatal("local contract must not alter inherited v1 security or routes")
 	}
 	self := at(t, paths, httpapi.LocationSelfPath)
@@ -132,6 +132,16 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		!reflect.DeepEqual(op["security"], []any{object{"LocalWorldHistoryViewer": []any{}}}) ||
 		at(t, op, "responses", "200", "headers", "Cache-Control", "schema")["const"] != "private, no-store" {
 		t.Fatal("local summary expanded beyond its dedicated reader role")
+	}
+
+	hide := at(t, paths, httpapi.WorldHistoryHidePath)
+	put := at(t, hide, "put")
+	if len(hide) != 2 ||
+		!reflect.DeepEqual(put["security"], []any{object{"LocalPlayer": []any{}}}) ||
+		at(t, put, "responses", "200", "headers", "Cache-Control", "schema")["const"] != "private, no-store" ||
+		at(t, put, "responses")["409"] == nil ||
+		at(t, put, "requestBody", "content", "application/json", "schema")["$ref"] != "#/components/schemas/LocalWorldHistoryHideCommand" {
+		t.Fatal("local history hide role or transition contract changed")
 	}
 	for path, role := range roles {
 		item := at(t, paths, path)

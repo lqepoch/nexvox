@@ -504,3 +504,20 @@ It returns `newAcceptedSinceBookmark` (maximum 32) and `hasMore`, with
 records after the saved position, never consults bodies or broker state, and
 scans at most the 256-record process-local acceptance owner. It resets on
 restart. This is not proof of unread, read, delivery, or durable state.
+
+### Optional hide from future World history
+
+Set `"allowWorldHistoryHide": true` only with the dedicated history-viewer
+profile enabled. The primary verified author can PUT
+`{"messageId":"…","expectedRevision":0}` to the exact route's
+`/messages/history-hide` path. The operation requires a known own legacy
+message whose broker publication has been acknowledged. Pending, leased,
+or exhausted work is not modified. The same exact command returns
+`{"revision":1}` again without changing acceptance or scheduling a new job.
+
+Future history snapshots and continuations omit the hidden record; a bookmark
+pointing at it is shown as null without rewinding its internal position.
+Counts ignore hidden records. Already-read data, snapshots taken before
+the hide, and broker frames already sent cannot be recalled. The stored body
+and original acceptance remain unchanged. This local-only feature is not
+message editing, durable deletion, or proof of delivery.

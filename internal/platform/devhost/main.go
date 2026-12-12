@@ -79,9 +79,10 @@ type fixtureJSON struct {
 	LegacyQuota    jsontext.Value             `json:"legacyWorldAcceptance,omitempty"`
 	MaxTextBytes   jsontext.Value             `json:"maxTextBytes,omitempty"`
 
-	AllowWorldHistory  bool                    `json:"allowWorldHistory,omitempty"`
-	AllowWorldBookmark bool                    `json:"allowWorldBookmark,omitempty"`
-	WorldHistoryViewer *worldHistoryViewerJSON `json:"worldHistoryViewer,omitempty"`
+	AllowWorldHistory     bool                    `json:"allowWorldHistory,omitempty"`
+	AllowWorldBookmark    bool                    `json:"allowWorldBookmark,omitempty"`
+	WorldHistoryViewer    *worldHistoryViewerJSON `json:"worldHistoryViewer,omitempty"`
+	AllowWorldHistoryHide bool                    `json:"allowWorldHistoryHide,omitempty"`
 }
 
 type legacyQuotaFixtureJSON struct {
@@ -96,6 +97,7 @@ type fixture struct {
 	canSend, canSubscribe bool
 	allowWorldHistory     bool
 	allowWorldBookmark    bool
+	allowWorldHistoryHide bool
 	worldHistoryViewer    *worldHistoryViewer
 	trade                 *tradeFixture
 	alliance              *allianceFixture
@@ -193,7 +195,7 @@ func loadFixture(path string) (fixture, error) {
 	if errors.Join(tErr, wErr, cErr, aErr) != nil {
 		return fixture{}, errFixture
 	}
-	if parsed.AllowWorldBookmark && !parsed.AllowWorldHistory {
+	if parsed.AllowWorldBookmark && !parsed.AllowWorldHistory || parsed.AllowWorldHistoryHide && parsed.WorldHistoryViewer == nil {
 		return fixture{}, errFixture
 	}
 	viewer, err := loadWorldHistoryViewer(parsed, tenant)
@@ -280,9 +282,10 @@ func loadFixture(path string) (fixture, error) {
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
 		canSend: parsed.AllowSend, canSubscribe: parsed.AllowSubscribe,
 
-		allowWorldHistory:  parsed.AllowWorldHistory,
-		allowWorldBookmark: parsed.AllowWorldBookmark,
-		worldHistoryViewer: viewer,
+		allowWorldHistory:     parsed.AllowWorldHistory,
+		allowWorldBookmark:    parsed.AllowWorldBookmark,
+		allowWorldHistoryHide: parsed.AllowWorldHistoryHide,
+		worldHistoryViewer:    viewer,
 	}, nil
 }
 
@@ -432,6 +435,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if summary := chat.WorldBookmarkSummaryHandler(); summary != nil {
 		mux.Handle(httpapi.WorldBookmarkSummaryPath, commandAdmission(&phase, summary))
+	}
+	if hide := chat.WorldHistoryHideHandler(); hide != nil {
+		mux.Handle("PUT "+httpapi.WorldHistoryHidePath, commandAdmission(&phase, hide))
 	}
 	mux.Handle("GET "+socketPath, socketAdmission(&phase, chat.WebSocketHandler()))
 	if cfg.trade != nil {

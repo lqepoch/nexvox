@@ -1044,6 +1044,76 @@
         }
       }
     },
+    "/v1/tenants/{tenantId}/worlds/{worldId}/channels/{channelId}/messages/history-hide": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        },
+        {
+          "$ref": "#/components/parameters/worldId"
+        },
+        {
+          "$ref": "#/components/parameters/channelId"
+        }
+      ],
+      "put": {
+        "operationId": "LocalHideOwnSettledWorldHistory",
+        "description": "Hide the verified author\u2019s exact broker-acknowledged legacy World message from future local history snapshots. Same message and expected revision zero replay the same result. Explicitly enabled only with a dedicated history reader. No query or Idempotency-Key. Does not erase content, edit messages, retract broker frames or assert delivery.",
+        "security": [
+          {
+            "LocalPlayer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalWorldHistoryHideCommand"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "History-only hide confirmed with its fixed revision; no message data.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalWorldHistoryHideResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/MembershipUnavailable"
+          }
+        }
+      }
+    },
     "/v1/tenants/{tenantId}/worlds/{worldId}/location-assignments": {
       "parameters": [
         {
@@ -1656,6 +1726,41 @@
           },
           "hasMore": {
             "type": "boolean"
+          }
+        }
+      },
+      "LocalWorldHistoryHideCommand": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId",
+          "expectedRevision"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "uint64",
+            "description": "Zero is required for the first hide and its exact replay."
+          }
+        }
+      },
+      "LocalWorldHistoryHideResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "const": 1
           }
         }
       },
