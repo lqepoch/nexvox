@@ -32,3 +32,21 @@ ordinary coordinated handoff and waits for every peer to report the new slot
 owner and an intact slot map. Fresh NexVox nodes and WebSocket subscriptions
 then prove new routing on moved and unchanged ranges. No abrupt failure, old
 client recovery, in-flight survival or capacity guarantee is asserted.
+
+## Retained application instances remain unqualified
+
+A bounded diagnostic trial kept the same two idle NexVox application instances
+through the planned local mTLS handoff. After all four Valkey peers agreed on
+the new slot owner, a fresh WebSocket upgrade and CONNECT succeeded. The
+moved-route SUBSCRIBE then closed before any subscription reply with the
+pinned Centrifuge [generic server error (3004)](https://github.com/centrifugal/centrifuge/blob/79c893e8692d5caf29e4c1e5983191e6e5ee3530/disconnect.go#L67-L70).
+No application publication was attempted in that path. The fresh-application
+control against the same changed topology still delivered new messages.
+
+This observation does not establish the underlying broker or adapter cause,
+message loss, old-socket recovery or automatic failover behavior. Keep
+retained-instance delivery out of the supported handoff scope until a bounded
+test observes successful subscription and exact new delivery on the moved
+route without replacing the application instances or retrying publications.
+
+保留原 NexVox 实例的试验在新连接订阅阶段结束，未触发发布；同一拓扑下的新实例对照仍可投递。仅据此不判断原因或丢消息，也不把原实例恢复纳入支持范围。
