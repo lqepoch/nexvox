@@ -48,7 +48,10 @@ func TestLocalRealtimeSharesProcessDiagnostics(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, []string{"--fixture", file, "--bind", "127.0.0.1:0"}, out, pump); close(done) }()
+	go func() {
+		done <- run(ctx, []string{"--fixture", file, "--bind", "127.0.0.1:0"}, out, pump, (&net.ListenConfig{}).Listen)
+		close(done)
+	}()
 	defer func() {
 		cancel()
 		select {

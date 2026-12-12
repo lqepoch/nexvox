@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"time"
 
 	"github.com/lqepoch/nexvox/internal/observability/logging"
@@ -51,7 +52,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup fu
 		defer cancel()
 		_ = diagnostics.Shutdown(drain)
 	}()
-	err = run(ctx, args, stdout, diagnostics)
+	err = run(ctx, args, stdout, diagnostics, (&net.ListenConfig{}).Listen)
 	switch {
 	case err == nil:
 	case errors.Is(err, errUsage):
