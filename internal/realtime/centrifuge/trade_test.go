@@ -87,6 +87,9 @@ func TestTradeOptInTransportUsesExactAuthorityAndNeverAliasesWorld(t *testing.T)
 	checkReply(t, trade, 7, "subscribe", map[string]any{"channel": "v1:tr:team-a:other:general"}, false)
 	checkReply(t, trade, 8, "subscribe", map[string]any{"channel": tradeFixtureTopic}, true)
 	checkReply(t, legacy, 2, "subscribe", map[string]any{"channel": allowedChannel}, true)
+	// A same-socket reply fences native subscription setup before fanout.
+	// 在扇出前，通过同一套接字的下一条应答确认原生订阅设置完成。
+	checkReply(t, legacy, 3, "subscribe", map[string]any{"channel": "world:team-b:primary:general"}, false)
 	checkReply(t, trade, 9, "publish", map[string]any{"channel": tradeFixtureTopic, "data": map[string]string{"from": "client"}}, false)
 	for i, command := range []string{"history", "presence", "presence_stats"} {
 		id := i + 10

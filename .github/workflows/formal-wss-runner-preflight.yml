@@ -12,7 +12,7 @@ jobs:
       github.repository == 'lqepoch/nexvox' &&
       github.ref == 'refs/heads/main' && github.ref_protected &&
       github.run_attempt == 1 &&
-      github.event.before == 'a8a3df9721ab0a9da3001d5f37c1141bae31ebf710a4bdd677a3db4bbe36c76b' &&
+      github.event.before == '39c3e084c6909f49c5f95c470818f9a31c26924fe12e6010ade2fd3182d938c2' &&
       github.event.after == github.sha &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
