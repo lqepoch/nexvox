@@ -12,6 +12,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
 const (
@@ -62,6 +63,12 @@ type Publisher interface {
 	Publish(context.Context, channel.WorldChannelKey, []byte) error
 }
 
+// DiagnosticRecorder accepts typed events without blocking dispatch.
+// DiagnosticRecorder 接收类型化事件，不阻塞调度。
+type DiagnosticRecorder interface {
+	TryLog(logging.Event)
+}
+
 // Config specifies one authoritative tenant and the work limits per poll.
 // Config 指定一个权威租户及每轮轮询的工作上限。
 type Config struct {
@@ -71,6 +78,7 @@ type Config struct {
 	Lease          time.Duration
 	PublishTimeout time.Duration
 	RetryDelay     time.Duration
+	Diagnostics    DiagnosticRecorder
 }
 
 // Stats separates confirmed broker acknowledgments from retry transitions.
@@ -112,6 +120,7 @@ func New(outbox Outbox, publisher Publisher, config Config) (*Dispatcher, error)
 func (d *Dispatcher) RunOnce(ctx context.Context) (Stats, error) {
 	var stats Stats
 	var problems error
+	var observedDisposition bool
 	for range d.config.BatchSize {
 		if err := ctx.Err(); err != nil {
 			return stats, errors.Join(problems, err)
@@ -134,7 +143,10 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (Stats, error) {
 			return stats, errors.Join(problems, ErrClaim)
 		}
 		stats.Claimed++
-		dispatchErr := d.dispatch(ctx, c, &stats)
+		if stats.Claimed == 1 && ctx.Err() == nil {
+			d.record(logging.DispatchClaimObserved)
+		}
+		dispatchErr := d.dispatch(ctx, c, &stats, &observedDisposition)
 		problems = errors.Join(problems, dispatchErr)
 		if errors.Is(dispatchErr, ErrSettle) {
 			return stats, problems
@@ -143,7 +155,13 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (Stats, error) {
 	return stats, errors.Join(problems, ctx.Err())
 }
 
-func (d *Dispatcher) dispatch(ctx context.Context, c memory.Claim, stats *Stats) error {
+func (d *Dispatcher) record(code logging.Code) {
+	if d.config.Diagnostics != nil {
+		d.config.Diagnostics.TryLog(logging.Event{Module: logging.Message, Code: code})
+	}
+}
+
+func (d *Dispatcher) dispatch(ctx context.Context, c memory.Claim, stats *Stats, observedDisposition *bool) error {
 	expiresAt := c.ExpiresAt
 	if leaseCap := time.Now().Add(d.config.Lease); expiresAt.After(leaseCap) {
 		expiresAt = leaseCap
@@ -180,6 +198,13 @@ func (d *Dispatcher) dispatch(ctx context.Context, c memory.Claim, stats *Stats)
 			return errors.Join(result, ErrSettle, ctx.Err())
 		}
 		stats.RetryRecorded++
+		// Retry may exhaust the job. Only a timely confirmation is diagnostic evidence.
+		// Retry 可能耗尽任务；只有按时返回的确认才构成诊断证据。
+		deadline, _ := settleCtx.Deadline()
+		if !*observedDisposition && settleCtx.Err() == nil && time.Now().Before(deadline) {
+			*observedDisposition = true
+			d.record(logging.DispatchRetryDispositionRecorded)
+		}
 		return result
 	}
 	if err := d.outbox.Acknowledge(settleCtx, c); err != nil {

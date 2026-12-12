@@ -42,6 +42,10 @@ type profile struct {
 	rate        int
 	duration    time.Duration
 	parallel    int
+
+	// Test fixtures may provide the process recorder; the CLI always leaves it nil.
+	// 测试验证可注入进程记录器；命令行始终不设置此字段。
+	diagnostics adapter.DiagnosticRecorder
 }
 
 type roomPlan struct {
@@ -192,6 +196,7 @@ func measureWithBroker(parent context.Context, cfg profile, attach adapter.Broke
 		ListenAddress: "127.0.0.1:0", DrainTimeout: drainBudget,
 	}, adapter.Config{
 		AttachBroker: attach,
+		Diagnostics:  cfg.diagnostics,
 		Authenticate: func(_ context.Context, token string) (adapter.Subject, error) {
 			rawID, fixture := strings.CutPrefix(token, syntheticToken)
 			id, err := strconv.Atoi(rawID)
