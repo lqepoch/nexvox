@@ -272,7 +272,9 @@ func (s *Service) Broadcast(ctx context.Context, actor Player, key channel.Routi
 	var definition channel.ChannelDefinition
 	var encode func(message.Envelope) ([]byte, error)
 	if s.cfg.V2Route != (channel.RoutingKey{}) {
-		encode = func(envelope message.Envelope) ([]byte, error) { return encodePlayerFrame(actor, key, envelope) }
+		encode = func(envelope message.Envelope) ([]byte, error) {
+			return publication.EncodeTradePlayerV2(key, actor.Subject, envelope)
+		}
 	}
 	id, err := publication.RunDirect(ctx, body, publication.DirectConfig{Timeout: s.cfg.Timeout, Now: s.cfg.Now, NewID: s.cfg.NewID}, publication.DirectHooks{
 		Preflight: func(op context.Context) (time.Time, error) {
