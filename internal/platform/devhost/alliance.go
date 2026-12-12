@@ -46,8 +46,7 @@ func loadAllianceFixture(doc fixtureJSON, world channel.WorldChannelKey) (*allia
 	key, kok := channel.NewRoutingKey(channel.KindAlliance, scope, world.Channel())
 	def, dok := channel.NewChannelDefinition(key, 1, channel.ChannelActive)
 	if !valid || serr != nil || gerr != nil || cerr != nil || !sok || !kok || !dok ||
-		x.WriterBearer == doc.Bearer || x.ServerID == doc.Actor || x.WriterEpoch == 0 || !doc.AllowSubscribe ||
-		doc.Trade != nil && (x.WriterBearer == doc.Trade.ManagerBearer || x.ServerID == doc.Trade.ManagerActor) {
+		x.WriterEpoch == 0 || !doc.AllowSubscribe {
 		return nil, errFixture
 	}
 	return &allianceFixture{digest, x.ServerID, x.WriterEpoch, def, group, character}, nil

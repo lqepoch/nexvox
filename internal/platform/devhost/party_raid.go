@@ -31,25 +31,6 @@ func loadSmallGroups(doc fixtureJSON, world channel.WorldChannelKey) (p, r *smal
 	if doc.Party == nil && doc.Raid == nil {
 		return nil, nil, nil
 	}
-	// New roles may not share any fixture bearer or authority identity.
-	// 新角色不得复用其他任何测试角色的凭据或权威身份。
-	type role struct{ bearer, actor string }
-	roles := []role{{doc.Bearer, doc.Actor}}
-	if x := doc.Trade; x != nil {
-		roles = append(roles, role{x.ManagerBearer, x.ManagerActor})
-	}
-	if x := doc.Alliance; x != nil {
-		roles = append(roles, role{x.WriterBearer, x.ServerID})
-	}
-	if x := doc.Guild; x != nil {
-		roles = append(roles, role{x.WriterBearer, x.ServerID})
-	}
-	if x := doc.OwnBlocks; x != nil {
-		roles = append(roles, role{x.PeerBearer, x.PeerID})
-	}
-	if x := doc.WorldMute; x != nil {
-		roles = append(roles, role{x.OperatorBearer, x.OperatorActor})
-	}
 	load := func(kind channel.ChannelKind, x *allianceFixtureJSON) (*smallGroupFixture, error) {
 		if x == nil {
 			return nil, nil
@@ -65,12 +46,6 @@ func loadSmallGroups(doc fixtureJSON, world channel.WorldChannelKey) (p, r *smal
 			!scopeOK || !keyOK || !defOK || !doc.AllowSubscribe {
 			return nil, errFixture
 		}
-		for _, other := range roles {
-			if x.WriterBearer == other.bearer || x.ServerID == other.actor {
-				return nil, errFixture
-			}
-		}
-		roles = append(roles, role{x.WriterBearer, x.ServerID})
 		return &smallGroupFixture{digest, x.ServerID, x.WriterEpoch, definition, x.GroupID, character}, nil
 	}
 	p, err = load(channel.KindParty, doc.Party)

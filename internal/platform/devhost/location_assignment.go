@@ -47,31 +47,6 @@ func loadLocationFixture(doc fixtureJSON, world channel.WorldChannelKey) (*locat
 	if !ok {
 		return nil, errFixture
 	}
-	// Location authorities cannot reuse a credential or identity from another role.
-	// 位置权威不得复用其他角色的凭据或身份。
-	type role struct{ bearer, id string }
-	seen := []role{{doc.Bearer, doc.Actor}}
-	if x := doc.Trade; x != nil {
-		seen = append(seen, role{x.ManagerBearer, x.ManagerActor})
-	}
-	if x := doc.Alliance; x != nil {
-		seen = append(seen, role{x.WriterBearer, x.ServerID})
-	}
-	if x := doc.Guild; x != nil {
-		seen = append(seen, role{x.WriterBearer, x.ServerID})
-	}
-	if x := doc.Party; x != nil {
-		seen = append(seen, role{x.WriterBearer, x.ServerID})
-	}
-	if x := doc.Raid; x != nil {
-		seen = append(seen, role{x.WriterBearer, x.ServerID})
-	}
-	if x := doc.OwnBlocks; x != nil {
-		seen = append(seen, role{x.PeerBearer, x.PeerID})
-	}
-	if x := doc.WorldMute; x != nil {
-		seen = append(seen, role{x.OperatorBearer, x.OperatorActor})
-	}
 	out := &locationFixture{scope: scope}
 	for _, set := range []struct {
 		kind channel.ChannelKind
@@ -93,12 +68,6 @@ func loadLocationFixture(doc fixtureJSON, world channel.WorldChannelKey) (*locat
 			(out.character != (message.ID{}) && out.character != character) {
 			return nil, errFixture
 		}
-		for _, other := range seen {
-			if x.WriterBearer == other.bearer || x.ServerID == other.id {
-				return nil, errFixture
-			}
-		}
-		seen = append(seen, role{x.WriterBearer, x.ServerID})
 		routes := make([]channel.RoutingKey, 0, len(x.DestinationIDs))
 		unique := make(map[channel.RoutingKey]struct{})
 		for _, raw := range x.DestinationIDs {

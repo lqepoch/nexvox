@@ -50,7 +50,7 @@ func TestActualNexVoxTimedWorldMute(t *testing.T) {
 	} {
 		colliding := doc
 		colliding.WorldMute = &bad
-		if _, err := loadWorldMuteFixture(colliding); err != errFixture {
+		if err := validateFixtureRoles(colliding); err != errFixture {
 			t.Fatal("settings identity or bearer became a moderator")
 		}
 	}

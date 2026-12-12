@@ -33,11 +33,7 @@ func loadWorldMuteFixture(doc fixtureJSON) (*worldMuteFixture, error) {
 	}
 	digest, ok := localCredentialDigest(x.OperatorBearer)
 	id, err := message.ParseID(x.OperatorActor)
-	if !ok || err != nil || !doc.AllowSend || x.OperatorBearer == doc.Bearer || x.OperatorActor == doc.Actor ||
-		doc.Trade != nil && (x.OperatorBearer == doc.Trade.ManagerBearer || x.OperatorActor == doc.Trade.ManagerActor) ||
-		doc.Alliance != nil && (x.OperatorBearer == doc.Alliance.WriterBearer || x.OperatorActor == doc.Alliance.ServerID) ||
-		doc.Guild != nil && (x.OperatorBearer == doc.Guild.WriterBearer || x.OperatorActor == doc.Guild.ServerID) ||
-		doc.OwnBlocks != nil && (x.OperatorBearer == doc.OwnBlocks.PeerBearer || x.OperatorActor == doc.OwnBlocks.PeerID) {
+	if !ok || err != nil || !doc.AllowSend {
 		return nil, errFixture
 	}
 	return &worldMuteFixture{digest, id}, nil

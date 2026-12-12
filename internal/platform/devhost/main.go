@@ -158,6 +158,11 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil || len(raw) > maxFixtureSize || json.Unmarshal(raw, &parsed, json.RejectUnknownMembers(true)) != nil {
 		return fixture{}, errFixture
 	}
+	// Validate independent fixture principals before creating any runtime or listener.
+	// 创建运行环境或监听器前校验测试角色彼此独立。
+	if err := validateFixtureRoles(parsed); err != nil {
+		return fixture{}, err
+	}
 	digest, valid := localCredentialDigest(parsed.Bearer)
 	if !valid || (!parsed.AllowSend && !parsed.AllowSubscribe) {
 		return fixture{}, errFixture

@@ -30,6 +30,12 @@ func TestLocationFixtureRequiresDistinctExactWriters(t *testing.T) {
 	}
 	doc.Map = &locationFixtureJSON{token(), "map-writer", 1, "character", []string{"a", "b"}}
 	doc.Proximity = &locationFixtureJSON{token(), "nearby-writer", 3, "character", []string{"a"}}
+	load := func(v fixtureJSON) (*locationFixture, error) {
+		if err := validateFixtureRoles(v); err != nil {
+			return nil, err
+		}
+		return loadLocationFixture(v, key)
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*fixtureJSON)
@@ -48,7 +54,7 @@ func TestLocationFixtureRequiresDistinctExactWriters(t *testing.T) {
 			mapCopy, proximityCopy := *c.Map, *c.Proximity
 			c.Map, c.Proximity = &mapCopy, &proximityCopy
 			tc.change(&c)
-			if p, err := loadLocationFixture(c, key); p != nil || err != errFixture {
+			if p, err := load(c); p != nil || err != errFixture {
 				t.Fatal("unapproved location fixture passed")
 			}
 		})
@@ -60,7 +66,7 @@ func TestLocationFixtureRequiresDistinctExactWriters(t *testing.T) {
 		} else {
 			c.Map = nil
 		}
-		f, err := loadLocationFixture(c, key)
+		f, err := load(c)
 		if err != nil || f == nil || (f.mapWriter != nil) != (kind == channel.KindMap) ||
 			(f.proximityWriter != nil) != (kind == channel.KindProximity) {
 			t.Fatal("one configured kind must not require the other role")
