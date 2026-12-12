@@ -123,7 +123,7 @@ func (s *Service) Send(ctx context.Context, req Request) (Receipt, error) {
 	}
 	op, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	if op.Err() != nil {
+	if !operationCurrent(op) {
 		return Receipt{}, ErrDenied
 	}
 	key := digest("nexvox/private-send/key/v1", req.Scope.Actor.Tenant().String(), req.Scope.Actor.Account(), req.Scope.Peer.Account(), req.RetryKey.String())
@@ -134,15 +134,19 @@ func (s *Service) Send(ctx context.Context, req Request) (Receipt, error) {
 	}
 	grant, err := s.policy.CheckSend(op, req.Scope)
 	now := s.now()
-	if err != nil || op.Err() != nil || !grant.Allowed || grant.Scope != req.Scope || grant.Fence.String() == "" ||
+	if err != nil || !operationCurrent(op) || !grant.Allowed || grant.Scope != req.Scope || grant.Fence.String() == "" ||
 		now.Before(started) || grant.ObservedAt.IsZero() || grant.ObservedAt.Before(started) || now.Before(grant.ObservedAt) ||
 		now.Sub(grant.ObservedAt) > maxGrantAge || !now.Before(grant.ValidUntil) {
 		return Receipt{}, ErrDenied
 	}
 	receipt, err := s.store.AppendPrivate(op, Record{req, key, hash, grant})
-	// Once append was attempted, cancellation cannot establish that nothing committed.
-	// 尝试写入后，取消不能证明没有提交。
-	if op.Err() != nil {
+	// Withholding a late result does not establish that the write rolled back.
+	// 不返回迟到的结果，并不能证明写入已回滚。
+	if !operationCurrent(op) {
+		return Receipt{}, ErrUnconfirmed
+	}
+	finished := s.now()
+	if finished.IsZero() || finished.Before(now) || !finished.Before(grant.ValidUntil) || !operationCurrent(op) {
 		return Receipt{}, ErrUnconfirmed
 	}
 	switch {
@@ -154,6 +158,13 @@ func (s *Service) Send(ctx context.Context, req Request) (Receipt, error) {
 		return Receipt{}, ErrUnconfirmed
 	}
 	return receipt, nil
+}
+
+func operationCurrent(ctx context.Context) bool {
+	// Context deadlines use the process clock, not the injected authority clock.
+	// 上下文截止时间使用进程时钟，而非注入的权威时钟。
+	deadline, bounded := ctx.Deadline()
+	return bounded && ctx.Err() == nil && time.Now().Before(deadline)
 }
 
 func valid(req Request) bool {
