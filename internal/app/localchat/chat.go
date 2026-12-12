@@ -16,6 +16,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/systemannouncement"
 	"github.com/lqepoch/nexvox/internal/app/trade"
 	"github.com/lqepoch/nexvox/internal/app/worldbroadcast"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
@@ -109,13 +110,8 @@ func New(cfg Config) (*Chat, error) {
 		return nil, ErrConfig
 	}
 	policy := checkPolicy{check: cfg.Check}
-	sender, err := send.New(policy, appendTo, cfg.Send)
-	if err != nil {
-		return nil, ErrConfig
-	}
-
 	verify := verifier{verify: cfg.Verify, tenant: cfg.Dispatch.Tenant}
-	handler, err := httpapi.NewSendHandlerWithDiagnostics(verify, restSender{service: sender}, cfg.Send.Timeout, cfg.Diagnostics)
+	handler, err := worldruntime.NewIngress(verify, policy, appendTo, cfg.Send, cfg.Send.Timeout, cfg.Diagnostics)
 	if err != nil {
 		return nil, ErrConfig
 	}
@@ -229,8 +225,7 @@ func New(cfg Config) (*Chat, error) {
 	}
 	// Use the same process recorder as the realtime adapter.
 	// 使用与实时适配器相同的进程记录器。
-	cfg.Dispatch.Diagnostics = cfg.Diagnostics
-	d, err := dispatch.New(repo.DispatchOutbox(), rt, cfg.Dispatch)
+	d, err := worldruntime.NewDispatch(repo.DispatchOutbox(), rt, cfg.Dispatch, cfg.Diagnostics)
 	if err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -358,28 +353,6 @@ func (p checkPolicy) authorizeSubscribe(ctx context.Context, subject centrifuge.
 		return authorization.ErrDenied
 	}
 	return p.check(ctx, send.VerifiedActor{Tenant: tenant, Subject: subject.UserID}, scope, authorization.Subscribe)
-}
-
-type restSender struct{ service *send.Service }
-
-func (r restSender) SendMessage(ctx context.Context, request httpapi.SendCommand) (httpapi.SendReceipt, error) {
-	result, err := r.service.Send(ctx, send.VerifiedActor{Tenant: request.Actor.Tenant, Subject: request.Actor.Subject},
-		send.Command{Route: request.Channel, IdempotencyKey: request.IdempotencyKey, Body: request.Body})
-	var limited send.RateLimited
-	switch {
-	case errors.As(err, &limited):
-		return httpapi.SendReceipt{}, httpapi.SendRateLimited{RetryAfter: limited.RetryAfter}
-	case err == nil:
-		return httpapi.SendReceipt{ID: result.MessageID, Delivery: result.Delivery}, nil
-	case errors.Is(err, send.ErrDenied):
-		return httpapi.SendReceipt{}, httpapi.ErrDenied
-	case errors.Is(err, send.ErrInvalid):
-		return httpapi.SendReceipt{}, httpapi.ErrInvalidRequest
-	case errors.Is(err, send.ErrConflict):
-		return httpapi.SendReceipt{}, httpapi.ErrConflict
-	default:
-		return httpapi.SendReceipt{}, httpapi.ErrUnavailable
-	}
 }
 
 // System exposes the configured ordinary announcement service, or nil.
