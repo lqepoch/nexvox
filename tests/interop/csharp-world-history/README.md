@@ -1,14 +1,21 @@
 # Pinned managed local World history tools
 
-Run against the actual formal local Go runtime on Linux:
+This opt-in test uses the repository-pinned Go toolchain and .NET SDK
+10.0.405. In the test process environment, set
+`NEXVOX_LOCAL_WORLD_DOTNET` to the absolute path of the verified .NET
+executable, then run from the repository root:
 
-```sh
-sh tests/interop/csharp-world-history/verify.sh /absolute/path/to/verified/dotnet
+```text
+go test -mod=readonly -race -v ./tests/interop/csharp-world-history -run '^TestPinnedCSharpLocalWorldHistory$' -count=3 -timeout=85s
 ```
 
-Use .NET SDK 10.0.405 and the repository-pinned Go toolchain with a warmed
-module cache. Restore uses no feeds or NuGet packages. The Go test owns the
-formal binary, fresh literal loopback listener, and separate synthetic
+This test is **Linux-only**: it checks graceful shutdown of the actual
+formal process via SIGINT, rather than substituting a forced termination.
+The native Go test builds the probe with the repository's no-feed NuGet
+configuration and private caches/artifacts, and builds the formal host
+using a warmed Go module cache with downloads disabled. If you use custom
+Go cache locations, set absolute `GOMODCACHE` and `GOCACHE` paths.
+The test owns the fresh literal loopback listener and separate synthetic
 publisher and viewer. Credentials reach the probe only over stdin.
 The client checks exact accepted IDs/timestamps, the bounded count, stale
 advance, local authority separation, wrong scope and pre-canceled mutation.
