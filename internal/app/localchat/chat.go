@@ -13,6 +13,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/dispatch"
 	"github.com/lqepoch/nexvox/internal/app/send"
+	"github.com/lqepoch/nexvox/internal/app/trade"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
@@ -46,6 +47,7 @@ type Config struct {
 	Memory      memory.Config
 	Send        send.Config
 	Dispatch    dispatch.Config
+	Trade       *trade.Config
 	Diagnostics centrifuge.DiagnosticRecorder // Optional process-owned diagnostics. 可选的进程级诊断。
 }
 
@@ -57,6 +59,7 @@ type Chat struct {
 	sendHandler http.Handler
 	realtime    *centrifuge.Adapter
 	dispatcher  *dispatch.Dispatcher
+	trade       *trade.Service
 	closeOnce   sync.Once
 	closeErr    error
 }
@@ -87,13 +90,35 @@ func New(cfg Config) (*Chat, error) {
 	if err != nil {
 		return nil, ErrConfig
 	}
-	rt, err := centrifuge.New(centrifuge.Config{
+	var tradeService *trade.Service
+	realtimeConfig := centrifuge.Config{
 		Authenticate:       verify.authenticateRealtime,
 		AuthorizeSubscribe: policy.authorizeSubscribe,
 		Diagnostics:        cfg.Diagnostics,
-	})
+	}
+	if cfg.Trade != nil {
+		tradeConfig := *cfg.Trade
+		if tradeConfig.Scope.Tenant() != cfg.Dispatch.Tenant {
+			return nil, ErrConfig
+		}
+		realtimeConfig.AuthorizeTradeSubscribe = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
+			if tradeService == nil || subject.TenantID != tradeConfig.Scope.Tenant().String() {
+				return authorization.ErrDenied
+			}
+			return tradeService.AuthorizeSubscribe(ctx, trade.Player{Scope: tradeConfig.Scope, Subject: subject.UserID, ExpiresAt: subject.ExpiresAt}, key)
+		}
+	}
+	rt, err := centrifuge.New(realtimeConfig)
 	if err != nil {
 		return nil, errors.New("local chat realtime startup failed")
+	}
+	if cfg.Trade != nil {
+		tradeService, err = trade.New(*cfg.Trade, rt)
+		if err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
+		}
 	}
 	// Use the same process recorder as the realtime adapter.
 	// 使用与实时适配器相同的进程记录器。
@@ -104,7 +129,7 @@ func New(cfg Config) (*Chat, error) {
 		defer cancel()
 		return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
 	}
-	chat := &Chat{sendHandler: handler, realtime: rt, dispatcher: d}
+	chat := &Chat{sendHandler: handler, realtime: rt, dispatcher: d, trade: tradeService}
 	chat.life.MarkReady()
 	return chat, nil
 }
@@ -116,6 +141,10 @@ func (c *Chat) SendHandler() http.Handler { return c.localOnly(c.sendHandler, tr
 // WebSocketHandler exposes the real Centrifuge transport to local callers only.
 // WebSocketHandler 仅向本地调用方提供真实 Centrifuge 传输层。
 func (c *Chat) WebSocketHandler() http.Handler { return c.localOnly(c.realtime, false) }
+
+// Trade returns the optional shared Trade service for the enclosing trusted host.
+// Trade 将可选的共享交易服务返回给外层可信宿主。
+func (c *Chat) Trade() *trade.Service { return c.trade }
 
 // DispatchOnce performs one explicit poll. It does not run a background worker.
 // DispatchOnce 执行一次显式轮询，不启动后台工作进程。

@@ -1,9 +1,55 @@
 # Channel authorization
 
-Status: proposed for Phase 1 architecture review.
+Status: Phase 1 decision retained. Phase 2 World/Trade increment proposed;
+not activated by implementing domain values alone.
 
 ## Decision
-One fail-closed policy entry for every action, server-authoritative membership and monotonic invalidation. Hard future-revoke option needs generation fence, not an async unsubscribe alone.
 
-## Consequence and acceptance
-Deny while stale, controlled auth/publish races and recovery/history access verified.
+Use one fail-closed policy entry for every action, game-authoritative
+membership and monotonic invalidation. An asynchronous unsubscribe is not a
+hard revoke barrier; established access needs its own generation fence.
+
+## Phase 2 first vertical
+
+- World and Trade are separate, explicitly provisioned kinds, each scoped to
+  one tenant and logical world. The same display name or alias can identify
+  separate kinds. The logical key is (kind, tenant, world, channel ID), not
+  a display name or a broker string. A caller-selected kind only selects a
+  candidate; it does not prove that a matching definition exists.
+- The authority owns immutable key and kind, monotonic definition revision,
+  and active/archive state. Provision and archive require a separately
+  authorized service principal, exact world scope and expected revision.
+  Archival never reassigns a key to a different kind or audience. A coherent
+  authorization read must bind the exact current definition, actor, world
+  and requested action. Unknown, stale, archived or disputed records deny;
+  never fall through to legacy grants.
+- Retain the existing World/Guild route bytes and meaning. New typed transport
+  routes use a versioned namespace disjoint from legacy `world:`. Decode
+  that namespace only to select a structural key, then resolve its exact
+  definition through the authority. Both publish and subscribe use the same
+  canonical adapter codec. No dual publish, automatic retyping, legacy
+  fallback or migration of existing topics; a typed route is not a legacy
+  route with a new name.
+- Trade publish must pass a bounded independent rate policy, scoped at least
+  by verified tenant, world and actor, separate from World quota and separate
+  from permission. The initial transport can support only explicit Trade
+  publish and subscribe grants. Deny history, recovery and presence until
+  the adapter carries the action and the authority grants it independently.
+  First delivery uses the Class A broadcast path, not durable acceptance.
+- Alliance is next: direct member synchronization by the game backend, not
+  inferred from Guild data. Use an exact authority-owned group and character
+  binding with authorized writer generation and expected membership revision;
+  default to no cross-world grant. This increment does not introduce or
+  activate that kind.
+
+## Integration gate
+
+Bundle this domain change with a real composition before shipping: authorized
+management, shared current authorization for send and subscription, and one
+canonical topic codec. On an owned local deployment, prove that REST send
+reaches a matching WebSocket, same-alias World and Trade and different
+tenants/worlds stay separate, independent Trade rate exhaustion does not
+consume World quota, and missing/stale/archived definitions deny without
+legacy fallback. Demonstrate malformed wire keys and raw client publish
+remain denied. Fresh admission evidence is not evidence about active
+connections, buffered frames, future recovery, production or scale.
