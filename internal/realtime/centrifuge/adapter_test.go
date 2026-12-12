@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/gorilla/websocket"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
 const (
@@ -81,6 +83,132 @@ func TestTransportProtocol(t *testing.T) {
 		}
 		checkPush(t, conn, allowedChannel, `{"number":7}`)
 	})
+}
+
+type recordingDiagnostics chan logging.Event
+
+func (r recordingDiagnostics) TryLog(event logging.Event) {
+	select {
+	case r <- event:
+	default:
+	}
+}
+
+type discardDiagnostics struct{}
+
+func (discardDiagnostics) TryLog(logging.Event) {}
+
+func TestAdmissionDiagnostics(t *testing.T) {
+	for _, mode := range []string{"recorded", "discarded", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			events := make(chan logging.Event, 16)
+			var diagnostics DiagnosticRecorder
+			switch mode {
+			case "recorded":
+				diagnostics = recordingDiagnostics(events)
+			case "discarded":
+				diagnostics = discardDiagnostics{}
+			}
+			var wireLog bytes.Buffer
+			logger, err := logging.New(logging.Config{Level: logging.Full}, &wireLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policyCalls := make(chan struct{}, 4)
+			_, endpoint := startFixture(t, Config{
+				Authenticate: func(ctx context.Context, token string) (Subject, error) {
+					if token == "fixture-untrusted-credential" {
+						return Subject{}, errors.New("fixture private verifier detail")
+					}
+					return trustedFixture(ctx, token)
+				},
+				AuthorizeSubscribe: func(_ context.Context, _ Subject, key channel.WorldChannelKey) error {
+					select {
+					case policyCalls <- struct{}{}:
+					default:
+						return errors.New("unexpected policy invocation")
+					}
+					if key.Channel().String() != "general" {
+						return errors.New("fixture private policy detail")
+					}
+					return nil
+				},
+				Diagnostics: diagnostics,
+			})
+			checkEvent := func(allowed, expected bool) {
+				t.Helper()
+				if expected && mode == "recorded" {
+					want := logging.Event{Module: logging.Realtime, Code: logging.RequestRejected, Reason: logging.NotAllowed}
+					if allowed {
+						want = logging.Event{Module: logging.Realtime, Code: logging.WorkCompleted}
+					}
+					select {
+					case got := <-events:
+						if got != want {
+							t.Fatalf("diagnostic event = %+v, want %+v", got, want)
+						}
+						if err := logger.Emit(got); err != nil {
+							t.Fatal(err)
+						}
+					default:
+						t.Fatal("adapter callback did not record before the wire reply")
+					}
+				}
+				select {
+				case <-events:
+					t.Fatal("unexpected extra diagnostic event")
+				default:
+				}
+			}
+			for _, token := range []string{"", "fixture-untrusted-credential"} {
+				conn := openFixture(t, endpoint)
+				checkReply(t, conn, 1, "connect", map[string]any{"token": token}, false)
+				checkEvent(false, true)
+			}
+			conn := openFixture(t, endpoint)
+			checkReply(t, conn, 1, "connect", map[string]any{"token": "team-a"}, true)
+			checkEvent(true, true)
+			checkReply(t, conn, 2, "subscribe", map[string]any{"channel": "world:team-b:primary:general"}, false)
+			checkEvent(false, true)
+			if len(policyCalls) != 0 {
+				t.Fatal("foreign scope reached policy")
+			}
+			checkReply(t, conn, 3, "subscribe", map[string]any{"channel": "world:team-a:primary:no-grant"}, false)
+			checkEvent(false, true)
+			checkReply(t, conn, 4, "subscribe", map[string]any{"channel": allowedChannel}, true)
+			checkEvent(true, true)
+			if len(policyCalls) != 2 {
+				t.Fatal("same-scope policy did not run exactly twice")
+			}
+			checkReply(t, conn, 5, "publish", map[string]any{"channel": allowedChannel, "data": "fixture-private-body"}, false)
+			checkEvent(false, false)
+			var gotLines int
+			for _, line := range strings.Split(strings.TrimSuffix(wireLog.String(), "\n"), "\n") {
+				if line == "" {
+					continue
+				}
+				gotLines++
+				var fields map[string]string
+				if err := json.Unmarshal([]byte(line), &fields); err != nil {
+					t.Fatal("unexpected diagnostic JSON shape")
+				}
+				want := map[string]string{"time": fields["time"], "component": "realtime", "severity": "info", "event": "work_completed"}
+				if fields["event"] == "request_rejected" {
+					want["event"], want["severity"], want["reason"] = "request_rejected", "warning", "not_allowed"
+				}
+				if _, err := time.Parse(time.RFC3339Nano, fields["time"]); err != nil || !maps.Equal(fields, want) {
+					t.Fatal("unexpected fields in Full diagnostics")
+				}
+			}
+			wantLines := 0
+			if mode == "recorded" {
+				wantLines = 6
+			}
+			if gotLines != wantLines {
+				t.Fatalf("Full diagnostic count = %d, want %d", gotLines, wantLines)
+			}
+		})
+	}
 }
 
 func TestFailClosedDefaults(t *testing.T) {

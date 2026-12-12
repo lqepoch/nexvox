@@ -34,7 +34,10 @@ The optional `NEXVOX_LOG_LEVEL` selects `Off`, `Low`, `Medium`, `High`, or
 including an explicitly empty value, fail before binding without echoing the
 value. Diagnostic JSON goes to stderr, never to the stdout origin handshake.
 `Off` suppresses diagnostic records, not fixed CLI error messages or metrics.
-The local host emits a small set of lifecycle records only; even `Full` never
-prints credentials, payloads, identities, addresses, or raw errors. The
-bounded best-effort queue can drop records, and shutdown stops waiting for
-diagnostics after a separate short deadline.
+The local host emits lifecycle records. At Medium and above, the same switch
+also enables fixed WebSocket connection/subscription admission outcomes and
+REST send response outcomes. An admission record is a policy result, not proof
+of a socket handshake. A REST acceptance record is not proof of response
+delivery, message delivery, or durability. Even `Full` never prints credentials, payloads, identities,
+addresses, or raw errors. The bounded best-effort queue can drop records, and
+shutdown stops waiting for diagnostics after a separate short deadline.

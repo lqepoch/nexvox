@@ -216,7 +216,11 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		return errRuntime
 	}
 	defer listener.Close()
-	chat, err := localchat.New(chatConfig(cfg, time.Now().Add(30*time.Minute)))
+	chatSettings := chatConfig(cfg, time.Now().Add(30*time.Minute))
+	if diagnostics != nil {
+		chatSettings.Diagnostics = diagnostics
+	}
+	chat, err := localchat.New(chatSettings)
 	if err != nil {
 		return errRuntime
 	}
