@@ -18,3 +18,10 @@ zero occupied ports. This is an instantaneous, non-atomic snapshot, not a
 socket reservation or a promise of continued availability. Host headroom is shared, and a cgroup namespace can hide outer constraints; an independently verified isolation/allocation remains mandatory. No CPU/memory calibration values are supplied by default.
 
 Before changing the separate runner cap: obtain approved isolated hosts/budgets and verify visible cgroup ancestry and independent coordinator/generator resource ownership, including measured baseline/open FDs, peak RSS/cgroup pressure, socket churn/TIME_WAIT and port availability, CPU quota/throttling and PID/thread accounting (replace the task allowance if profiling requires it). Calibrate with 128→512→1,000, at least three runs each, use fixed overhead plus worst observed per-peer slope and isolate generator saturation from server cost. Publish command, versions, topology, sample counts, and remaining headroom. Require independent source readiness from every worker and the coordinator, exact reconciliation, no wrong-tenant receives, and no missing/duplicate delivery or stranded work. Set and test separate startup, publish, collection and teardown deadlines before each run. Only after those gates may a separately reviewed runner/environment consider 2,000→5,000→10,000, stopping on limit/pressure, lag/error or incomplete teardown; no L2 run, production concurrency or throughput is asserted here.
+
+`Resources.CgroupV2` diagnoses topology and fixed-name controller files
+observed absent at the visible mount root versus below it (leaf or intermediate
+ancestor). Linux defines several of these files only on non-root cgroups; a
+visible mount root can also be namespace-relative. An absent root file does
+not prove a host-root topology or unlimited resources; unreadable/malformed
+files are not reported as absent. These observations never change readiness.

@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ type plan struct{ Peers, Workers, PerPeerKiB, PerWorkerMiB, CoordinatorMiB, Port
 
 type budget struct {
 	PortRangeAfterReservations, TCPBoundEphemeralPorts uint64
+	CgroupV2                                           cgroupV2Diagnostics
 
 	FDSoft, FDSystemFree, MemoryHost, MemoryCgroup, CPUMilli, Ports, PIDFree                            uint64
 	FDSoftKnown, FDSystemKnown, MemoryHostKnown, MemoryCgroupKnown, CPUQuotaKnown, PortsKnown, PIDKnown bool
@@ -116,21 +118,34 @@ func localBudget(ctx context.Context) budget {
 		}
 	}
 	b.CPUMilli = uint64(min(runtime.NumCPU(), runtime.GOMAXPROCS(0))) * 1000
+	b.CgroupV2.Topology = "unavailable-or-unverified"
 	if dir, ok := rootCgroup(ctx); ok {
+		b.CgroupV2.Topology = "visible-mount-root-host-ancestry-unverified"
+		readController := func(dir, file string) []string {
+			path := filepath.Join(dir, file)
+			raw, ok := readRaw(ctx, path)
+			if !ok && ctx.Err() == nil {
+				_, err := os.Stat(path)
+				if errors.Is(err, os.ErrNotExist) {
+					b.CgroupV2.noteAbsent(dir, file)
+				}
+			}
+			return controllerFields(raw, ok)
+		}
 		// Walk only from the process's verified cgroup to its visible mount root.
 		// 仅从已核验的进程控制组向上检查到可见的挂载根。
 		b.MemoryCgroup, b.MemoryCgroupKnown = b.MemoryHost, b.MemoryHostKnown
 		b.CPUQuotaKnown, b.PIDKnown = true, true
 		b.PIDFree = 1 << 48
 		for {
-			cap, used := read(filepath.Join(dir, "memory.max")), read(filepath.Join(dir, "memory.current"))
+			cap, used := readController(dir, "memory.max"), readController(dir, "memory.current")
 			room, ok := headroom(cap, used)
 			if !ok {
 				b.MemoryCgroupKnown = false
 			} else {
 				b.MemoryCgroup = min(b.MemoryCgroup, room)
 			}
-			cpu := read(filepath.Join(dir, "cpu.max"))
+			cpu := readController(dir, "cpu.max")
 			if len(cpu) != 2 {
 				b.CPUQuotaKnown = false
 			} else if period, p := number(cpu[1]); !p || period == 0 {
@@ -142,13 +157,13 @@ func localBudget(ctx context.Context) budget {
 					b.CPUMilli = min(b.CPUMilli, quota*1000/period)
 				}
 			}
-			room, ok = headroom(read(filepath.Join(dir, "pids.max")), read(filepath.Join(dir, "pids.current")))
+			room, ok = headroom(readController(dir, "pids.max"), readController(dir, "pids.current"))
 			if !ok {
 				b.PIDKnown = false
 			} else {
 				b.PIDFree = min(b.PIDFree, room)
 			}
-			if dir == "/sys/fs/cgroup" {
+			if dir == cgroupMount {
 				break
 			}
 			dir = filepath.Dir(dir)
@@ -260,7 +275,7 @@ func rootCgroup(ctx context.Context) (string, bool) {
 			continue
 		}
 		fields := strings.Fields(parts[0])
-		if len(fields) > 4 && fields[3] == "/" && fields[4] == "/sys/fs/cgroup" && strings.HasPrefix(parts[1], "cgroup2 ") {
+		if len(fields) > 4 && fields[3] == "/" && fields[4] == cgroupMount && strings.HasPrefix(parts[1], "cgroup2 ") {
 			found = true
 		}
 	}
@@ -280,7 +295,7 @@ func rootCgroup(ctx context.Context) (string, bool) {
 	if !ok || !strings.HasPrefix(path, "/") || filepath.Clean(path) != path || strings.ContainsAny(path, "\n\r") {
 		return "", false
 	}
-	return filepath.Join("/sys/fs/cgroup", path), ctx.Err() == nil
+	return filepath.Join(cgroupMount, path), ctx.Err() == nil
 }
 
 func main() {
