@@ -46,7 +46,7 @@ func TestPinnedCSharpLocalWorldHistory(t *testing.T) {
 	}
 	publisher, viewer := credential(), credential()
 	doc := map[string]any{"syntheticBearer": publisher, "actor": "publisher", "tenant": "owned", "world": "world", "channel": "channel",
-		"allowSend": true, "allowSubscribe": false, "allowWorldHistory": true, "allowWorldBookmark": true,
+		"allowSend": true, "allowSubscribe": false, "allowWorldHistory": true, "allowWorldBookmark": true, "allowWorldHistoryEdit": true,
 		"worldHistoryViewer": map[string]string{"bearer": viewer, "actor": "viewer"}}
 	fixture := filepath.Join(dir, "fixture.json")
 	raw, err := json.Marshal(doc)
@@ -105,7 +105,7 @@ func TestPinnedCSharpLocalWorldHistory(t *testing.T) {
 	probe := exec.CommandContext(probeCtx, dotnet, assembly)
 	probe.Env, probe.Stdin = env, bytes.NewReader(params)
 	actual, err := probe.Output()
-	if err != nil || string(actual) != "Pinned .NET local World bookmark and summary match actual accepted history and isolated roles.\n" {
+	if err != nil || string(actual) != "Pinned .NET local World bookmark, summary, and correction match the actual isolated roles.\n" {
 		t.Fatalf("pinned managed proof did not complete: %v", err)
 	}
 }

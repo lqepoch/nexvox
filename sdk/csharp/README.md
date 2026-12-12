@@ -42,3 +42,14 @@ verification remains on for
 HTTPS; no redirect, proxy, or cookies are used. See the
 [actual formal local .NET probe](../../tests/interop/csharp-world-history/README.md).
 This does not verify Unity or Vivox runtime compatibility.
+
+
+For a host that explicitly enables the local author-correction overlay, use
+`GetCorrectionAsync(route, messageId)` from a history-viewer instance and
+`ReplaceCorrectionAsync(route, messageId, expectedRevision, body)` from a
+separate author instance. Each uses only the credential configured for that
+instance. A settled message with no correction returns revision zero and null
+body. The host validates scope, roles, visibility, and policy; expected revision
+zero starts a correction. Standard history keeps the original accepted body.
+Corrections are volatile and never recall or republish a message. No automatic
+mutation retry, and no Unity runtime claim.

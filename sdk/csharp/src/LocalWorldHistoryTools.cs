@@ -13,8 +13,15 @@ public sealed record LocalWorldBookmark(string MessageId, string AcceptedAt);
 // 统计保存位置之后已接收的记录，不代表未读消息。
 public sealed record LocalWorldBookmarkSummary(uint NewAcceptedSinceBookmark, bool HasMore);
 
-// Explicit literal-loopback access to the opted-in local World reader only.
-// 仅通过确切回环地址访问明确启用的本地世界读取功能。
+// A volatile versioned correction; not an edit to the original accepted message.
+// 易失的版本化更正，不修改原始已接收消息。
+public sealed record LocalWorldHistoryCorrection(uint Revision, string? Body)
+{
+    public override string ToString() => "LocalWorldHistoryCorrection";
+}
+
+// Explicit literal-loopback access to opted-in local World history tools.
+// 仅通过确切回环地址访问明确启用的本地世界历史工具。
 public sealed class LocalWorldHistoryTools : IDisposable
 {
     private readonly RestClient client;
@@ -39,6 +46,16 @@ public sealed class LocalWorldHistoryTools : IDisposable
 
     public Task<LocalWorldBookmarkSummary> GetSummaryAsync(ChannelRoute route, CancellationToken cancellationToken = default)
         => client.LocalBookmarkSummaryAsync(route, cancellationToken);
+
+    // Requires the server's dedicated history-viewer credential for this instance.
+    // 此实例须使用服务端为历史读取者单独配置的凭据。
+    public Task<LocalWorldHistoryCorrection> GetCorrectionAsync(ChannelRoute route, string messageId,
+        CancellationToken cancellationToken = default) => client.LocalGetCorrectionAsync(route, messageId, cancellationToken);
+
+    // Requires the server's author credential; an ambiguous result is never retried by the SDK.
+    // 必须使用服务端作者凭据；SDK 不会自动重试结果不确定的请求。
+    public Task<uint> ReplaceCorrectionAsync(ChannelRoute route, string messageId, uint expectedRevision, string body,
+        CancellationToken cancellationToken = default) => client.LocalReplaceCorrectionAsync(route, messageId, expectedRevision, body, cancellationToken);
 
     public void Dispose() => client.Dispose();
 
