@@ -60,6 +60,32 @@ type ProtectedSessionStore interface {
 	Read(context.Context, SessionDigest) (IssuedSession, SessionBinding, error)
 }
 
+// SealedSessionLookup is issued internally only during revalidation. Its
+// exact keys address current authority, not cached authorization.
+// SealedSessionLookup 仅由内部重校验流程签发。其确切键指向当前权威，并非缓存授权。
+type SealedSessionLookup struct {
+	digest  SessionDigest
+	tenant  channel.TenantID
+	account UserID
+}
+
+// Keys returns the exact storage keys derived from the original sealed row.
+// Keys 返回从原始封存行得到的确切存储键。
+func (s SealedSessionLookup) Keys() (SessionDigest, channel.TenantID, UserID) {
+	return s.digest, s.tenant, s.account
+}
+
+func (SealedSessionLookup) String() string     { return "[redacted sealed session lookup]" }
+func (s SealedSessionLookup) GoString() string { return s.String() }
+
+// SealedSessionStore optionally rereads the exact issued/current pair in one
+// coherent operation. An attempted optimized read never falls back.
+// SealedSessionStore 可选使用一次一致操作读取确切签发行和当前关联；
+// 一旦尝试此路径，失败时不会回退。
+type SealedSessionStore interface {
+	ReadSealed(context.Context, SealedSessionLookup) (IssuedSession, SessionBinding, error)
+}
+
 // SessionConfig supplies trusted token class and explicit operation and lifetime bounds.
 // SessionConfig 提供可信令牌类别及显式的操作与有效期上限。
 type SessionConfig struct {
@@ -251,7 +277,7 @@ func (s *ProtectedSessions) validateDigest(ctx context.Context, digest SessionDi
 	if _, current := s.sample(ctx); !current {
 		return ActiveSession{}, IssuedSession{}, ErrUnavailable
 	}
-	row, binding, err := s.store.Read(ctx, digest)
+	row, binding, err := s.readForValidation(ctx, digest, ref)
 	now, current := s.sample(ctx)
 	if err != nil || !current {
 		return ActiveSession{}, IssuedSession{}, protectedReadError(current, err)
@@ -277,6 +303,16 @@ func (s *ProtectedSessions) validateDigest(ctx context.Context, digest SessionDi
 		}
 	}
 	return ActiveSession{Actor: row.Actor, ExpiresAt: expires}, row, nil
+}
+
+func (s *ProtectedSessions) readForValidation(ctx context.Context, digest SessionDigest, ref *SessionReference) (IssuedSession, SessionBinding, error) {
+	if ref != nil {
+		if store, ok := s.store.(SealedSessionStore); ok {
+			actor := ref.issued.Actor
+			return store.ReadSealed(ctx, SealedSessionLookup{digest: digest, tenant: actor.Tenant, account: actor.Account})
+		}
+	}
+	return s.store.Read(ctx, digest)
 }
 
 func validSessionBinding(binding SessionBinding, now time.Time) bool {
