@@ -21,6 +21,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 	"github.com/lqepoch/nexvox/internal/platform/transporthost"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
@@ -61,8 +62,8 @@ type Host struct {
 
 // Start takes ownership of an already-bound literal loopback listener even on failure.
 // Start 接管已绑定的字面回环监听器，失败时也负责关闭。
-// The caller retains provider ownership until Wait returns; no provider is selected implicitly.
-// Wait 返回前，提供方仍归调用方所有；不隐式选择提供方。
+// The caller retains provider ownership and must coordinate provider release.
+// 调用方保留提供方所有权，并须协调其释放。
 func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error) {
 	if absentOwner(listener) {
 		return nil, ErrConfig
@@ -81,7 +82,13 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if err != nil {
 		return nil, ErrConfig
 	}
-	exchange, err := httpapi.NewProtectedExchangeHandler(sessions, cfg.Exchange, cfg.Diagnostics)
+	authority, cancelAuthority := context.WithCancel(ctx)
+	defer func() {
+		if !handedOff {
+			cancelAuthority()
+		}
+	}()
+	exchange, err := httpapi.NewProtectedExchangeHandler(ownedExchange{authority, sessions}, cfg.Exchange, cfg.Diagnostics)
 	if err != nil {
 		return nil, ErrConfig
 	}
@@ -153,6 +160,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		case <-host.Done():
 		}
 		drained := phase.BeginDrain()
+		cancelAuthority()
 		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Drain)
 		defer cancel()
 		h.result = host.Shutdown(stop)
@@ -170,8 +178,37 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 func (h *Host) Addr() netip.AddrPort { return h.addr }
 
 // Wait waits for the existing owner to cancel or Serve to finish, plus bounded cleanup.
+// Success confirms admitted HTTP exchanges drained and the realtime node shut down.
+// It does not prove independently owned WSS providers have stopped; an error also
+// leaves HTTP exchange drain unconfirmed.
 // Wait 等待现有所有者取消或 Serve 结束，以及有界清理。
+// 成功确认已准入的 HTTP 交换排空且实时节点关闭，但不证明独立管理的
+// WSS 提供方已停止；返回错误也不能确认 HTTP 交换已排空。
 func (h *Host) Wait() error { <-h.done; return h.result }
+
+// ownedExchange cancels only provider work, preserving HTTP response and WSS drain ownership.
+// ownedExchange 仅取消提供方工作，保留 HTTP 响应及 WSS 排空的所有权。
+type ownedExchange struct {
+	owner    context.Context
+	sessions *identity.ProtectedSessions
+}
+
+func (e ownedExchange) Exchange(request context.Context, credential string, character message.ID) (identity.SessionBearer, time.Time, error) {
+	if e.owner.Err() != nil {
+		return identity.SessionBearer{}, time.Time{}, identity.ErrUnavailable
+	}
+	op, cancel := context.WithCancel(request)
+	defer cancel()
+	unlink := context.AfterFunc(e.owner, cancel)
+	defer unlink()
+	bearer, expiry, err := e.sessions.Exchange(op, credential, character)
+	// Check synchronously rather than depending on the cancellation callback being scheduled.
+	// 同步检查，不依赖取消回调是否已被调度。
+	if e.owner.Err() != nil {
+		return identity.SessionBearer{}, time.Time{}, identity.ErrUnavailable
+	}
+	return bearer, expiry, err
+}
 
 func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 	tcp, ok := raw.(*net.TCPAddr)
