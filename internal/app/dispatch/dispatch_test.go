@@ -343,3 +343,26 @@ func TestConcurrentDispatchersNeverShareAnActiveLease(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchContextCurrentUsesEffectivePublishDeadline(t *testing.T) {
+	effective := time.Now().Add(time.Minute)
+	parent, stopParent := context.WithDeadline(context.Background(), effective)
+	defer stopParent()
+	requested := effective.Add(time.Minute)
+	child, stopChild := context.WithDeadline(parent, requested)
+	defer stopChild()
+	if !dispatchContextCurrent(child, effective.Add(-time.Nanosecond)) ||
+		dispatchContextCurrent(child, effective) ||
+		dispatchContextCurrent(child, effective.Add(time.Nanosecond)) {
+		t.Fatal("effective parent deadline must be exclusive")
+	}
+	stopChild()
+	if dispatchContextCurrent(child, effective.Add(-time.Nanosecond)) {
+		t.Fatal("canceled context appeared current")
+	}
+	open, stopOpen := context.WithDeadline(context.Background(), requested)
+	defer stopOpen()
+	if !dispatchContextCurrent(open, effective) || dispatchContextCurrent(open, requested) {
+		t.Fatal("with an open parent the requested deadline governs")
+	}
+}
