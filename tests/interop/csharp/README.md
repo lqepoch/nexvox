@@ -45,7 +45,7 @@ Each run starts a fresh literal IPv4 loopback server with separate
 synthetic manager and player credentials. It checks that the player
 cannot create the Trade channel, the manager cannot publish, and native
 client publish is denied. The subscribed official C# client must receive a
-single matching message ID and marker body after an authorized REST
+publication with matching message ID and marker body after an authorized REST
 broadcast, with one connect attempt. There is no external endpoint
-parameter, runtime broker or cloud service. This does not verify Unity,
+parameter, external broker or cloud service; the local broker is in-memory. This does not verify Unity,
 Unreal, WebGL, WSS, reconnect, sustained load, or production compatibility.
