@@ -38,6 +38,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 	"github.com/lqepoch/nexvox/internal/platform/localops"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
 
@@ -58,27 +59,28 @@ var (
 )
 
 type fixtureJSON struct {
-	Bearer         string                     `json:"syntheticBearer"`
-	Tenant         string                     `json:"tenant"`
-	World          string                     `json:"world"`
-	Channel        string                     `json:"channel"`
-	Actor          string                     `json:"actor"`
-	AllowSend      bool                       `json:"allowSend"`
-	AllowSubscribe bool                       `json:"allowSubscribe"`
-	Trade          *tradeFixtureJSON          `json:"trade"`
-	Alliance       *allianceFixtureJSON       `json:"alliance"`
-	Guild          *guildFixtureJSON          `json:"guild"`
-	Party          *allianceFixtureJSON       `json:"party"`
-	Raid           *allianceFixtureJSON       `json:"raid"`
-	Map            *locationFixtureJSON       `json:"map"`
-	Proximity      *locationFixtureJSON       `json:"proximity"`
-	OwnBlocks      *ownBlocksFixtureJSON      `json:"ownBlocks"`
-	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
-	WorldMute      *worldMuteFixtureJSON      `json:"worldMute"`
-	System         *systemFixtureJSON         `json:"system"`
-	SensitiveTerms jsontext.Value             `json:"sensitiveTerms,omitempty"`
-	LegacyQuota    jsontext.Value             `json:"legacyWorldAcceptance,omitempty"`
-	MaxTextBytes   jsontext.Value             `json:"maxTextBytes,omitempty"`
+	OperationBudget jsontext.Value             `json:"realtimeOperationBudget,omitempty"`
+	Bearer          string                     `json:"syntheticBearer"`
+	Tenant          string                     `json:"tenant"`
+	World           string                     `json:"world"`
+	Channel         string                     `json:"channel"`
+	Actor           string                     `json:"actor"`
+	AllowSend       bool                       `json:"allowSend"`
+	AllowSubscribe  bool                       `json:"allowSubscribe"`
+	Trade           *tradeFixtureJSON          `json:"trade"`
+	Alliance        *allianceFixtureJSON       `json:"alliance"`
+	Guild           *guildFixtureJSON          `json:"guild"`
+	Party           *allianceFixtureJSON       `json:"party"`
+	Raid            *allianceFixtureJSON       `json:"raid"`
+	Map             *locationFixtureJSON       `json:"map"`
+	Proximity       *locationFixtureJSON       `json:"proximity"`
+	OwnBlocks       *ownBlocksFixtureJSON      `json:"ownBlocks"`
+	WorldBroadcast  *worldBroadcastFixtureJSON `json:"worldBroadcast"`
+	WorldMute       *worldMuteFixtureJSON      `json:"worldMute"`
+	System          *systemFixtureJSON         `json:"system"`
+	SensitiveTerms  jsontext.Value             `json:"sensitiveTerms,omitempty"`
+	LegacyQuota     jsontext.Value             `json:"legacyWorldAcceptance,omitempty"`
+	MaxTextBytes    jsontext.Value             `json:"maxTextBytes,omitempty"`
 
 	AllowWorldHistory     bool                    `json:"allowWorldHistory,omitempty"`
 	WorldBookmarkOrder    jsontext.Value          `json:"worldBookmarkOrder,omitempty"`
@@ -95,6 +97,7 @@ type legacyQuotaFixtureJSON struct {
 }
 
 type fixture struct {
+	operationBudget          *centrifuge.OperationBudgetConfig
 	digest                   [sha256.Size]byte
 	scope                    channel.WorldChannelKey
 	actor                    send.VerifiedActor
@@ -285,7 +288,12 @@ func loadFixture(path string) (fixture, error) {
 		acceptanceQuota = &memory.AcceptanceQuota{Route: scope, Actor: parsed.Actor, MaxMessages: limits.MaxMessages,
 			MaxAcceptedBytes: maxBytes, Window: time.Duration(limits.WindowSeconds) * time.Second}
 	}
+	budget, err := loadOperationBudget(parsed.OperationBudget, optionalTrade != nil && optionalTrade.history != nil)
+	if err != nil {
+		return fixture{}, err
+	}
 	return fixture{
+		operationBudget:  budget,
 		legacyAcceptance: acceptanceQuota,
 		system:           system,
 		contentFilter:    content,
@@ -323,6 +331,7 @@ func localCredentialDigest(raw string) ([sha256.Size]byte, bool) {
 
 func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
 	return localchat.Config{
+		OperationBudget: cfg.operationBudget,
 		Verify: func(ctx context.Context, token string) (localchat.Identity, error) {
 			presented := sha256.Sum256([]byte(token))
 			if ctx.Err() != nil || subtle.ConstantTimeCompare(presented[:], cfg.digest[:]) != 1 ||

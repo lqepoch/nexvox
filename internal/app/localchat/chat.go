@@ -52,6 +52,7 @@ type TradeHistoryConfig struct {
 // Provide a loopback listener and HTTP timeouts in the enclosing server.
 // Config 要求为验证租户提供可信的身份验证器和策略。外部宿主需负责回环监听与 HTTP 超时。
 type Config struct {
+	OperationBudget             *centrifuge.OperationBudgetConfig
 	System                      *systemannouncement.Config
 	Verify                      func(context.Context, string) (Identity, error)
 	Check                       func(context.Context, send.VerifiedActor, channel.WorldChannelKey, authorization.Action) error
@@ -134,6 +135,7 @@ func New(cfg Config) (*Chat, error) {
 	var tradeService *trade.Service
 	var systemService *systemannouncement.Service
 	realtimeConfig := centrifuge.Config{
+		OperationBudget:             cfg.OperationBudget,
 		Authenticate:                verify.authenticateRealtime,
 		AuthorizeSubscribe:          policy.authorizeSubscribe,
 		AuthorizeAllianceSubscribe:  cfg.AuthorizeAllianceSubscribe,

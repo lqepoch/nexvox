@@ -77,6 +77,7 @@ type ProtectedWorldConfig struct {
 // Each nil subscription hook denies its own namespace; nil AttachBroker uses the in-memory broker.
 // 未设置某个订阅授权时拒绝其命名空间内的订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
+	OperationBudget             *OperationBudgetConfig
 	ProtectedWorld              *ProtectedWorldConfig
 	TradeHistory                *TradeHistoryConfig
 	TradeV2Route                channel.RoutingKey
@@ -128,6 +129,15 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	if err := validateTradeHistory(cfg); err != nil {
 		return nil, err
+	}
+	var budgetConfig *OperationBudgetConfig
+	if budget := cfg.OperationBudget; budget != nil {
+		if !budget.Valid() || cfg.ProtectedWorld != nil ||
+			budget.TradeHistory != (OperationLimit{}) && cfg.TradeHistory == nil {
+			return nil, errors.New("centrifuge: invalid local operation budget")
+		}
+		copy := *budget
+		budgetConfig = &copy
 	}
 	var tradeHistory TradeHistoryConfig
 	if cfg.TradeHistory != nil {
@@ -191,6 +201,16 @@ func New(cfg Config) (*Adapter, error) {
 	node.OnConnect(func(client *upstream.Client) {
 		connected, verified := client.Context().Value(subjectKey{}).(connectionSubject)
 		subject := connected.subject
+		var subscribeBudget, historyBudget *operationBucket
+		if verified && budgetConfig != nil {
+			budget := newConnectionOperationBudget(budgetConfig)
+			if budget.subscribe.limit.Rate != 0 {
+				subscribeBudget = &budget.subscribe
+			}
+			if budget.history.limit.Rate != 0 {
+				historyBudget = &budget.history
+			}
+		}
 		client.OnSubscribe(func(event upstream.SubscribeEvent, reply upstream.SubscribeCallback) {
 			if !verified || !validSubject(subject, time.Now()) {
 				recordAdmission(cfg.Diagnostics, false)
@@ -210,6 +230,19 @@ func New(cfg Config) (*Adapter, error) {
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
 				return
 			}
+			if subscribeBudget != nil {
+				allowed := subscribeBudget.take(time.Now)
+				if policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
+					recordAdmission(cfg.Diagnostics, false)
+					reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
+					return
+				}
+				if !allowed {
+					recordOperationBudget(cfg.Diagnostics)
+					reply(upstream.SubscribeReply{}, upstream.ErrorTooManyRequests)
+					return
+				}
+			}
 			recordAdmission(cfg.Diagnostics, true)
 			reply(tradeV2Reply(cfg.TradeV2Route, event.Channel), nil)
 		})
@@ -222,12 +255,15 @@ func New(cfg Config) (*Adapter, error) {
 				}
 				ctx, cancel := context.WithTimeout(client.Context(), policyTimeout)
 				defer cancel()
-				result, err := readTradeHistory(ctx, tradeHistory, subject, event, func(topic string, filter upstream.HistoryFilter) (upstream.HistoryResult, error) {
+				result, err := readTradeHistory(ctx, tradeHistory, subject, event, historyBudget, func(topic string, filter upstream.HistoryFilter) (upstream.HistoryResult, error) {
 					return node.History(topic, upstream.WithHistoryFilter(filter))
 				})
-				if cfg.Diagnostics != nil && errors.Is(err, upstream.ErrorInternal) {
+				switch {
+				case errors.Is(err, upstream.ErrorTooManyRequests):
+					recordOperationBudget(cfg.Diagnostics)
+				case cfg.Diagnostics != nil && errors.Is(err, upstream.ErrorInternal):
 					cfg.Diagnostics.TryLog(logging.Event{Module: logging.Realtime, Code: logging.DependencyUnavailable, Reason: logging.DependencyFailed})
-				} else {
+				default:
 					recordAdmission(cfg.Diagnostics, err == nil)
 				}
 				reply(result, err)
