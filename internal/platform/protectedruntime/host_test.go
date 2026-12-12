@@ -1,0 +1,139 @@
+package protectedruntime
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/tls"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+)
+
+type guardedListener struct {
+	addr     net.Addr
+	accepted bool
+	closed   bool
+}
+
+func (l *guardedListener) Accept() (net.Conn, error) {
+	l.accepted = true
+	return nil, errors.New("unexpected listener activation")
+}
+func (l *guardedListener) Close() error   { l.closed = true; return nil }
+func (l *guardedListener) Addr() net.Addr { return l.addr }
+
+type neverAuthority struct {
+	identity.CognitoAccount
+	identity.ProtectedSessionStore
+}
+
+func TestProtectedRuntimeRefusesIncompleteStartupAndClosesOwnedListener(t *testing.T) {
+	tenant, _ := channel.ParseTenantID("fixture")
+	issuer, _ := message.ParseID("local-fixture")
+	audience, _ := message.ParseID("test-user")
+	config := Config{
+		Accounts: neverAuthority{}, Sessions: neverAuthority{},
+		Session:     identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: time.Minute, Timeout: time.Second},
+		Certificate: tls.Certificate{Certificate: [][]byte{{1}}, PrivateKey: struct{}{}},
+		Exchange:    time.Second, ReadHeader: time.Second, ReadRequest: time.Second, Write: time.Second, Idle: time.Second, Drain: time.Second,
+		Authorize: func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error {
+			t.Fatal("unexpected authorization")
+			return nil
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		addr *net.TCPAddr
+		stop bool
+		edit func(*Config)
+	}{
+		{"missing certificate", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 4321}, false, func(c *Config) { c.Certificate = tls.Certificate{} }},
+		{"wildcard", &net.TCPAddr{IP: net.IP{0, 0, 0, 0}, Port: 4321}, false, func(*Config) {}},
+		{"other loopback", &net.TCPAddr{IP: net.IP{127, 0, 0, 2}, Port: 4321}, false, func(*Config) {}},
+		{"canceled", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 4321}, true, func(*Config) {}},
+		{"typed nil account", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 4321}, false, func(c *Config) { c.Accounts = (*neverAuthority)(nil) }},
+		{"typed nil store", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 4321}, false, func(c *Config) { c.Sessions = (*neverAuthority)(nil) }},
+		{"typed nil signer", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 4321}, false, func(c *Config) { c.Certificate.PrivateKey = (*ecdsa.PrivateKey)(nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := config
+			tc.edit(&settings)
+			if len(tc.name) >= len("typed nil") && tc.name[:len("typed nil")] == "typed nil" && validConfig(settings) {
+				t.Fatal("typed nil passed config validation")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.stop {
+				cancel()
+			}
+			listener := &guardedListener{addr: tc.addr}
+			if h, err := Start(ctx, listener, settings); h != nil || err != ErrConfig || !listener.closed || listener.accepted {
+				t.Fatal("incomplete protected startup exposed work or failed to close owned listener")
+			}
+		})
+	}
+}
+
+func TestProtectedHTTPSRejectsForwardedPlainOrForeignIngress(t *testing.T) {
+	addr := netip.MustParseAddrPort("127.0.0.1:4550")
+	handler := localHTTPS(addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, tc := range []struct {
+		name, peer, host, origin string
+		isTLS, forwarded         bool
+		allowed                  bool
+	}{
+		{"exact", "127.0.0.1:12000", addr.String(), "", true, false, true},
+		{"same origin", "127.0.0.1:12000", addr.String(), "https://" + addr.String(), true, false, true},
+		{"plaintext", "127.0.0.1:12000", addr.String(), "", false, false, false},
+		{"wrong peer", "192.0.2.8:12000", addr.String(), "", true, false, false},
+		{"wrong host", "127.0.0.1:12000", "other.invalid", "", true, false, false},
+		{"wrong origin", "127.0.0.1:12000", addr.String(), "https://other.invalid", true, false, false},
+		{"forwarded", "127.0.0.1:12000", addr.String(), "", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/local", nil)
+			r.RemoteAddr = tc.peer
+			if tc.isTLS {
+				r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
+			}
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.forwarded {
+				r.Header.Set("X-Forwarded-For", "127.0.0.1")
+			}
+			handler.ServeHTTP(w, r)
+			if tc.allowed && w.Code != http.StatusNoContent || !tc.allowed && (w.Code != http.StatusForbidden || w.Header().Get("Cache-Control") != "private, no-store") {
+				t.Fatalf("unexpected status %d", w.Code)
+			}
+		})
+	}
+}
+
+func TestProtectedRuntimeRejectsTypedNilOwners(t *testing.T) {
+	var listener *guardedListener
+	var authority *neverAuthority
+	var signer *ecdsa.PrivateKey
+	if host, err := Start(t.Context(), listener, Config{}); host != nil || err != ErrConfig {
+		t.Fatal("typed nil listener did not fail safely")
+	}
+	for _, owner := range []any{identity.CognitoAccount(authority), identity.ProtectedSessionStore(authority), signer} {
+		if !absentOwner(owner) {
+			t.Fatal("typed nil owner survived startup boundary")
+		}
+	}
+	if validCertificate(netip.MustParseAddrPort("127.0.0.1:4321"), tls.Certificate{PrivateKey: signer}, time.Now()) {
+		t.Fatal("typed nil signer admitted")
+	}
+}
