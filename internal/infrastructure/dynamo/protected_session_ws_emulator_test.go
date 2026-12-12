@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,12 +36,64 @@ type protectedCodec struct {
 
 type protectedWireReadCounts struct {
 	*protectedWriteBarrier
-	point atomic.Int64
+	point          atomic.Int64
+	sealed         atomic.Int64
+	delayNext      atomic.Bool
+	lateObserved   atomic.Bool
+	invalidRequest atomic.Bool
+	pairMu         sync.Mutex
+	pair           [2][3]string
 }
 
 func (b *protectedWireReadCounts) GetItem(ctx context.Context, input *dynamodb.GetItemInput, opt ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	b.point.Add(1)
 	return b.Client.GetItem(ctx, input, opt...)
+}
+
+func (b *protectedWireReadCounts) TransactGetItems(ctx context.Context, input *dynamodb.TransactGetItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
+	if len(input.TransactItems) != 2 {
+		b.invalidRequest.Store(true)
+		return nil, identity.ErrUnavailable
+	}
+	var pair [2][3]string
+	for i, item := range input.TransactItems {
+		if item.Get == nil || len(item.Get.Key) != 2 {
+			b.invalidRequest.Store(true)
+			return nil, identity.ErrUnavailable
+		}
+		pair[i] = [3]string{aws.ToString(item.Get.TableName), getString(item.Get.Key, "pk"), getString(item.Get.Key, "sk")}
+	}
+	b.pairMu.Lock()
+	if b.pair == ([2][3]string{}) {
+		b.pair = pair
+	}
+	if pair != b.pair {
+		b.invalidRequest.Store(true)
+	}
+	b.pairMu.Unlock()
+
+	if len(opts) != 0 {
+		b.sealed.Add(1)
+		var settings dynamodb.Options
+		for _, apply := range opts {
+			apply(&settings)
+		}
+		deadline, bounded := ctx.Deadline()
+		if !bounded || time.Until(deadline) > time.Second || settings.Retryer == nil ||
+			settings.Retryer.MaxAttempts() != 1 || settings.RetryMaxAttempts != 1 {
+			b.invalidRequest.Store(true)
+			return nil, identity.ErrUnavailable
+		}
+	}
+	out, err := b.protectedWriteBarrier.TransactGetItems(ctx, input, opts...)
+	if err == nil && out != nil && b.delayNext.CompareAndSwap(true, false) {
+		// The owned real read completed, but this response arrives after the
+		// authorization budget. No canceled response may become a grant.
+		// 自主管理的真实读取已完成，但响应到达时权限预算已超时，不能变成授权。
+		<-ctx.Done()
+		b.lateObserved.Store(errors.Is(ctx.Err(), context.DeadlineExceeded))
+	}
+	return out, err
 }
 
 func TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions(t *testing.T) {
@@ -230,21 +283,30 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec) {
 		}
 	}
 	connection := exchange(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: bearer.Reveal()}})
-	if connection.Error != nil || connection.Connect == nil || reads.Load() != 1 || wireReads.point.Load() != 1 {
+	if connection.Error != nil || connection.Connect == nil || reads.Load() != 1 || wireReads.point.Load() != 1 ||
+		wireReads.sealed.Load() != 0 || wireReads.invalidRequest.Load() {
 		t.Fatal("opaque CONNECT did not verify once")
 	}
 	subscribe(2, public, true)
 	subscribe(3, foreignAlias, false)
 	subscribe(4, otherWorldAlias, false)
-	if reads.Load() != 2 || wireReads.point.Load() != 2 || policyCalls.Load() != 1 {
+	if reads.Load() != 2 || wireReads.point.Load() != 1 || wireReads.sealed.Load() != 1 ||
+		policyCalls.Load() != 1 || wireReads.invalidRequest.Load() {
 		t.Fatal("foreign scope reached authority or positive scope skipped its gate")
 	}
 	if err := rt.Publish(ctx, public, []byte(`{"marker":"disabled"}`)); err == nil {
 		t.Fatal("protected fresh admission unexpectedly enabled fanout")
 	}
-	rotateOnRead.Store(true)
+	wireReads.delayNext.Store(true)
 	subscribe(5, next, false)
-	if !cutover.Load() || reads.Load() != 3 || wireReads.point.Load() != 3 || policyCalls.Load() != 1 {
+	if !wireReads.lateObserved.Load() || reads.Load() != 3 || wireReads.point.Load() != 1 ||
+		wireReads.sealed.Load() != 2 || policyCalls.Load() != 1 || wireReads.invalidRequest.Load() {
+		t.Fatal("late real response was not denied exactly once without discovery fallback")
+	}
+	rotateOnRead.Store(true)
+	subscribe(6, next, false)
+	if !cutover.Load() || reads.Load() != 4 || wireReads.point.Load() != 1 || wireReads.sealed.Load() != 3 ||
+		policyCalls.Load() != 1 || wireReads.invalidRequest.Load() {
 		t.Fatal("fresh same-world subscription did not deny current authority cutover")
 	}
 }

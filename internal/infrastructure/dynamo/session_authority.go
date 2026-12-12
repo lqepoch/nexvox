@@ -38,6 +38,7 @@ type SessionAuthority struct {
 }
 
 var _ identity.ProtectedSessionStore = (*SessionAuthority)(nil)
+var _ identity.SealedSessionStore = (*SessionAuthority)(nil)
 
 // NewSessionAuthority requires a dedicated operator-selected table and a bounded client.
 // NewSessionAuthority 要求运营方选定专用数据表及有界客户端。
@@ -114,10 +115,38 @@ func (s *SessionAuthority) Read(ctx context.Context, digest identity.SessionDige
 		return identity.IssuedSession{}, identity.SessionBinding{}, err
 	}
 	bindingKey := protectedBindingKey(discovery.Actor.Tenant, discovery.Actor.Account)
+	return s.readPair(ctx, key, bindingKey, &discovery)
+}
+
+// ReadSealed uses exactly one transaction addressed by immutable sealed keys.
+// The identity layer still validates the original row, current binding, and expiry.
+// ReadSealed 通过不可变的密封键执行一次事务；身份层仍需校验原签发行、当前关联及有效期。
+func (s *SessionAuthority) ReadSealed(ctx context.Context, lookup identity.SealedSessionLookup) (identity.IssuedSession, identity.SessionBinding, error) {
+	digest, tenant, account := lookup.Keys()
+	if digest == (identity.SessionDigest{}) || tenant.String() == "" || account.String() == "" {
+		return identity.IssuedSession{}, identity.SessionBinding{}, identity.ErrNoBinding
+	}
+	row, binding, err := s.readPair(ctx, protectedSessionKey(digest), protectedBindingKey(tenant, account), nil, func(o *dynamodb.Options) {
+		o.Retryer = aws.NopRetryer{}
+		o.RetryMaxAttempts = 1
+	})
+	if err != nil {
+		return identity.IssuedSession{}, identity.SessionBinding{}, err
+	}
+	if row.Actor.Tenant != tenant || row.Actor.Account != account {
+		return identity.IssuedSession{}, identity.SessionBinding{}, identity.ErrUnavailable
+	}
+	return row, binding, nil
+}
+
+func (s *SessionAuthority) readPair(ctx context.Context, key, bindingKey map[string]types.AttributeValue, discovery *identity.IssuedSession, opts ...func(*dynamodb.Options)) (identity.IssuedSession, identity.SessionBinding, error) {
+	if !sessionAuthorityContext(ctx) {
+		return identity.IssuedSession{}, identity.SessionBinding{}, identity.ErrUnavailable
+	}
 	out, err := s.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: []types.TransactGetItem{
 		{Get: &types.Get{TableName: aws.String(s.authorityTable), Key: key}},
 		{Get: &types.Get{TableName: aws.String(s.authorityTable), Key: bindingKey}},
-	}})
+	}}, opts...)
 	if ctx.Err() != nil || err != nil || out == nil || len(out.Responses) != 2 {
 		return identity.IssuedSession{}, identity.SessionBinding{}, identity.ErrUnavailable
 	}
@@ -125,7 +154,7 @@ func (s *SessionAuthority) Read(ctx context.Context, digest identity.SessionDige
 	if err != nil {
 		return identity.IssuedSession{}, identity.SessionBinding{}, err
 	}
-	if row != discovery {
+	if discovery != nil && row != *discovery {
 		return identity.IssuedSession{}, identity.SessionBinding{}, identity.ErrUnavailable
 	}
 	binding, err := readProtectedBinding(out.Responses[1].Item, bindingKey)
