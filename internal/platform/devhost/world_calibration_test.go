@@ -3,11 +3,16 @@
 package devhost
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -23,17 +28,43 @@ import (
 )
 
 func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
-	if os.Getenv("NEXVOX_LOCAL_WORLD_CALIBRATION") != "1" {
+	profile := os.Getenv("NEXVOX_LOCAL_WORLD_CALIBRATION")
+	switch profile {
+	case "":
 		t.Skip("opt-in formal local World Class A calibration")
+	case "1", "wss-baseline":
+	default:
+		t.Fatal("unknown formal World calibration profile")
 	}
 	t.Setenv(logLevelEnv, "Low")
 	const peers, events = worldCalibrationPeers, worldCalibrationEvents
 	const phaseBudget = 16 * time.Second
 	const period = 500 * time.Millisecond
 	bin, file, token := prepareWorldCalibration(t)
-	origin, stop := liveLocalCommand(t, bin, file)
+	var origin string
+	var stop func()
+	var secure *worldCalibrationTLS
+	if profile == "wss-baseline" {
+		cert, key, roots := newLocalTLSFixture(t, net.IPv4(127, 0, 0, 1))
+		endpoint, stopTLS := startFormalLocalTLS(t, bin, file, cert, key)
+		origin, stop = "https://"+endpoint.String(), stopTLS
+		secure = &worldCalibrationTLS{endpoint: endpoint, config: &tls.Config{
+			RootCAs: roots, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
+		}}
+	} else {
+		origin, stop = liveLocalCommand(t, bin, file)
+	}
 	defer stop()
-	defer http.DefaultClient.CloseIdleConnections()
+	if secure != nil {
+		secure.client = &http.Client{
+			Transport:     &http.Transport{TLSClientConfig: secure.config, DialContext: secure.dial},
+			Timeout:       2 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		defer secure.client.CloseIdleConnections()
+	} else {
+		defer http.DefaultClient.CloseIdleConnections()
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), phaseBudget)
 	defer cancel()
 	inboxes := make([]<-chan worldCalibrationFrame, peers)
@@ -41,7 +72,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 	setupStart := time.Now()
 	for i := range inboxes {
 		var closePeer func()
-		inboxes[i], closePeer = startWorldCalibrationPeer(t, ctx, origin, token, i, &failures, nil)
+		inboxes[i], closePeer = startWorldCalibrationPeerWithTLS(t, ctx, origin, token, i, &failures, nil, secure)
 		defer closePeer()
 	}
 	setup := time.Since(setupStart)
@@ -60,6 +91,11 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		}{body})
 		if err != nil || ctx.Err() != nil {
 			t.Fatal("calibration publication not started")
+		}
+		if secure != nil {
+			id := secure.publish(t, ctx, token, request)
+			item.ack = time.Since(item.start)
+			return id, item
 		}
 		status, receipt, _ := tradePost(t, origin, worldDirectPath, token, string(request), false)
 		item.ack = time.Since(item.start)
@@ -134,6 +170,10 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 	}
 	slices.Sort(acks)
 	slices.Sort(latencies)
+	if secure != nil {
+		t.Logf("transport=wss tls=1.3 http_ack_samples=%d callback_samples=%d http_p99=%s publish_start_to_callback_p99=%s",
+			len(acks), len(latencies), acks[(99*len(acks)+99)/100-1], latencies[(99*len(latencies)+99)/100-1])
+	}
 	t.Logf("local_only=true fixture_accounts=1 sockets=%d setup=%s warmup=1/%d warmup_elapsed=%s scheduled_publications_per_s=2 confirmed_http=%d timed_unique=%d timed_expected=%d terminal=1/%d missing=0 duplicate=0 unexpected=0 sdk_errors=0 through_terminal=true last_data_callback_since_start=%s http_p95=%s publish_start_to_callback_p95=%s",
 		peers, setup, peers, warmupElapsed, len(acks), len(latencies), peers*events, peers, latest.Sub(epoch),
 		acks[(95*len(acks)+99)/100-1], latencies[(95*len(latencies)+99)/100-1])
@@ -184,11 +224,30 @@ func startWorldCalibrationPeer(t *testing.T, ctx context.Context, origin, token 
 	dial func(context.Context, string, string) (net.Conn, error),
 ) (<-chan worldCalibrationFrame, func()) {
 	t.Helper()
+	return startWorldCalibrationPeerWithTLS(t, ctx, origin, token, i, failures, dial, nil)
+}
+
+func startWorldCalibrationPeerWithTLS(t *testing.T, ctx context.Context, origin, token string, i int, failures *atomic.Int64,
+	dial func(context.Context, string, string) (net.Conn, error), secure *worldCalibrationTLS,
+) (<-chan worldCalibrationFrame, func()) {
+	t.Helper()
+	var tlsConfig *tls.Config
+	if secure != nil {
+		tlsConfig = secure.config
+		var attempted atomic.Bool
+		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if !attempted.CompareAndSwap(false, true) {
+				failures.Add(1)
+				return nil, errors.New("unexpected local WSS reconnect")
+			}
+			return secure.dial(ctx, network, address)
+		}
+	}
 	inbox := make(chan worldCalibrationFrame, worldCalibrationEvents+2)
 	peer := sdk.NewJsonClient("ws"+strings.TrimPrefix(origin, "http")+socketPath, sdk.Config{
 		Token: token, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, HandshakeTimeout: 2 * time.Second,
-		NetDialContext: dial,
-		Proxy:          func(*http.Request) (*url.URL, error) { return nil, nil },
+		NetDialContext: dial, TLSConfig: tlsConfig,
+		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
 	})
 	t.Cleanup(peer.Close)
 
@@ -233,4 +292,45 @@ func startWorldCalibrationPeer(t *testing.T, ctx context.Context, origin, token 
 	_, err = peer.Publish(ctx, topic, []byte(`{}`))
 	requireSDKPermissionDenied(t, err)
 	return inbox, peer.Close
+}
+
+type worldCalibrationTLS struct {
+	endpoint netip.AddrPort
+	config   *tls.Config
+	client   *http.Client
+}
+
+func (o *worldCalibrationTLS) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if network != "tcp" || address != o.endpoint.String() || o.endpoint.Addr() != netip.MustParseAddr("127.0.0.1") || o.endpoint.Port() == 0 {
+		return nil, errors.New("unexpected local calibration endpoint")
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp4", address)
+}
+
+func (o *worldCalibrationTLS) publish(t *testing.T, ctx context.Context, token string, body []byte) string {
+	t.Helper()
+	// A non-rewindable body and no idempotency key prevent request replay by the HTTP transport.
+	// 不可回卷的请求体和无幂等键可避免 HTTP 传输层重发请求。
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://"+o.endpoint.String()+worldDirectPath, io.NopCloser(bytes.NewReader(body)))
+	if err != nil {
+		t.Fatal("create owned calibration HTTPS request")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := o.client.Do(req)
+	if err != nil {
+		t.Fatal("calibration HTTPS request unconfirmed (not retried)")
+	}
+	defer resp.Body.Close()
+	var receipt struct {
+		ID     string `json:"message_id"`
+		Status string `json:"status"`
+	}
+	if resp.StatusCode != http.StatusOK || resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 ||
+		resp.TLS.NegotiatedProtocol != "http/1.1" || len(resp.TLS.VerifiedChains) == 0 ||
+		json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&receipt) != nil || receipt.ID == "" || receipt.Status != "published" {
+		t.Fatal("calibration HTTPS publication unconfirmed (not retried)")
+	}
+	return receipt.ID
 }
