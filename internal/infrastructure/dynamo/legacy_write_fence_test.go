@@ -98,7 +98,7 @@ func TestDynamoDBLocalFencedLegacyRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial := r.legacyFence.key()
+	initial := r.writeFence.key()
 	initial["schema"], initial["tenant"], initial["world"], initial["channel"] = str(legacyWriterFenceSchema), str("tenant"), str("world"), str("history")
 	initial["write_profile"], initial["writer_epoch"] = str(legacyWriterProfile), number(7)
 	if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: initial}); err != nil {
@@ -118,7 +118,7 @@ func TestDynamoDBLocalFencedLegacyRepository(t *testing.T) {
 		t.Fatalf("current acceptance not confirmed: %v", err)
 	}
 	originalReceipt := c.request.TransactItems[3].Put.Item
-	if _, err := client.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &table, Key: r.legacyFence.key(),
+	if _, err := client.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &table, Key: r.writeFence.key(),
 		ConditionExpression: aws.String("#e = :old"), UpdateExpression: aws.String("SET #e = :next"),
 		ExpressionAttributeNames: map[string]string{"#e": "writer_epoch"}, ExpressionAttributeValues: map[string]types.AttributeValue{":old": number(7), ":next": number(8)},
 	}); err != nil {
