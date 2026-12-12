@@ -4,6 +4,18 @@ Architecture must be reviewed before business source. Source of truth: open issu
 
 Use format, test, vet, race and warranted integration/security/perf evidence; log commit/environment/result/skip reasons. Do not deploy, create paid AWS resources, alter branch safeguards, or use pretend results. Protected branches only receive approved PRs.
 
+## Architecture gate before implementation
+
+Record this review in the issue or a linked architecture note **before** writing implementation code. A contained change can use one short review; a cross-boundary change requires a design or ADR and a migration plan.
+
+1. **Current state:** identify exact `main`, the mounted entry point, module/data owners and current evidence. Distinguish implemented-and-mounted, fixture-only, unmapped, and intentionally out of scope.
+2. **Alternatives:** compare keeping the current boundary, changing it in place, and replacing or removing it. Say why the chosen shape fits better and who owns each file or contract. Existing architecture is not a constraint on a justified refactor.
+3. **Invariants:** record authorization, tenant isolation, compatibility, bounded memory/work, concurrency, lifecycle, dependency failure, diagnostics and durability where relevant. Identify changes that require new approval or unavailable environments.
+4. **Migration and verification:** define coexistence or cutover, rollback or withdrawal of guarantees, ordinary real entry-point tests, and evidence limits. Do not design compatibility or rollout around unverified behavior.
+5. **Review outcome:** record the selected option and why, under the same tracked issue. Only then start implementation. Reopen the review before following a materially different scope uncovered in testing.
+
+[The Centrifugo OSS/PRO reference matrix](../architecture/centrifugo-reference.md) is a planning input, not a dependency, waiver, or parity claim.
+
 ## Reproducible foundation check
 
 Use Go 1.27.5 or the approved patched successor and configure writable Go build/module caches in sandboxes. Install it from the official Go release with its published checksum. Run `make check` (format, vet, standard and race tests, module verification) and run `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...`. Protected-branch and hosted CI results must be read separately from local proof.
