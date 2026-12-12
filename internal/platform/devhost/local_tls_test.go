@@ -225,6 +225,12 @@ func TestActualNexVoxLocalTLS(t *testing.T) {
 
 func startFormalLocalTLS(t *testing.T, exe, fixture, cert, key string) (netip.AddrPort, func()) {
 	t.Helper()
+	addr, _, stop := startFormalLocalTLSOwned(t, exe, fixture, cert, key)
+	return addr, stop
+}
+
+func startFormalLocalTLSOwned(t *testing.T, exe, fixture, cert, key string) (netip.AddrPort, int, func()) {
+	t.Helper()
 	cmd := exec.CommandContext(t.Context(), exe, "--mode", "local", "--fixture", fixture,
 		"--bind", "127.0.0.1:0", "--tls-cert", cert, "--tls-key", key)
 	cmd.Env = []string{logLevelEnv + "=Low"}
@@ -266,7 +272,7 @@ func startFormalLocalTLS(t *testing.T, exe, fixture, cert, key string) (netip.Ad
 			stop()
 			t.Fatal("formal TLS command did not announce its literal HTTPS endpoint")
 		}
-		return addr, stop
+		return addr, cmd.Process.Pid, stop
 	case <-exited:
 		stopped = true
 		t.Fatal("formal TLS command did not start")
@@ -274,7 +280,7 @@ func startFormalLocalTLS(t *testing.T, exe, fixture, cert, key string) (netip.Ad
 		stop()
 		t.Fatal("formal TLS readiness timeout")
 	}
-	return netip.AddrPort{}, stop
+	return netip.AddrPort{}, 0, stop
 }
 
 func newLocalTLSFixture(t *testing.T, ip net.IP) (string, string, *x509.CertPool) {
