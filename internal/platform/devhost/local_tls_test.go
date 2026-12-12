@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -278,6 +279,12 @@ func startFormalLocalTLS(t *testing.T, exe, fixture, cert, key string) (netip.Ad
 
 func newLocalTLSFixture(t *testing.T, ip net.IP) (string, string, *x509.CertPool) {
 	t.Helper()
+	cert, key, roots, _ := newLocalTLSFixtureWithCA(t, ip)
+	return cert, key, roots
+}
+
+func newLocalTLSFixtureWithCA(t *testing.T, ip net.IP) (string, string, *x509.CertPool, string) {
+	t.Helper()
 	newKey := func() *ecdsa.PrivateKey {
 		t.Helper()
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -288,7 +295,7 @@ func newLocalTLSFixture(t *testing.T, ip net.IP) (string, string, *x509.CertPool
 	}
 	caKey, leafKey := newKey(), newKey()
 	now := time.Now()
-	caTemplate := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+	caTemplate := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "NexVox ephemeral local root"}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	caBytes, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
 	if err != nil {
@@ -298,7 +305,7 @@ func newLocalTLSFixture(t *testing.T, ip net.IP) (string, string, *x509.CertPool
 	if err != nil {
 		t.Fatal("parse ephemeral fixture trust root")
 	}
-	leafTemplate := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: caTemplate.NotBefore, NotAfter: caTemplate.NotAfter,
+	leafTemplate := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "NexVox ephemeral local leaf"}, NotBefore: caTemplate.NotBefore, NotAfter: caTemplate.NotAfter,
 		IPAddresses: []net.IP{ip}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	leaf, err := x509.CreateCertificate(rand.Reader, leafTemplate, root, &leafKey.PublicKey, caKey)
 	if err != nil {
@@ -309,12 +316,13 @@ func newLocalTLSFixture(t *testing.T, ip net.IP) (string, string, *x509.CertPool
 		t.Fatal("encode ephemeral leaf key")
 	}
 	area := t.TempDir()
-	cert, key := filepath.Join(area, "leaf.pem"), filepath.Join(area, "leaf-key.pem")
+	cert, key, rootPath := filepath.Join(area, "leaf.pem"), filepath.Join(area, "leaf-key.pem"), filepath.Join(area, "root.pem")
 	if os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf}), 0600) != nil ||
-		os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: priv}), 0600) != nil {
+		os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: priv}), 0600) != nil ||
+		os.WriteFile(rootPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caBytes}), 0600) != nil {
 		t.Fatal("write owner-only TLS fixture")
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
-	return cert, key, roots
+	return cert, key, roots, rootPath
 }
