@@ -384,3 +384,24 @@ Rejection uses the existing generic result: 403 for legacy sends and concealed
 idempotency key; a separately submitted corrected body can use that key. This
 does not review previously accepted messages or implement private-message or GM
 moderation. Terms and message bodies are not diagnostic fields.
+
+### Optional legacy World acceptance quota / 可选旧版世界消息接收配额
+
+The owner-only fixture may set `"legacyWorldAcceptance": {"maxMessages": 4,
+"windowSeconds": 10}` for its existing exact actor and World room.
+`maxMessages` is 1–256; `windowSeconds` is a whole number from 1–60.
+The local window starts on its first new acceptance and resets on process
+restart. Omission preserves historical behavior. Direct World, Trade, and
+System retain their own independent budgets.
+
+Authorization and moderation still apply to each request. An authorized exact
+retry returns its original receipt without charging another slot; a changed
+request under the same key remains a conflict. A new otherwise-valid send
+over quota returns `429` with a positive whole-second `Retry-After`. Retry
+the same logical key and payload if needed. This scope is not an inbound
+request limiter, semantic duplicate filter, or cross-node quota.
+
+属主专用夹具可配置此配额，仅限制已有确切主体与频道的旧版世界消息接口。
+配额只统计新接收，进程重启后重置；不影响直接世界发布、交易或系统公告。
+获准的相同重放仍返回原回执，冲突仍拒绝。超额的新请求返回 `429` 与正整数秒
+`Retry-After`。这不是入站请求限流、正文重复判定或跨节点配额。

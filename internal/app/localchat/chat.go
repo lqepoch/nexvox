@@ -343,7 +343,10 @@ type restSender struct{ service *send.Service }
 func (r restSender) SendMessage(ctx context.Context, request httpapi.SendCommand) (httpapi.SendReceipt, error) {
 	result, err := r.service.Send(ctx, send.VerifiedActor{Tenant: request.Actor.Tenant, Subject: request.Actor.Subject},
 		send.Command{Route: request.Channel, IdempotencyKey: request.IdempotencyKey, Body: request.Body})
+	var limited send.RateLimited
 	switch {
+	case errors.As(err, &limited):
+		return httpapi.SendReceipt{}, httpapi.SendRateLimited{RetryAfter: limited.RetryAfter}
 	case err == nil:
 		return httpapi.SendReceipt{ID: result.MessageID, Delivery: result.Delivery}, nil
 	case errors.Is(err, send.ErrDenied):

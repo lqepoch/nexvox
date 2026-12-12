@@ -26,7 +26,7 @@
       "post": {
         "operationId": "SendMessage",
         "summary": "Send a world-local channel message\n发送世界内频道消息",
-        "description": "Authorize the route and payload before acceptance or idempotent replay. Report success only after the applicable acceptance fence; later delivery is asynchronous.\n接收或幂等重放前须对路由和载荷授权。通过适用的接收关口后才能返回成功，后续投递是异步的。",
+        "description": "Authorize the route and payload before acceptance or idempotent replay. Report success only after the applicable acceptance fence; later delivery is asynchronous.\n接收或幂等重放前须对路由和载荷授权。通过适用的接收关口后才能返回成功，后续投递是异步的。\nOptional local accepted-message quota can return 429 with a positive whole-second Retry-After up to 60 for an otherwise admissible new append. An authorized matching replay does not spend the quota.\n可选本地接收配额可对本可接收的新请求返回 429，并提供最多 60 的正整数秒 Retry-After。获准的相同重放不占额度。",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"

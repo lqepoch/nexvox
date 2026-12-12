@@ -76,6 +76,12 @@ type fixtureJSON struct {
 	WorldMute      *worldMuteFixtureJSON      `json:"worldMute"`
 	System         *systemFixtureJSON         `json:"system"`
 	SensitiveTerms jsontext.Value             `json:"sensitiveTerms,omitempty"`
+	LegacyQuota    jsontext.Value             `json:"legacyWorldAcceptance,omitempty"`
+}
+
+type legacyQuotaFixtureJSON struct {
+	MaxMessages   int `json:"maxMessages"`
+	WindowSeconds int `json:"windowSeconds"`
 }
 
 type fixture struct {
@@ -93,6 +99,7 @@ type fixture struct {
 	worldMute             *worldMuteFixture
 	system                *systemFixture
 	contentFilter         contentFilter
+	legacyAcceptance      *memory.AcceptanceQuota
 }
 
 type localOptions struct {
@@ -224,7 +231,19 @@ func loadFixture(path string) (fixture, error) {
 			return fixture{}, errFixture
 		}
 	}
+	var acceptanceQuota *memory.AcceptanceQuota
+	if len(parsed.LegacyQuota) != 0 {
+		var limits legacyQuotaFixtureJSON
+		if json.Unmarshal(parsed.LegacyQuota, &limits, json.RejectUnknownMembers(true)) != nil ||
+			!parsed.AllowSend || limits.MaxMessages < 1 || limits.MaxMessages > 256 ||
+			limits.WindowSeconds < 1 || limits.WindowSeconds > 60 {
+			return fixture{}, errFixture
+		}
+		acceptanceQuota = &memory.AcceptanceQuota{Route: scope, Actor: parsed.Actor, MaxMessages: limits.MaxMessages,
+			Window: time.Duration(limits.WindowSeconds) * time.Second}
+	}
 	return fixture{
+		legacyAcceptance: acceptanceQuota,
 		system:           system,
 		contentFilter:    content,
 		worldDirectQuota: worldQuota,
@@ -273,7 +292,7 @@ func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
 			}
 			return authorization.ErrDenied
 		},
-		Memory: memory.Config{MaxRecords: 256, MaxAttempts: 3, Now: time.Now},
+		Memory: memory.Config{MaxRecords: 256, MaxAttempts: 3, Now: time.Now, AcceptanceQuota: cfg.legacyAcceptance},
 		Send: send.Config{Timeout: time.Second, Now: time.Now,
 			CheckContent: cfg.legacyContentCheck(),
 			NewID: func(ctx context.Context) (message.ID, error) {

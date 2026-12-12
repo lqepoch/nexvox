@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +60,13 @@ var (
 	// ErrUnavailable 表示权威状态或发送用例暂不可用。
 	ErrUnavailable = errors.New("send unavailable")
 )
+
+// SendRateLimited carries the positive bounded wait for the existing legacy 429 response.
+// SendRateLimited 携带现有旧版 429 响应的正值、有界等待时间。
+type SendRateLimited struct{ RetryAfter time.Duration }
+
+func (SendRateLimited) Error() string { return ErrRateLimited.Error() }
+func (SendRateLimited) Unwrap() error { return ErrRateLimited }
 
 // Actor is a trusted application identity, obtained only from the Authenticator.
 // Actor 是可信的应用主体，只能由 Authenticator 提供。
@@ -192,6 +200,14 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		var limit SendRateLimited
+		if errors.As(err, &limit) {
+			if limit.RetryAfter <= 0 || limit.RetryAfter > time.Minute {
+				h.writeFailure(w, ErrUnavailable)
+				return
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(int64((limit.RetryAfter+time.Second-1)/time.Second), 10))
+		}
 		h.writeFailure(w, err)
 		return
 	}
