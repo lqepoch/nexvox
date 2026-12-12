@@ -37,6 +37,41 @@ app.MapGet(path, (HttpRequest request) =>
         : Results.Json(new { messages = Array.Empty<object>() });
 });
 app.MapGet("/v1/tenants/tenant-a/worlds/world-a/channels/redirect/messages", () => Results.Redirect(path));
+var bookmarkCalls = 0;
+const string bookPattern = "/v1/tenants/tenant-a/worlds/world-a/channels/{localChannel}/messages/bookmark";
+app.MapMethods(bookPattern, ["GET", "PUT"], async (string localChannel, HttpRequest request) =>
+{
+    Interlocked.Increment(ref bookmarkCalls);
+    Check(request.Headers.Authorization.ToString() == missing &&
+        !request.Headers.ContainsKey("Idempotency-Key") && !request.Headers.ContainsKey("Cookie"), "unexpected local credentials or key");
+    if (request.Method == "PUT")
+    {
+        using var document = await JsonDocument.ParseAsync(request.Body);
+        var properties = document.RootElement.EnumerateObject().ToArray();
+        Check(properties.Length == 1 && properties[0].Name == "messageId" &&
+            properties[0].Value.GetString() == "message-1", "wrong bounded bookmark write");
+        return Results.Json(new { bookmark = new { messageId = "message-1", acceptedAt = timestamp } });
+    }
+    return localChannel switch
+    {
+        "general" => Results.Json(new { bookmark = (object?)null }),
+        "redirect-local" => Results.Redirect(path + "/bookmark"),
+        "duplicate" => Results.Text("""{"bookmark":null,"bookmark":null}""", "application/json"),
+        "extra" => Results.Text("""{"bookmark":null,"body":"not here"}""", "application/json"),
+        "bad-time" => Results.Text("""{"bookmark":{"messageId":"x","acceptedAt":"2026-10-20T01:02:03+00:00"}}""", "application/json"),
+        _ => Results.Text(new string(' ', 4097), "application/json"),
+    };
+});
+app.MapGet(bookPattern + "/summary", (string localChannel) =>
+{
+    Interlocked.Increment(ref bookmarkCalls);
+    return localChannel switch
+    {
+        "general" => Results.Json(new { newAcceptedSinceBookmark = 32, hasMore = true }),
+        "over-cap" => Results.Json(new { newAcceptedSinceBookmark = 33, hasMore = true }),
+        _ => Results.Json(new { newAcceptedSinceBookmark = 1, hasMore = true }),
+    };
+});
 await app.StartAsync();
 try
 {
@@ -57,6 +92,26 @@ try
 
     await Throws<NexVoxProtocolException>(() => client.ListMessagesAsync(route with { ChannelId = "redirect" }));
     Check(requests.Count == 3, "client followed redirect");
+    using var local = new LocalWorldHistoryTools(app.Urls.Single(), _ => ValueTask.FromResult(bearer));
+    Check(await local.GetBookmarkAsync(route) is null, "nullable bookmark lost");
+    Check(await local.AdvanceBookmarkAsync(route, "message-1") == new LocalWorldBookmark("message-1", timestamp), "bookmark lost timestamp precision");
+    Check(await local.GetSummaryAsync(route) == new LocalWorldBookmarkSummary(32, true), "bounded summary lost");
+    foreach (var bad in new[] { "duplicate", "extra", "bad-time", "oversize", "redirect-local" })
+        await Throws<NexVoxProtocolException>(() => local.GetBookmarkAsync(route with { ChannelId = bad }));
+    foreach (var bad in new[] { "over-cap", "wrong-more" })
+        await Throws<NexVoxProtocolException>(() => local.GetSummaryAsync(route with { ChannelId = bad }));
+    Check(bookmarkCalls == 10, "local redirect followed or hidden retry");
+    foreach (var bad in new[] { "http://localhost:1", "http://127.1:1", "http://127.0.0.01:1", "http://127.0.0.2:1",
+        "https://example.invalid:1", "https://127.0.0.1", "http://127.0.0.1:65536", "http://127.0.0.1:01", "http://[::ffff:127.0.0.1]:1",
+        "http://127.0.0.1:1/path", "http://127.0.0.1:1/?x", "http://127.0.0.1:1/#a", "http://user@127.0.0.1:1" })
+    {
+        await Throws<ArgumentException>(() =>
+        {
+            using var _ = new LocalWorldHistoryTools(bad, _ => ValueTask.FromResult(bearer));
+            return Task.CompletedTask;
+        });
+    }
+
 }
 finally
 {

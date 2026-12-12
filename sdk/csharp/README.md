@@ -18,3 +18,23 @@ There is no automatic request replay. Reuse an idempotency key only for the same
 Run `./verify.sh` with .NET SDK 10.0.405, or set `DOTNET` to its executable. This compiles the project and exercises real loopback Kestrel plus synthetic invalid-input and fault cases. These checks do not verify Unity runtime compatibility, Unity build integration, or any deployed authentication service.
 
 使用 .NET SDK 10.0.405 执行 `./verify.sh`，或通过 `DOTNET` 指定 SDK 可执行文件。验证包括编译、真实 Kestrel 回环以及模拟无效输入和故障，不覆盖 Unity 运行时、Unity 构建集成或部署后的身份验证服务。
+
+## Opt-in local World tools
+
+`LocalWorldHistoryTools` is a separate, literal-loopback-only client for an
+already enabled local World profile. It does not change or discover REST v1
+capabilities. Supply that profile's authorized reader credential:
+
+```csharp
+using var local = new NexVox.Rest.LocalWorldHistoryTools("http://127.0.0.1:8100", GetBearerAsync);
+var bookmark = await local.GetBookmarkAsync(route, cancellationToken);
+var saved = await local.AdvanceBookmarkAsync(route, acceptedMessageId, cancellationToken);
+var count = await local.GetSummaryAsync(route, cancellationToken);
+```
+
+The bookmark is nullable and volatile, and the summary counts accepted records
+after the saved position rather than unread or delivered messages. The summary
+requires the dedicated reader profile. Normal TLS verification remains on for
+HTTPS; no redirect, proxy, or cookies are used. See the
+[actual formal local .NET probe](../../tests/interop/csharp-world-history/README.md).
+This does not verify Unity or Vivox runtime compatibility.
