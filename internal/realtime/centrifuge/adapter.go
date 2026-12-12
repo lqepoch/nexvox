@@ -40,6 +40,12 @@ type Authenticate func(ctx context.Context, token string) (Subject, error)
 // AuthorizeSubscribe 按当前服务端策略校验该身份能否订阅指定规范频道键。
 type AuthorizeSubscribe func(ctx context.Context, subject Subject, key channel.WorldChannelKey) error
 
+// AuthorizeTradeSubscribe checks current authority for an exact Trade route.
+// AuthorizeTradeSubscribe 校验确切交易频道路由的当前权威授权。
+// The typed send use case must terminate at the same Trade authority.
+// 类型化发送用例必须使用同一个交易频道权威授权入口。
+type AuthorizeTradeSubscribe func(ctx context.Context, subject Subject, key channel.RoutingKey) error
+
 // BrokerAttachment installs a broker before the node starts and returns its release function.
 // BrokerAttachment 在节点启动前安装消息中间件，并返回其资源释放函数。
 // Attachment must not change auth handlers or start the node.
@@ -58,25 +64,27 @@ type DiagnosticRecorder interface {
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
 // Config 包含可信策略回调及可选的进程自主管理的中间件绑定。
-// Nil Subscribe authorization denies all subscriptions; nil AttachBroker uses the in-memory broker.
-// 未设置订阅授权时拒绝所有订阅；未设置 AttachBroker 时使用内存中间件。
+// Each nil subscription hook denies its own namespace; nil AttachBroker uses the in-memory broker.
+// 未设置某个订阅授权时拒绝其命名空间内的订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
-	Authenticate       Authenticate
-	AuthorizeSubscribe AuthorizeSubscribe
-	AttachBroker       BrokerAttachment
-	Diagnostics        DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
+	Authenticate            Authenticate
+	AuthorizeSubscribe      AuthorizeSubscribe
+	AuthorizeTradeSubscribe AuthorizeTradeSubscribe
+	AttachBroker            BrokerAttachment
+	Diagnostics             DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
 
 // Adapter owns the Centrifuge node and any attached broker resources.
 // Adapter 管理 Centrifuge 节点及已绑定的中间件资源。
 type Adapter struct {
-	node     *upstream.Node
-	handler  http.Handler
-	release  func()
-	draining atomic.Bool
-	stopOnce sync.Once
-	done     chan struct{}
-	stopErr  error
+	node         *upstream.Node
+	tradeEnabled bool
+	handler      http.Handler
+	release      func()
+	draining     atomic.Bool
+	stopOnce     sync.Once
+	done         chan struct{}
+	stopErr      error
 }
 
 var errDraining = errors.New("centrifuge: transport shutting down")
@@ -134,15 +142,14 @@ func New(cfg Config) (*Adapter, error) {
 	node.OnConnect(func(client *upstream.Client) {
 		subject, verified := client.Context().Value(subjectKey{}).(Subject)
 		client.OnSubscribe(func(event upstream.SubscribeEvent, reply upstream.SubscribeCallback) {
-			key, err := parseWorldTopic(event.Channel)
-			if !verified || cfg.AuthorizeSubscribe == nil || err != nil || key.Tenant().String() != subject.TenantID || !validSubject(subject, time.Now()) {
+			if !verified || !validSubject(subject, time.Now()) {
 				recordAdmission(cfg.Diagnostics, false)
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
 				return
 			}
 			policyCtx, cancel := context.WithTimeout(client.Context(), policyTimeout)
 			defer cancel()
-			err = cfg.AuthorizeSubscribe(policyCtx, subject, key)
+			err := authorizeStream(policyCtx, cfg, subject, event)
 			if err != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
 				recordAdmission(cfg.Diagnostics, false)
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
@@ -165,9 +172,10 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, errors.Join(err, stopErr)
 	}
 	return &Adapter{
-		node:    node,
-		release: release,
-		done:    make(chan struct{}),
+		node:         node,
+		tradeEnabled: cfg.AuthorizeTradeSubscribe != nil,
+		release:      release,
+		done:         make(chan struct{}),
 		handler: upstream.NewWebsocketHandler(node, upstream.WebsocketConfig{
 			MessageSizeLimit: maxMessageSize,
 		}),
@@ -197,16 +205,55 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.handler.ServeHTTP(w, r)
 }
 
+// authorizeStream selects an exact wire namespace, then asks its own authority.
+// authorizeStream 选择确切的传输命名空间，再请求对应的权威授权。
+func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstream.SubscribeEvent) error {
+	namespace, _, _ := strings.Cut(e.Channel, ":")
+	switch namespace {
+	case "world":
+		key, err := parseWorldTopic(e.Channel)
+		if cfg.AuthorizeSubscribe == nil || err != nil || key.Tenant().String() != subject.TenantID {
+			return upstream.ErrorPermissionDenied
+		}
+		return cfg.AuthorizeSubscribe(ctx, subject, key)
+	case "v1":
+		key, err := parseTradeTopic(e.Channel)
+		if cfg.AuthorizeTradeSubscribe == nil || err != nil || key.Scope().Tenant().String() != subject.TenantID ||
+			e.Type != upstream.SubscriptionTypeStream || e.Positioned || e.Recoverable || e.JoinLeave {
+			return upstream.ErrorPermissionDenied
+		}
+		// Native subscription options stay zero: no history, recovery or presence.
+		// 保持原生订阅选项为零：不启用历史、恢复或在线状态。
+		return cfg.AuthorizeTradeSubscribe(ctx, subject, key)
+	default:
+		return upstream.ErrorPermissionDenied
+	}
+}
+
 // Publish emits validated JSON from server code; client commands cannot call this path.
 // Publish 由服务端代码投递已校验的 JSON；客户端命令无法调用此入口。
 func (a *Adapter) Publish(ctx context.Context, key channel.WorldChannelKey, payload []byte) error {
+	topic, err := WorldTopic(key)
+	return a.publishJSON(ctx, topic, err, payload)
+}
+
+// PublishTrade publishes from previously authorized server code, never from a client.
+// PublishTrade 仅由已授权的服务端代码发布，客户端不能调用。
+func (a *Adapter) PublishTrade(ctx context.Context, key channel.RoutingKey, payload []byte) error {
+	topic, err := TradeTopic(key)
+	if !a.tradeEnabled {
+		err = upstream.ErrorPermissionDenied
+	}
+	return a.publishJSON(ctx, topic, err, payload)
+}
+
+func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error, payload []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if a.draining.Load() {
 		return errDraining
 	}
-	topic, topicErr := WorldTopic(key)
 	if topicErr != nil || len(payload) > maxMessageSize || !json.Valid(payload) {
 		return errors.New("centrifuge: invalid channel or JSON publication")
 	}
@@ -276,4 +323,46 @@ func parseWorldTopic(topic string) (channel.WorldChannelKey, error) {
 		return channel.WorldChannelKey{}, err
 	}
 	return channel.NewWorldChannelKey(tenant, world, id)
+}
+
+// TradeTopic encodes only an exact world-scoped Trade route in a disjoint namespace.
+// TradeTopic 仅将确切且限于单个世界的交易路由编码到独立命名空间。
+func TradeTopic(key channel.RoutingKey) (string, error) {
+	if !key.Valid() || key.Kind() != channel.KindTrade {
+		return "", channel.ErrInvalidID
+	}
+	scope := key.Scope()
+	return "v1:tr:" + scope.Tenant().String() + ":" + scope.World().String() + ":" + key.ID().String(), nil
+}
+
+func parseTradeTopic(topic string) (channel.RoutingKey, error) {
+	invalid := channel.RoutingKey{}
+	if len(topic) > maxChannelSize {
+		return invalid, channel.ErrInvalidID
+	}
+	parts := strings.SplitN(topic, ":", 5)
+	if len(parts) != 5 || parts[0] != "v1" || parts[1] != "tr" {
+		return invalid, channel.ErrInvalidID
+	}
+	tenant, err := channel.ParseTenantID(parts[2])
+	if err != nil {
+		return invalid, err
+	}
+	world, err := channel.ParseWorldID(parts[3])
+	if err != nil {
+		return invalid, err
+	}
+	id, err := channel.ParseChannelID(parts[4])
+	if err != nil {
+		return invalid, err
+	}
+	scope, ok := channel.NewWorldScope(tenant, world)
+	if !ok {
+		return invalid, channel.ErrInvalidID
+	}
+	key, ok := channel.NewRoutingKey(channel.KindTrade, scope, id)
+	if !ok {
+		return invalid, channel.ErrInvalidID
+	}
+	return key, nil
 }

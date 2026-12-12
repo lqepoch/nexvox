@@ -209,13 +209,15 @@ func (h *sendHandler) writeFailure(w http.ResponseWriter, err error) {
 
 // recordResponse describes the selected reply, not delivery, a successful write, or rollback.
 // recordResponse 描述已选定的响应，不代表送达、写入成功或回滚。
-func (h *sendHandler) recordResponse(status int) {
-	if h.diagnostics == nil {
+func (h *sendHandler) recordResponse(status int) { recordSendResponse(h.diagnostics, status) }
+
+func recordSendResponse(recorder SendDiagnostics, status int) {
+	if recorder == nil {
 		return
 	}
 	event := logging.Event{Module: logging.API, Code: logging.RequestRejected}
 	switch status {
-	case http.StatusAccepted:
+	case http.StatusAccepted, http.StatusOK, http.StatusCreated:
 		event.Code = logging.WorkCompleted
 	case http.StatusBadRequest, http.StatusMethodNotAllowed:
 		event.Reason = logging.InvalidInput
@@ -226,7 +228,7 @@ func (h *sendHandler) recordResponse(status int) {
 	case http.StatusTooManyRequests:
 		event.Reason = logging.BudgetExceeded
 	}
-	h.diagnostics.TryLog(event)
+	recorder.TryLog(event)
 }
 
 func bearer(values []string) (string, bool) {
@@ -283,26 +285,10 @@ func idempotencyKey(values []string) (string, bool) {
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) (string, error) {
-	types := r.Header.Values("Content-Type")
-	encodings := r.Header.Values("Content-Encoding")
-	if len(types) != 1 || len(encodings) > 1 ||
-		(len(encodings) == 1 && !strings.EqualFold(encodings[0], "identity")) {
-		return "", ErrInvalidRequest
-	}
-	media, params, err := mime.ParseMediaType(types[0])
-	if err != nil || media != "application/json" ||
-		(params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) ||
-		r.ContentLength > MaxSendRequestBytes || r.Body == nil {
-		return "", ErrInvalidRequest
-	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxSendRequestBytes))
-	if err != nil {
-		return "", ErrInvalidRequest
-	}
 	var payload struct {
 		Body *string `json:"body"`
 	}
-	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil || payload.Body == nil {
+	if err := readJSONBody(w, r, MaxSendRequestBytes, &payload); err != nil || payload.Body == nil {
 		return "", ErrInvalidRequest
 	}
 	encoded, err := stdjson.Marshal(*payload.Body)
@@ -310,6 +296,29 @@ func readBody(w http.ResponseWriter, r *http.Request) (string, error) {
 		return "", ErrInvalidRequest
 	}
 	return *payload.Body, nil
+}
+
+func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, target any) error {
+	types := r.Header.Values("Content-Type")
+	encodings := r.Header.Values("Content-Encoding")
+	if len(types) != 1 || len(encodings) > 1 ||
+		(len(encodings) == 1 && !strings.EqualFold(encodings[0], "identity")) {
+		return ErrInvalidRequest
+	}
+	media, params, err := mime.ParseMediaType(types[0])
+	if err != nil || media != "application/json" ||
+		(params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) ||
+		r.ContentLength > limit || r.Body == nil {
+		return ErrInvalidRequest
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		return ErrInvalidRequest
+	}
+	if json.Unmarshal(raw, target, json.RejectUnknownMembers(true)) != nil {
+		return ErrInvalidRequest
+	}
+	return nil
 }
 
 type sendResponse struct {

@@ -128,3 +128,23 @@ go build -mod=readonly -o "$work/nexvox" ./cmd/nexvox
 An omitted or unsupported mode exits without a listener. Standalone AWS and
 GameLift modes are not enabled; local readiness does not attest to Cognito,
 Valkey, DynamoDB, gRPC, public WSS or deployment.
+
+### Optional Class A Trade channel
+
+The owner-only local fixture can add one `trade` object with a separate
+`managerBearer` (same synthetic format as the player token, but a different
+value), a different `managerActor`, and `publicationsPerMinute` (1–1000).
+Without this object no Trade HTTP routes are registered. Existing
+`allowSend`/`allowSubscribe` still bound player admission.
+
+The scoped service credential posts an `expectedRevision` to
+`/v1/tenants/{tenantId}/worlds/{worldId}/trade-channels/{channelId}/create`
+(0 for the first creation) or the sibling `/archive` (current revision).
+The original player subscribes to `v1:tr:<tenant>:<world>:<channel>` and
+posts `{"body":"..."}` to the sibling `/broadcasts` without an
+`Idempotency-Key`. HTTP 200 `published` confirms the broker call, not delivery,
+storage or safe replay. An unconfirmed publication must not be auto-retried.
+Trade quota and subject authorization are separate from the legacy World
+path. Archive stops fresh authorization, not work already admitted or a
+socket already subscribed. This fixture does not exercise production
+governance, shared definition storage, DynamoDB, Valkey or managed credentials.

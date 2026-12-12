@@ -55,13 +55,14 @@ var (
 )
 
 type fixtureJSON struct {
-	Bearer         string `json:"syntheticBearer"`
-	Tenant         string `json:"tenant"`
-	World          string `json:"world"`
-	Channel        string `json:"channel"`
-	Actor          string `json:"actor"`
-	AllowSend      bool   `json:"allowSend"`
-	AllowSubscribe bool   `json:"allowSubscribe"`
+	Bearer         string            `json:"syntheticBearer"`
+	Tenant         string            `json:"tenant"`
+	World          string            `json:"world"`
+	Channel        string            `json:"channel"`
+	Actor          string            `json:"actor"`
+	AllowSend      bool              `json:"allowSend"`
+	AllowSubscribe bool              `json:"allowSubscribe"`
+	Trade          *tradeFixtureJSON `json:"trade"`
 }
 
 type fixture struct {
@@ -69,6 +70,7 @@ type fixture struct {
 	scope                 channel.WorldChannelKey
 	actor                 send.VerifiedActor
 	canSend, canSubscribe bool
+	trade                 *tradeFixture
 }
 
 func input(args []string) (netip.AddrPort, string, error) {
@@ -139,7 +141,12 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, errFixture
 	}
+	optionalTrade, err := loadTradeFixture(parsed, scope)
+	if err != nil {
+		return fixture{}, err
+	}
 	return fixture{
+		trade:  optionalTrade,
 		digest: sha256.Sum256([]byte(parsed.Bearer)), scope: scope,
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
 		canSend: parsed.AllowSend, canSubscribe: parsed.AllowSubscribe,
@@ -207,7 +214,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		return errRuntime
 	}
 	defer listener.Close()
-	chatSettings := chatConfig(cfg, time.Now().Add(30*time.Minute))
+	expiresAt := time.Now().Add(30 * time.Minute)
+	chatSettings := chatConfig(cfg, expiresAt)
+	cfg.configureTrade(&chatSettings)
 	if diagnostics != nil {
 		chatSettings.Diagnostics = diagnostics
 	}
@@ -231,6 +240,18 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	mux := http.NewServeMux()
 	mux.Handle("POST "+httpapi.SendMessagePath, commandAdmission(&phase, chat.SendHandler()))
 	mux.Handle("GET "+socketPath, socketAdmission(&phase, chat.WebSocketHandler()))
+	if cfg.trade != nil {
+		tradeHTTP, err := cfg.newTradeHTTP(chat, expiresAt, chatSettings.Send.Timeout, chatSettings.Diagnostics)
+		if err != nil {
+			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+			defer cancel()
+			_ = chat.Close(shutdown)
+			return errRuntime
+		}
+		for _, path := range []string{httpapi.TradeBroadcastPath, httpapi.TradeCreatePath, httpapi.TradeArchivePath} {
+			mux.Handle("POST "+path, commandAdmission(&phase, tradeHTTP))
+		}
+	}
 	for _, path := range []string{localops.LivePath, localops.ReadyPath, localops.MetricsPath} {
 		mux.Handle(path, probes)
 	}
