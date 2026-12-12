@@ -44,7 +44,7 @@ public sealed class NexVoxProtocolException() : Exception("Unexpected NexVox res
 
 // Dependency-free REST v1 client. This client does not automatically retry or follow redirects.
 // 无额外依赖的 REST v1 客户端，不自动重试或跟随重定向。
-public sealed class RestClient : IDisposable
+public sealed partial class RestClient : IDisposable
 {
     private const int MaxRequestBytes = 16 * 1024;
     private const int MaxEncodedBodyBytes = MaxRequestBytes - 256;
