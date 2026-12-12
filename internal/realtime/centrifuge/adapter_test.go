@@ -402,6 +402,7 @@ func TestProtectedWorldHasNoLegacyOrUnsealedFallback(t *testing.T) {
 		{ProtectedWorld: guard, AuthorizeSubscribe: func(context.Context, Subject, channel.WorldChannelKey) error { return nil }},
 		{ProtectedWorld: guard, AuthorizeTradeSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
 		{ProtectedWorld: guard, AuthorizeAllianceSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
+		{ProtectedWorld: guard, AuthorizeGuildSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
 	} {
 		if a, err := New(cfg); err == nil || a != nil {
 			t.Fatal("ambiguous or incomplete protected world configuration")

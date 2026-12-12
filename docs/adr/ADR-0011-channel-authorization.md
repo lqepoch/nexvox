@@ -68,3 +68,18 @@ legacy World bytes or the common wire limit.
 This local slice has no fanout permission for Alliance. An existing socket
 may outlive a successful membership removal; publication and recovery stay
 disabled until scoped active-session policy and shared authority can be proven.
+
+## First typed Guild admission slice
+
+Reuse the bounded local direct-membership owner for Alliance and Guild, but
+select a fixed, distinct kind at construction. Group identifiers and
+commands are kind-typed; writer identity/epoch, exact world/route, membership
+revision, tombstones and replay receipts remain scoped to one owner. The
+formal local Guild fixture provisions a separate game writer and explicit
+account-to-character binding. The new `v1:gu:` namespace does not retype
+the historical World-qualified Guild keys.
+
+Typed Guild admission intentionally keeps publication, active-session
+revocation and cross-world grants out of scope. The formal binary tests
+join/remove and replay against both native WebSocket encodings while
+a separate World route remains live.

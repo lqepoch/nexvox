@@ -8,9 +8,12 @@ const (
 	KindWorld ChannelKind = iota + 1
 	KindTrade
 	KindAlliance
+	KindGuild
 )
 
-func (k ChannelKind) Valid() bool { return k == KindWorld || k == KindTrade || k == KindAlliance }
+func (k ChannelKind) Valid() bool {
+	return k == KindWorld || k == KindTrade || k == KindAlliance || k == KindGuild
+}
 
 // ChannelScope binds a channel to the exact tenant and logical world.
 // ChannelScope 将频道绑定到确切的租户和逻辑世界。

@@ -82,6 +82,7 @@ type Config struct {
 	AuthorizeSubscribe         AuthorizeSubscribe
 	AuthorizeTradeSubscribe    AuthorizeTypedSubscribe
 	AuthorizeAllianceSubscribe AuthorizeTypedSubscribe
+	AuthorizeGuildSubscribe    AuthorizeTypedSubscribe
 	AttachBroker               BrokerAttachment
 	Diagnostics                DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
@@ -116,7 +117,7 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ProtectedWorld != nil {
 		protected = *cfg.ProtectedWorld
 		if protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
-			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil || cfg.AttachBroker != nil {
+			cfg.AuthorizeSubscribe != nil || cfg.AuthorizeTradeSubscribe != nil || cfg.AuthorizeAllianceSubscribe != nil || cfg.AuthorizeGuildSubscribe != nil || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
 	} else if cfg.Authenticate == nil {
@@ -302,6 +303,10 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 			if cfg.AuthorizeAllianceSubscribe != nil {
 				return cfg.AuthorizeAllianceSubscribe(ctx, subject, key)
 			}
+		case channel.KindGuild:
+			if cfg.AuthorizeGuildSubscribe != nil {
+				return cfg.AuthorizeGuildSubscribe(ctx, subject, key)
+			}
 		}
 		return upstream.ErrorPermissionDenied
 	default:
@@ -434,6 +439,8 @@ func parseTypedTopic(topic string) (channel.RoutingKey, error) {
 		kind = channel.KindTrade
 	case "al":
 		kind = channel.KindAlliance
+	case "gu":
+		kind = channel.KindGuild
 	default:
 		return invalid, channel.ErrInvalidID
 	}

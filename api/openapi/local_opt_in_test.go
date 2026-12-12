@@ -13,6 +13,7 @@ import (
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/alliance"
+	"github.com/lqepoch/nexvox/internal/app/guild"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 )
@@ -41,6 +42,15 @@ func (e localWire) AuthenticateAllianceWriter(_ context.Context, token string) (
 	world, _ := channel.ParseWorldID("world")
 	scope, _ := channel.NewWorldScope(e.tenant, world)
 	return alliance.Writer{ServerID: "writer", Scope: scope, Group: group, Epoch: 2, ExpiresAt: time.Now().Add(time.Minute)}, nil
+}
+func (e localWire) AuthenticateGuildWriter(_ context.Context, token string) (guild.Writer, error) {
+	if token != "guild-writer-fixture" {
+		return guild.Writer{}, httpapi.ErrUnauthenticated
+	}
+	group, _ := guild.ParseGroupID("group")
+	world, _ := channel.ParseWorldID("world")
+	scope, _ := channel.NewWorldScope(e.tenant, world)
+	return guild.Writer{ServerID: "guild-writer", Scope: scope, Group: group, Epoch: 2, ExpiresAt: time.Now().Add(time.Minute)}, nil
 }
 func (localWire) BroadcastWorld(_ context.Context, _ httpapi.Actor, _ channel.WorldChannelKey, body string) (message.ID, time.Duration, error) {
 	switch body {
@@ -78,6 +88,7 @@ func TestLocalOptInSpecMatchesMountedOperationConstants(t *testing.T) {
 		httpapi.WorldBroadcastPath: "LocalPlayer", httpapi.TradeBroadcastPath: "LocalPlayer",
 		httpapi.TradeCreatePath: "LocalTradeManager", httpapi.TradeArchivePath: "LocalTradeManager",
 		httpapi.AllianceMembershipPath: "LocalAllianceWriter",
+		httpapi.GuildMembershipPath:    "LocalGuildWriter",
 	}
 	if len(paths) != len(roles) || paths[route] != nil || doc["security"] != nil {
 		t.Fatal("local contract must not alter inherited v1 security or routes")
@@ -122,6 +133,19 @@ func TestLocalOptInActualHandlersMatchDeclaredResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	gw, _ := e.AuthenticateGuildWriter(t.Context(), "guild-writer-fixture")
+	guildKey, _ := channel.NewRoutingKey(channel.KindGuild, gw.Scope, id)
+	guildDef, _ := channel.NewChannelDefinition(guildKey, 7, channel.ChannelActive)
+	guildCharacter, _ := guild.ParseCharacterID("char")
+	guildOwner, err := guild.New(guild.Config{Definition: guildDef, Group: gw.Group, WriterServerID: gw.ServerID, WriterEpoch: gw.Epoch,
+		Account: "account", Character: guildCharacter, AllowSubscribe: true, MaxChanges: 1, MaxMembers: 1, MaxReceipts: 2, Timeout: time.Second, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh, err := httpapi.NewGuildMembershipHandler(e, guildOwner, time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	type testcase struct {
 		path         string
 		h            http.Handler
@@ -152,6 +176,17 @@ func TestLocalOptInActualHandlersMatchDeclaredResponses(t *testing.T) {
 		{httpapi.AllianceMembershipPath, ah, "writer-fixture", remove, 0, false, 200, object{"membershipRevision": float64(2)}},
 		{httpapi.AllianceMembershipPath, ah, "writer-fixture", join, 0, false, 200, object{"membershipRevision": float64(1)}},
 		{httpapi.AllianceMembershipPath, ah, "writer-fixture", strings.Replace(join, "true", "false", 1), 0, false, 409, failure("conflict", "no_retry")},
+		{httpapi.AllianceMembershipPath, ah, "guild-writer-fixture", join, 0, false, 401, failure("unauthenticated", "no_retry")},
+		{httpapi.GuildMembershipPath, gh, "writer-fixture", join, 0, false, 401, failure("unauthenticated", "no_retry")},
+		{httpapi.GuildMembershipPath, gh, "player-fixture", join, 0, false, 401, failure("unauthenticated", "no_retry")},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", join, 0, true, 400, failure("invalid_request", "no_retry")},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", strings.Replace(join, `,"present":true`, "", 1), 0, false, 400, failure("invalid_request", "no_retry")},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", join, 0, false, 200, object{"membershipRevision": float64(1)}},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", remove, 0, false, 200, object{"membershipRevision": float64(2)}},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", join, 0, false, 200, object{"membershipRevision": float64(1)}},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", strings.Replace(join, "true", "false", 1), 0, false, 409, failure("conflict", "no_retry")},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", strings.NewReplacer(`"join"`, `"new-after-cap"`, `"expectedMembershipRevision":0`, `"expectedMembershipRevision":2`).Replace(join), 0, false, 503, failure("unavailable", "retry_with_backoff")},
+		{httpapi.GuildMembershipPath, gh, "guild-writer-fixture", join, 0, false, 200, object{"membershipRevision": float64(1)}},
 	} {
 		url := strings.NewReplacer("{tenantId}", "tenant", "{worldId}", "world", "{channelId}", "same").Replace(tc.path)
 		req := httptest.NewRequest("POST", url, strings.NewReader(tc.body))

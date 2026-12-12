@@ -57,11 +57,17 @@ func TestAuthenticatedReconnectUsesCurrentChannelMembership(t *testing.T) {
 				if reply.Error != nil || reply.Subscribe == nil || reply.Subscribe.Recoverable || reply.Subscribe.Recovered || len(reply.Subscribe.Publications) != 0 {
 					t.Fatalf("expected live-only subscription: %v", reply)
 				}
+				// A later command reply fences the upstream subscription setup buffer.
+				// 后续命令响应作为上游订阅初始化缓冲结束的边界。
+				p.expectDenied(ctx, t, &protocol.Command{Id: id + 1, Publish: &protocol.PublishRequest{
+					Channel: topic, Data: []byte(`{"via":"client"}`),
+				}})
+
 			}
 
 			p := connect()
 			subscribeLive(p, 2, removedTopic)
-			subscribeLive(p, 3, keptTopic)
+			subscribeLive(p, 4, keptTopic)
 			publish(removed, `{"stage":"authorized-before-reconnect"}`)
 			p.expectPublication(ctx, t, removedTopic, []byte(`{"stage":"authorized-before-reconnect"}`))
 			p.closeNormally(ctx, t)

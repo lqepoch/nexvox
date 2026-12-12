@@ -1,4 +1,4 @@
-package alliance
+package groupmembership
 
 import (
 	"context"
@@ -14,9 +14,11 @@ import (
 	"github.com/lqepoch/nexvox/internal/service/authorization"
 )
 
+var ErrInvalid, ErrDenied, ErrConflict, ErrUnavailable = Errors[Alliance]()
+
 type fixture struct {
-	cfg    Config
-	writer Writer
+	cfg    Config[Alliance]
+	writer Writer[Alliance]
 	player Player
 	other  CharacterID
 	now    *atomic.Int64
@@ -33,21 +35,21 @@ func setup(t *testing.T) fixture {
 	if !ok {
 		t.Fatal("invalid fixture definition")
 	}
-	group, _ := ParseGroupID("group-1")
+	group, _ := ParseGroupID[Alliance]("group-1")
 	character, _ := ParseCharacterID("character-1")
 	other, _ := ParseCharacterID("character-2")
 	stamp := time.Unix(30, 0)
 	clock := &atomic.Int64{}
 	clock.Store(stamp.UnixNano())
-	cfg := Config{
+	cfg := Config[Alliance]{
 		Definition: def, Group: group, WriterServerID: "server", WriterEpoch: 2, Account: "account",
 		Character: character, AllowSubscribe: true, MaxChanges: 2, MaxMembers: 3, MaxReceipts: 8,
 		Timeout: time.Second, Now: func() time.Time { return time.Unix(0, clock.Load()) },
 	}
-	return fixture{cfg, Writer{"server", scope, group, 2, stamp.Add(time.Minute)}, Player{scope, "account", stamp.Add(time.Minute)}, other, clock}
+	return fixture{cfg, Writer[Alliance]{"server", scope, group, 2, stamp.Add(time.Minute)}, Player{scope, "account", stamp.Add(time.Minute)}, other, clock}
 }
 
-func (f fixture) service(t *testing.T) *Service {
+func (f fixture) service(t *testing.T) *Service[Alliance] {
 	t.Helper()
 	s, err := New(f.cfg)
 	if err != nil {
@@ -56,9 +58,9 @@ func (f fixture) service(t *testing.T) *Service {
 	return s
 }
 
-func (f fixture) delta(seq string, expected uint64, changes ...Change) Delta {
+func (f fixture) delta(seq string, expected uint64, changes ...Change) Delta[Alliance] {
 	id, _ := message.ParseID(seq)
-	return Delta{f.cfg.Definition.Key(), f.cfg.Group, id, f.cfg.Definition.Revision(), expected, changes}
+	return Delta[Alliance]{f.cfg.Definition.Key(), f.cfg.Group, id, f.cfg.Definition.Revision(), expected, changes}
 }
 
 func TestDirectMembershipTypedSubscribeAndAtomicRemoval(t *testing.T) {
@@ -126,20 +128,20 @@ func TestWriterCannotReceiveHistoricalReceiptOutsideExactCurrentAssignment(t *te
 	if rev, err := s.Apply(ctx, f.writer, d); rev != 1 || err != nil {
 		t.Fatalf("seed: %d %v", rev, err)
 	}
-	wrongGroup, _ := ParseGroupID("group-2")
+	wrongGroup, _ := ParseGroupID[Alliance]("group-2")
 	otherWorld, _ := channel.ParseWorldID("other")
 	foreignTenant, _ := channel.ParseTenantID("foreign")
 	same := f.cfg.Definition.Key().Scope()
 	inForeignWorld, _ := channel.NewWorldScope(same.Tenant(), otherWorld)
 	inForeignTenant, _ := channel.NewWorldScope(foreignTenant, same.World())
-	for _, mutate := range []func(*Writer){
-		func(w *Writer) { w.Epoch-- },
-		func(w *Writer) { w.Epoch++ },
-		func(w *Writer) { w.ServerID = f.cfg.Account },
-		func(w *Writer) { w.Group = wrongGroup },
-		func(w *Writer) { w.Scope = inForeignWorld },
-		func(w *Writer) { w.Scope = inForeignTenant },
-		func(w *Writer) { w.ExpiresAt = f.cfg.Now() },
+	for _, mutate := range []func(*Writer[Alliance]){
+		func(w *Writer[Alliance]) { w.Epoch-- },
+		func(w *Writer[Alliance]) { w.Epoch++ },
+		func(w *Writer[Alliance]) { w.ServerID = f.cfg.Account },
+		func(w *Writer[Alliance]) { w.Group = wrongGroup },
+		func(w *Writer[Alliance]) { w.Scope = inForeignWorld },
+		func(w *Writer[Alliance]) { w.Scope = inForeignTenant },
+		func(w *Writer[Alliance]) { w.ExpiresAt = f.cfg.Now() },
 	} {
 		writer := f.writer
 		mutate(&writer)
@@ -272,7 +274,7 @@ func TestValidationAndWriterExpiryAtAtomicBoundary(t *testing.T) {
 	f := setup(t)
 	s := f.service(t)
 	ctx := t.Context()
-	bad := []Delta{
+	bad := []Delta[Alliance]{
 		f.delta("same", 0),
 		f.delta("same", 0, Change{}),
 		f.delta("same", 0, Change{f.cfg.Character, true}, Change{f.cfg.Character, false}),

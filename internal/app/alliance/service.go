@@ -1,279 +1,59 @@
-// Package alliance owns the initial single-group local membership authority.
-// alliance 包拥有第一阶段单组本地成员权威状态。
+// Package alliance binds the local direct-membership owner to Alliance only.
+// alliance 包将本地直接成员关系权威仅绑定到联盟。
 package alliance
 
-import (
-	"context"
-	"errors"
-	"slices"
-	"strings"
-	"sync"
-	"time"
+import "github.com/lqepoch/nexvox/internal/app/internal/groupmembership"
 
-	"github.com/lqepoch/nexvox/internal/domain/channel"
-	"github.com/lqepoch/nexvox/internal/domain/message"
-	"github.com/lqepoch/nexvox/internal/service/authorization"
-)
+// Operation errors preserve the kind-specific public outcomes.
+// 操作错误保留该类型特有的公开结果。
+var ErrInvalid, ErrDenied, ErrConflict, ErrUnavailable = groupmembership.Errors[groupmembership.Alliance]()
 
-var (
-	ErrInvalid     = errors.New("invalid alliance membership request")
-	ErrDenied      = errors.New("alliance operation not authorized")
-	ErrConflict    = errors.New("alliance membership revision or command conflict")
-	ErrUnavailable = errors.New("alliance operation unavailable")
-)
+// GroupID is distinct from route names and the other membership kind.
+// GroupID 与路由名称及另一成员关系类型不同。
+type GroupID = groupmembership.GroupID[groupmembership.Alliance]
 
-// GroupID and CharacterID are independent of channel and account aliases.
-// GroupID 和 CharacterID 独立于频道及账户别名。
-type GroupID struct{ value message.ID }
-type CharacterID struct{ value message.ID }
+// CharacterID identifies a canonical game character, not its account.
+// CharacterID 标识规范游戏角色，不是账户。
+type CharacterID = groupmembership.CharacterID
 
+// Writer carries server-authenticated scope, epoch and expiry.
+// Writer 携带服务端认证的作用域、代次及有效期。
+type Writer = groupmembership.Writer[groupmembership.Alliance]
+
+// Player carries the verified account; the owner supplies its character.
+// Player 携带已认证账户；角色由权威方提供。
+type Player = groupmembership.Player
+
+// Change states direct membership for one character.
+// Change 定义一个角色的直接成员状态。
+type Change = groupmembership.Change
+
+// Delta is one exact, replayable membership operation.
+// Delta 是一个确切且可重放的成员关系操作。
+type Delta = groupmembership.Delta[groupmembership.Alliance]
+
+// Config pins the exact team, trusted writer, account and limits.
+// Config 固定确切群组、可信写入方、账户及资源上限。
+type Config = groupmembership.Config[groupmembership.Alliance]
+
+// Service owns exact direct membership decisions and serialized changes.
+// Service 管理确切的直接成员判定及串行变更。
+type Service = groupmembership.Service[groupmembership.Alliance]
+
+// ParseGroupID validates a canonical Alliance group identifier.
+// ParseGroupID 校验规范群组标识。
 func ParseGroupID(raw string) (GroupID, error) {
-	v, err := message.ParseID(raw)
-	return GroupID{v}, err
+	return groupmembership.ParseGroupID[groupmembership.Alliance](raw)
 }
+
+// ParseCharacterID validates the canonical game character identifier.
+// ParseCharacterID 校验规范游戏角色标识。
 func ParseCharacterID(raw string) (CharacterID, error) {
-	v, err := message.ParseID(raw)
-	return CharacterID{v}, err
-}
-func (id GroupID) String() string     { return id.value.String() }
-func (id CharacterID) String() string { return id.value.String() }
-
-// Writer is created only by a trusted game-service authenticator. Request
-// payload must not supply its assignment, epoch or validity.
-// Writer 只能由可信游戏服务认证器构造；请求载荷不能指定其分配、代次或有效期。
-type Writer struct {
-	ServerID  string
-	Scope     channel.ChannelScope
-	Group     GroupID
-	Epoch     uint64
-	ExpiresAt time.Time
+	return groupmembership.ParseCharacterID(raw)
 }
 
-// Player represents a verified account; the authority, not the player, binds a character.
-// Player 表示已认证账户；角色由权威方绑定，而不是玩家指定。
-type Player struct {
-	Scope     channel.ChannelScope
-	Account   string
-	ExpiresAt time.Time
-}
-
-type Change struct {
-	Character CharacterID
-	Present   bool
-}
-
-type Delta struct {
-	Route                      channel.RoutingKey
-	Group                      GroupID
-	CommandID                  message.ID
-	DefinitionRevision         uint64
-	ExpectedMembershipRevision uint64
-	Changes                    []Change
-}
-
-// Config binds one explicitly approved current writer and one account to an
-// Alliance group. Writer credentials do not set these trusted bindings.
-// Config 将一个已批准的当前写入方和一个账户绑定到联盟群组；凭证不设置这些可信绑定。
-type Config struct {
-	Definition     channel.ChannelDefinition
-	Group          GroupID
-	WriterServerID string
-	WriterEpoch    uint64
-	Account        string
-	Character      CharacterID
-	AllowSubscribe bool
-	MaxChanges     int
-	MaxMembers     int
-	MaxReceipts    int
-	Timeout        time.Duration
-	Now            func() time.Time // Trusted and nonblocking; 可信且非阻塞。
-}
-
-type receiptKey struct {
-	route   channel.RoutingKey
-	group   GroupID
-	writer  string
-	epoch   uint64
-	command message.ID
-}
-
-type receipt struct {
-	expected   uint64
-	definition uint64
-	changes    []Change
-	revision   uint64
-}
-
-type member struct {
-	present  bool
-	revision uint64
-}
-
-// Service owns local revision, membership tombstones and receipts in one lock.
-// Service 在同一锁内管理本地版本、成员墓碑及命令回执。
-type Service struct {
-	cfg         Config
-	mu          sync.Mutex
-	lastClock   time.Time
-	unavailable bool
-	revision    uint64
-	members     map[CharacterID]member
-	receipts    map[receiptKey]receipt
-}
-
+// New provisions exactly one typed Alliance route and its authorized owner.
+// New 仅配置一个确切类型的路由及对应授权拥有者。
 func New(cfg Config) (*Service, error) {
-	key := cfg.Definition.Key()
-	if !key.Valid() || key.Kind() != channel.KindAlliance || cfg.Definition.Revision() == 0 ||
-		cfg.Definition.Lifecycle() != channel.ChannelActive || cfg.Group.String() == "" ||
-		!validSubject(cfg.WriterServerID) || !validSubject(cfg.Account) || cfg.WriterServerID == cfg.Account ||
-		cfg.WriterEpoch == 0 || cfg.Character.String() == "" ||
-		cfg.MaxChanges <= 0 || cfg.MaxChanges > 32 || cfg.MaxMembers < cfg.MaxChanges || cfg.MaxMembers > 512 ||
-		cfg.MaxReceipts <= 0 || cfg.MaxReceipts > 128 || cfg.Timeout <= 0 || cfg.Timeout > 5*time.Second || cfg.Now == nil {
-		return nil, ErrInvalid
-	}
-	return &Service{cfg: cfg, members: make(map[CharacterID]member), receipts: make(map[receiptKey]receipt)}, nil
-}
-
-func validSubject(raw string) bool { _, err := message.ParseID(raw); return err == nil }
-
-func (s *Service) operation(ctx context.Context) (context.Context, context.CancelFunc, error) {
-	if s == nil || s.cfg.Now == nil || ctx == nil || ctx.Err() != nil {
-		return nil, nil, ErrUnavailable
-	}
-	op, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
-	return op, cancel, nil
-}
-
-func expired(ctx context.Context) bool {
-	deadline, ok := ctx.Deadline()
-	return !ok || ctx.Err() != nil || !time.Now().Before(deadline)
-}
-
-func (s *Service) clockLocked() (time.Time, bool) {
-	now := s.cfg.Now()
-	if now.IsZero() || now.Before(s.lastClock) {
-		return time.Time{}, false
-	}
-	s.lastClock = now
-	return now, true
-}
-
-func (s *Service) validWriter(writer Writer, now time.Time) bool {
-	return writer.ServerID == s.cfg.WriterServerID && writer.Scope == s.cfg.Definition.Key().Scope() &&
-		writer.Group == s.cfg.Group && writer.Epoch == s.cfg.WriterEpoch && writer.ExpiresAt.After(now)
-}
-
-// Apply checks current writer and immutable definition before consulting
-// receipts. A matching current replay does not repeat the mutation. Locked
-// state is unchanged for conflicting, expired, or over-capacity commands.
-// Apply 在访问回执前检查当前写入方和不可变频道定义。同一当前命令重放不重复写入；
-// 冲突、过期或超限命令不变更受锁保护的成员状态。
-func (s *Service) Apply(ctx context.Context, writer Writer, delta Delta) (uint64, error) {
-	op, cancel, err := s.operation(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer cancel()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now, ok := s.clockLocked()
-	if !ok || expired(op) {
-		return 0, ErrUnavailable
-	}
-	if !s.validWriter(writer, now) || delta.Route != s.cfg.Definition.Key() || delta.Group != s.cfg.Group {
-		return 0, ErrDenied
-	}
-	if delta.DefinitionRevision != s.cfg.Definition.Revision() {
-		return 0, ErrConflict
-	}
-	if delta.CommandID.String() == "" || len(delta.Changes) == 0 || len(delta.Changes) > s.cfg.MaxChanges || delta.ExpectedMembershipRevision == ^uint64(0) {
-		return 0, ErrInvalid
-	}
-	// Canonicalize a set, not an ordered stream; duplicate characters are invalid.
-	// 规范化的是集合而不是有序流；同一角色不可出现多次。
-	changes := slices.Clone(delta.Changes)
-	slices.SortFunc(changes, func(a, b Change) int { return strings.Compare(a.Character.String(), b.Character.String()) })
-	for i, ch := range changes {
-		if ch.Character.String() == "" || (i > 0 && changes[i-1].Character == ch.Character) {
-			return 0, ErrInvalid
-		}
-	}
-	key := receiptKey{delta.Route, delta.Group, writer.ServerID, writer.Epoch, delta.CommandID}
-	now, ok = s.clockLocked()
-	if !ok || expired(op) {
-		return 0, ErrUnavailable
-	}
-	if !s.validWriter(writer, now) {
-		return 0, ErrDenied
-	}
-	if prior, exists := s.receipts[key]; exists {
-		if prior.expected != delta.ExpectedMembershipRevision || prior.definition != delta.DefinitionRevision || !slices.Equal(prior.changes, changes) {
-			return 0, ErrConflict
-		}
-		return prior.revision, nil
-	}
-	if delta.ExpectedMembershipRevision != s.revision {
-		return 0, ErrConflict
-	}
-	if s.unavailable {
-		return 0, ErrUnavailable
-	}
-	added := 0
-	for _, ch := range changes {
-		if _, known := s.members[ch.Character]; !known {
-			added++
-		}
-	}
-	// Recheck writer validity at the commit fence. Only local map writes follow.
-	// 在提交关口重新检查写入方有效期，之后仅执行本地映射写入。
-	last, ok := s.clockLocked()
-	if !ok || expired(op) {
-		return 0, ErrUnavailable
-	}
-	if !s.validWriter(writer, last) {
-		return 0, ErrDenied
-	}
-	if len(s.receipts) >= s.cfg.MaxReceipts || len(s.members)+added > s.cfg.MaxMembers {
-		// Do not serve fresh memberships from a scope unable to accept its
-		// current owner's new authoritative update. Existing receipts stay historical.
-		// 如果无法接受当前权威方的新变更，则不再放行新成员请求；旧回执只表示历史结果。
-		s.unavailable = true
-		return 0, ErrUnavailable
-	}
-	next := s.revision + 1
-	for _, ch := range changes {
-		s.members[ch.Character] = member{ch.Present, next}
-	}
-	s.receipts[key] = receipt{delta.ExpectedMembershipRevision, delta.DefinitionRevision, changes, next}
-	s.revision = next
-	return next, nil
-}
-
-// Authorize checks fresh subscription only, not existing socket revocation,
-// publication, history, or recovery.
-// Authorize 只检查新订阅，不能撤销现有套接字，不授权发布、历史或恢复。
-func (s *Service) Authorize(ctx context.Context, player Player, key channel.RoutingKey, action authorization.Action) error {
-	op, cancel, err := s.operation(ctx)
-	if err != nil {
-		return err
-	}
-	defer cancel()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now, ok := s.clockLocked()
-	if !ok || expired(op) {
-		return ErrUnavailable
-	}
-	if action != authorization.Subscribe || !s.cfg.AllowSubscribe || key != s.cfg.Definition.Key() ||
-		player.Scope != key.Scope() || player.Account != s.cfg.Account || !player.ExpiresAt.After(now) {
-		return ErrDenied
-	}
-	if s.unavailable {
-		return ErrUnavailable
-	}
-	m := s.members[s.cfg.Character]
-	if !m.present || m.revision == 0 || m.revision > s.revision {
-		return ErrDenied
-	}
-	return nil
+	return groupmembership.New(cfg)
 }
