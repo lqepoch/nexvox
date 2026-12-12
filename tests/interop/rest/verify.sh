@@ -64,21 +64,38 @@ done
 
 # All clients concurrently use the same canonical mutation and same key.
 # 所有客户端并发提交同一个规范化写入请求及同一个幂等键。
-timeout 10 "$node_bin" "$here/typescript.mjs" "$work/ts/client.mjs" "$work/inputs" > "$work/typescript.id" &
+timeout 10 "$node_bin" "$here/typescript.mjs" "$work/ts/client.mjs" "$work/inputs" > "$work/typescript.id" 2> "$work/typescript.err" &
 ts_pid=$!
-timeout 10 "$dotnet_bin" "$work/csharp/bin/NexVox.Rest.Interop/release/NexVox.Rest.Interop.dll" "$work/inputs" > "$work/csharp.id" &
+timeout 10 "$dotnet_bin" "$work/csharp/bin/NexVox.Rest.Interop/release/NexVox.Rest.Interop.dll" "$work/inputs" > "$work/csharp.id" 2> "$work/csharp.err" &
 cs_pid=$!
-timeout 10 "$work/cpp-client" "$work/inputs" > "$work/cpp.id" &
+timeout 10 "$work/cpp-client" "$work/inputs" > "$work/cpp.id" 2> "$work/cpp.err" &
 cpp_pid=$!
-wait "$ts_pid"; ts_pid=
-wait "$cs_pid"; cs_pid=
-wait "$cpp_pid"; cpp_pid=
+wait_client() {
+  if ! wait "$1"; then
+    printf '%s fixture client failed; captured console output withheld.\n' "$2" >&2
+    exit 1
+  fi
+}
+wait_client "$ts_pid" TypeScript; ts_pid=
+wait_client "$cs_pid" CSharp; cs_pid=
+wait_client "$cpp_pid" C++; cpp_pid=
 
-same_id=$(cat "$work/typescript.id")
-if [ -z "$same_id" ] || ! cmp -s "$work/typescript.id" "$work/csharp.id" || ! cmp -s "$work/typescript.id" "$work/cpp.id"; then
-  printf '%s\n' 'Clients did not agree on a stable replay ID.' >&2
-  exit 1
+# The fixture itself prints one synthetic ID. Never echo captured client output on failure.
+# 测试程序本身只打印一行合成标识；失败时不回显捕获的客户端输出。
+same_id=
+if IFS= read -r same_id < "$work/typescript.id"; then
+  case "$same_id" in
+    interop-[0123456789][0123456789][0123456789][0123456789])
+      printf '%s\n' "$same_id" > "$work/allowed.id"
+      ;;
+  esac
 fi
+for client in typescript csharp cpp; do
+  if [ -s "$work/$client.err" ] || ! cmp -s "$work/$client.id" "$work/allowed.id"; then
+    printf '%s fixture client produced unexpected console output or replay ID.\n' "$client" >&2
+    exit 1
+  fi
+done
 printf 'verify %s\n' "$same_id" >&3
 if ! wait "$host_pid"; then cat "$work/host.log" >&2; exit 1; fi
 host_pid=
