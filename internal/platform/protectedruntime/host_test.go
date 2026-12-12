@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"testing"
 	"time"
 
@@ -32,7 +33,22 @@ func (l *guardedListener) Addr() net.Addr { return l.addr }
 
 type neverAuthority struct {
 	identity.CognitoAccount
-	identity.ProtectedSessionStore
+	SessionStore
+}
+
+func TestProtectedRuntimeRequiresOneSealedSessionStore(t *testing.T) {
+	field, ok := reflect.TypeFor[Config]().FieldByName("Sessions")
+	if !ok || field.Type != reflect.TypeFor[SessionStore]() {
+		t.Fatal("protected runtime does not require the combined session authority")
+	}
+	for _, partial := range []reflect.Type{
+		reflect.TypeFor[identity.ProtectedSessionStore](),
+		reflect.TypeFor[identity.SealedSessionStore](),
+	} {
+		if partial.AssignableTo(field.Type) {
+			t.Fatal("a partial session authority can be configured")
+		}
+	}
 }
 
 func TestProtectedRuntimeRefusesIncompleteStartupAndClosesOwnedListener(t *testing.T) {
@@ -128,7 +144,7 @@ func TestProtectedRuntimeRejectsTypedNilOwners(t *testing.T) {
 	if host, err := Start(t.Context(), listener, Config{}); host != nil || err != ErrConfig {
 		t.Fatal("typed nil listener did not fail safely")
 	}
-	for _, owner := range []any{identity.CognitoAccount(authority), identity.ProtectedSessionStore(authority), signer} {
+	for _, owner := range []any{identity.CognitoAccount(authority), SessionStore(authority), signer} {
 		if !absentOwner(owner) {
 			t.Fatal("typed nil owner survived startup boundary")
 		}

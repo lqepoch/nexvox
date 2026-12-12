@@ -33,13 +33,20 @@ const websocketPath = "/connection/websocket"
 // ErrConfig 拒绝不完整的提供方、权威、监听器或操作时限。
 var ErrConfig = errors.New("invalid protected ingress configuration")
 
+// SessionStore is one authority for issuing, binding, and sealed revalidation.
+// SessionStore 是统一负责签发、关联和密封复核的权威提供方。
+type SessionStore interface {
+	identity.ProtectedSessionStore
+	identity.SealedSessionStore
+}
+
 // Config requires independently owned authority and a trusted certificate.
 // Config 要求独立管理的权威和可信证书。
 // Providers and the certificate private key must remain valid and immutable through shutdown.
 // 提供方和证书私钥须在关闭之前保持有效及不可变。
 type Config struct {
 	Accounts    identity.CognitoAccount
-	Sessions    identity.ProtectedSessionStore
+	Sessions    SessionStore
 	Session     identity.SessionConfig
 	Authorize   func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error
 	Certificate tls.Certificate
