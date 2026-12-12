@@ -50,3 +50,11 @@ test observes successful subscription and exact new delivery on the moved
 route without replacing the application instances or retrying publications.
 
 保留原 NexVox 实例的试验在新连接订阅阶段结束，未触发发布；同一拓扑下的新实例对照仍可投递。仅据此不判断原因或丢消息，也不把原实例恢复纳入支持范围。
+
+The planned-withdraw rehearsal takes a different path from retained instances:
+it observes real pre-handoff messages, shuts down both owned application hosts,
+and requires successful bounded waits and both literal listeners refusing
+connections before requesting the ordinary role handoff. After all Valkey peers
+agree, fresh hosts prove new messages on the same moved and control routes.
+This verifies the tested maintenance order, not continuity of old sockets,
+in-flight drain, a production runbook qualification, or an outage SLO.

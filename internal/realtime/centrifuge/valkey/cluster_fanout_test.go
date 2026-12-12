@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -42,6 +43,20 @@ func fixturePartition(topic string, count int) int {
 }
 
 func checkClusterFanout(t *testing.T, f *clusterLocalFixture) {
+	checkClusterFanoutPhase(t, f, "")
+}
+
+type clusterFanoutWitness struct {
+	endpoints         [2]netip.AddrPort
+	namespace         string
+	routes            []channel.WorldChannelKey
+	topics, wireNames []string
+}
+
+// checkClusterFanoutPhase returns wire identities; the enclosing subtest must
+// also pass its registered shutdown checks before advancing a maintenance phase.
+// checkClusterFanoutPhase 返回线路标识；进入下一维护阶段前，子测试还必须通过关闭检查。
+func checkClusterFanoutPhase(t *testing.T, f *clusterLocalFixture, phase string) clusterFanoutWitness {
 	const namespace = "tls-local"
 	const partitions = 8
 	endpoints := make([]string, 0, len(f.nodes))
@@ -96,8 +111,17 @@ func checkClusterFanout(t *testing.T, f *clusterLocalFixture) {
 		}
 		t.Cleanup(func() {
 			cancel()
-			if err := host.Wait(); err != nil {
-				t.Error("owned host did not drain")
+			done := make(chan error, 1)
+			go func() { done <- host.Wait() }()
+			deadline := time.NewTimer(3 * time.Second)
+			defer deadline.Stop()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error("owned host did not drain")
+				}
+			case <-deadline.C:
+				t.Error("owned host cleanup not confirmed within deadline")
 			}
 		})
 		return host
@@ -191,27 +215,30 @@ func checkClusterFanout(t *testing.T, f *clusterLocalFixture) {
 		if f.nodes[i].min < 0 {
 			continue
 		}
-		body := fmt.Appendf(nil, `{"fixture_id":"primary-%d"}`, i)
+		body := fmt.Appendf(nil, `{"fixture_id":"%sprimary-%d"}`, phase, i)
 		if err := appA.Publish(appCtx, route, body); err != nil {
 			t.Fatal("local cluster publication failed")
 		}
 		peerB.expect(t, topics[i], body)
 	}
-	reverse := []byte(`{"fixture_id":"reverse-tenant-b"}`)
+	reverse := fmt.Appendf(nil, `{"fixture_id":"%sreverse-tenant-b"}`, phase)
 	if err := appB.Publish(appCtx, other, reverse); err != nil {
 		t.Fatal("local cluster reverse marker failed")
 	}
 	peerA.expect(t, otherTopic, reverse)
-	if err := appA.Publish(appCtx, routes[firstOwner], []byte(`{"fixture_id":"final-tenant-a"}`)); err != nil {
+	final := fmt.Appendf(nil, `{"fixture_id":"%sfinal-tenant-a"}`, phase)
+	if err := appA.Publish(appCtx, routes[firstOwner], final); err != nil {
 		t.Fatal("local cluster forward marker failed")
 	}
-	peerB.expect(t, topics[firstOwner], []byte(`{"fixture_id":"final-tenant-a"}`))
+	peerB.expect(t, topics[firstOwner], final)
 	for i := range f.nodes {
 		ok, err := f.exactTopology(i, f.must(t, i, "CLUSTER", "NODES"))
 		if err != nil || !ok {
 			t.Fatal("cluster topology was not the same owned set after the application witness")
 		}
 	}
+	return clusterFanoutWitness{endpoints: [2]netip.AddrPort{appA.Addr(), appB.Addr()}, namespace: namespace,
+		routes: routes, topics: topics, wireNames: wireNames}
 }
 
 func clusterTestRoute(t *testing.T, tenant, room string) channel.WorldChannelKey {
