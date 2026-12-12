@@ -51,17 +51,17 @@ func writeFixture(t *testing.T, allowSend, allowSubscribe bool) (string, string)
 func TestInputRejectsNonliteralAndUnscopedBinds(t *testing.T) {
 	for _, value := range []string{"0.0.0.0:0", "[::]:0", "localhost:0", "127.0.0.2:0", "[::ffff:127.0.0.1]:0",
 		"[::1%lo]:0", "192.0.2.1:123", "127.0.0.1", "127.0.0.1:65536"} {
-		if address, _, err := input([]string{"--bind", value, "--fixture", "synthetic-path"}); address.IsValid() ||
+		if options, err := input([]string{"--bind", value, "--fixture", "synthetic-path"}); options.bind.IsValid() ||
 			!errors.Is(err, errBind) {
-			t.Fatalf("unapproved bind %q: %v %v", value, address, err)
+			t.Fatalf("unapproved bind %q: %v %v", value, options.bind, err)
 		}
 	}
 	for _, good := range []string{"127.0.0.1:0", "[::1]:0"} {
-		if addr, _, err := input([]string{"--bind", good, "--fixture", "synthetic-path"}); err != nil || addr.String() != good {
+		if options, err := input([]string{"--bind", good, "--fixture", "synthetic-path"}); err != nil || options.bind.String() != good {
 			t.Fatalf("literal loopback bind %q rejected: %v", good, err)
 		}
 	}
-	if _, _, err := input(nil); !errors.Is(err, errUsage) {
+	if _, err := input(nil); !errors.Is(err, errUsage) {
 		t.Fatalf("missing fixture = %v", err)
 	}
 }

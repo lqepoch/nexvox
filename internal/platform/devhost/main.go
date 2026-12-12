@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -48,7 +49,7 @@ const (
 )
 
 var (
-	errUsage   = errors.New("use --fixture <owner-only JSON file> [--bind 127.0.0.1:PORT or [::1]:PORT]")
+	errUsage   = errors.New("use --fixture <owner-only JSON file> [--bind 127.0.0.1:PORT or [::1]:PORT] [--tls-cert ABSOLUTE_FILE --tls-key ABSOLUTE_FILE]")
 	errBind    = errors.New("local bind must be literal 127.0.0.1 or ::1 with a port")
 	errFixture = errors.New("invalid owner-only synthetic fixture")
 	errRuntime = errors.New("local development host stopped unexpectedly")
@@ -91,34 +92,49 @@ type fixture struct {
 	system                *systemFixture
 }
 
-func input(args []string) (netip.AddrPort, string, error) {
+type localOptions struct {
+	bind        netip.AddrPort
+	fixturePath string
+	tlsCert     string
+	tlsKey      string
+}
+
+func input(args []string) (localOptions, error) {
 	flags := flag.NewFlagSet("nexvox-local", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	var fixturePath string
+	var out localOptions
 	bind := "127.0.0.1:0"
-	// A second selector must not replace the reviewed fixture or bind.
-	// 不允许第二个选择参数替换已审阅的测试数据或监听地址。
-	once := func(name, description string, dest *string) {
+	// A second selector must not replace a reviewed fixture, bind or keypair.
+	// 不允许第二个选择参数替换已审阅的测试数据、监听地址或密钥对。
+	once := func(name, description string, dest *string, present *bool) {
 		seen := false
 		flags.Func(name, description, func(value string) error {
 			if seen {
 				return errUsage
 			}
 			seen = true
+			if present != nil {
+				*present = true
+			}
 			*dest = value
 			return nil
 		})
 	}
-	once("fixture", "owner-only synthetic fixture", &fixturePath)
-	once("bind", "literal loopback", &bind)
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || fixturePath == "" {
-		return netip.AddrPort{}, "", errUsage
+	var certProvided, keyProvided bool
+	once("fixture", "owner-only synthetic fixture", &out.fixturePath, nil)
+	once("bind", "literal loopback", &bind, nil)
+	once("tls-cert", "optional owner-only local certificate chain", &out.tlsCert, &certProvided)
+	once("tls-key", "optional owner-only local private key", &out.tlsKey, &keyProvided)
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || out.fixturePath == "" ||
+		certProvided != keyProvided || (certProvided && (out.tlsCert == "" || out.tlsKey == "")) {
+		return localOptions{}, errUsage
 	}
 	address, err := netip.ParseAddrPort(bind)
 	if err != nil || (address.Addr() != netip.MustParseAddr("127.0.0.1") && address.Addr() != netip.IPv6Loopback()) {
-		return netip.AddrPort{}, "", errBind
+		return localOptions{}, errBind
 	}
-	return address, fixturePath, nil
+	out.bind = address
+	return out, nil
 }
 
 func loadFixture(path string) (fixture, error) {
@@ -265,11 +281,17 @@ func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
 }
 
 func run(ctx context.Context, args []string, output io.Writer, diagnostics *logging.Pump) error {
-	bind, fixturePath, err := input(args)
+	options, err := input(args)
 	if err != nil {
 		return err
 	}
-	cfg, err := loadFixture(fixturePath)
+	cfg, err := loadFixture(options.fixturePath)
+	if err != nil {
+		return err
+	}
+
+	bind := options.bind
+	tlsConfig, err := loadLocalTLS(options.tlsCert, options.tlsKey, bind.Addr())
 	if err != nil {
 		return err
 	}
@@ -283,6 +305,11 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		return errRuntime
 	}
 	defer listener.Close()
+	if tlsConfig != nil {
+		// Wrap only the one owned listener; HTTPS cannot fall back to HTTP.
+		// 仅包装唯一自有的监听器；HTTPS 不得回退到 HTTP。
+		listener = tls.NewListener(listener, tlsConfig)
+	}
 	expiresAt := time.Now().Add(30 * time.Minute)
 	chatSettings := chatConfig(cfg, expiresAt)
 	cfg.configureTrade(&chatSettings)
@@ -409,7 +436,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	server := &http.Server{
 		Handler: literalHost(address, mux), ReadHeaderTimeout: time.Second, ReadTimeout: 3 * time.Second,
 		WriteTimeout: 3 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8 * 1024,
-		ErrorLog: log.New(io.Discard, "", 0),
+		ErrorLog: log.New(io.Discard, "", 0), TLSConfig: tlsConfig,
 	}
 	// Stop the worker explicitly after closing admission, not implicitly from the signal context.
 	// 关闭准入后显式停止工作协程，不让信号上下文提前隐式取消它。
@@ -423,7 +450,13 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	go func() { polled <- poll(pollCtx, chat, &metrics) }()
 	var failed bool
 	var serverEnded, pollEnded bool
-	if _, err := fmt.Fprintln(output, "http://"+address); err != nil {
+	var announceErr error
+	if tlsConfig == nil {
+		_, announceErr = fmt.Fprintln(output, "http://"+address)
+	} else {
+		_, announceErr = fmt.Fprintln(output, "https://"+address)
+	}
+	if announceErr != nil {
 		failed = true
 	} else {
 		diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})

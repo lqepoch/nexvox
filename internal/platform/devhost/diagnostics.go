@@ -60,6 +60,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup fu
 		_, _ = fmt.Fprintln(stderr, errBind)
 	case errors.Is(err, errFixture):
 		_, _ = fmt.Fprintln(stderr, errFixture)
+	case errors.Is(err, errLocalTLS):
+		_, _ = fmt.Fprintln(stderr, errLocalTLS)
 	case logger.Level() == logging.Off:
 		_, _ = fmt.Fprintln(stderr, errRuntime)
 	default:
