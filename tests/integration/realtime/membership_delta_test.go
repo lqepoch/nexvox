@@ -1,14 +1,18 @@
 package realtime_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/centrifugal/protocol"
+	"github.com/lqepoch/nexvox/internal/app/membershipdelta"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/observability/logging"
 	adapter "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/service/membership"
 )
@@ -82,7 +86,27 @@ func TestMembershipDeltaFencesFreshLoopbackSubscriptions(t *testing.T) {
 					ServerID: "fixture-server", Tenant: key.Tenant(), World: key.World(), Generation: 1,
 				}}
 			}
-			svc, err := membership.New(state, 1, time.Second)
+			var captured bytes.Buffer
+			logger, err := logging.New(logging.Config{Level: logging.Full}, &captured)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pump, err := logging.NewPump(logger, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				stop, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if err := pump.Shutdown(stop); err != nil {
+					t.Error(err)
+				}
+			})
+			core, err := membership.New(state, 1, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc, err := membershipdelta.New(core, pump)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,6 +158,14 @@ func TestMembershipDeltaFencesFreshLoopbackSubscriptions(t *testing.T) {
 			if _, err := svc.Apply(ctx, ownerA, delta(routeA, 1, true)); err != membership.ErrStale {
 				t.Fatalf("stale command restored membership: %v", err)
 			}
+			if _, err := svc.Apply(ctx, ownerB, delta(routeA, 2, true)); err != membership.ErrDenied {
+				t.Fatalf("foreign server changed membership: %v", err)
+			}
+			canceled, stop := context.WithCancel(ctx)
+			stop()
+			if _, err := svc.Apply(canceled, ownerA, delta(routeA, 2, true)); err != membership.ErrUnconfirmed {
+				t.Fatalf("canceled server changed membership: %v", err)
+			}
 			retry := openParityPeer(ctx, t, endpoint, codec)
 			expectSessionConnect(ctx, t, retry, "synthetic-a", nil)
 			retry.expectDenied(ctx, t, &protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topicA}})
@@ -150,6 +182,29 @@ func TestMembershipDeltaFencesFreshLoopbackSubscriptions(t *testing.T) {
 			}
 			b.expectPublication(ctx, t, topicB, after)
 			b.closeNormally(ctx, t)
+			if err := pump.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertMembershipDiagnostics(t, captured.Bytes(), pump.Stats())
 		})
+	}
+}
+
+func assertMembershipDiagnostics(t *testing.T, data []byte, stats logging.PumpStats) {
+	t.Helper()
+	lines := bytes.Split(data, []byte{'\n'})
+	if stats != (logging.PumpStats{}) || len(lines) != 4 || len(lines[3]) != 0 {
+		t.Fatalf("expected three confirmed diagnostics and no drops: count=%d stats=%#v", len(lines)-1, stats)
+	}
+	for i, line := range lines[:3] {
+		var record map[string]string
+		if err := json.Unmarshal(line, &record); err != nil || len(line)+1 > logging.MaxRecordBytes {
+			t.Fatalf("invalid diagnostic frame %d", i)
+		}
+		at, err := time.Parse(time.RFC3339Nano, record["time"])
+		if err != nil || at.Location() != time.UTC || len(record) != 4 ||
+			record["component"] != "channel" || record["event"] != "work_completed" || record["severity"] != "info" {
+			t.Fatalf("non-allowlisted membership metadata in frame %d", i)
+		}
 	}
 }
