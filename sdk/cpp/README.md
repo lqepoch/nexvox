@@ -15,6 +15,30 @@ For an intentional replay, reuse the same key only with the exact same canonical
 
 显式重放必须使用相同幂等键和相同的规范化请求。404 不区分路由不存在或被隐藏；已接收不代表已发布、送达或已读。
 
-Set `NLOHMANN_INCLUDE` to the directory containing `nlohmann/json.hpp` from the [official release](https://github.com/nlohmann/json/releases/tag/v3.12.0). Run `./verify.sh` with a C++20 compiler, pkg-config, libcurl development files, and Python 3 for the synthetic localhost fixture. The script rechecks the header SHA-256, compiles with warnings as errors, and runs real loopback HTTP. No Unreal engine runtime, packaging, remote authentication, or live browser interoperability is verified here.
+Use CMake 3.25+, Python 3.9+, a C++20 toolchain and an existing libcurl
+development package (7.85+). On Windows select a matching compiler and
+libcurl ABI; a dynamic libcurl and its dependent DLLs must be available to
+the executable without relying on a developer PATH. Use the absolute
+include directory containing `nlohmann/json.hpp` from the
+[3.12.0 release](https://github.com/nlohmann/json/releases/tag/v3.12.0).
+The three native commands are the same on Windows, Linux and macOS; the
+caller owns the private build directory and its cleanup:
 
-将 `NLOHMANN_INCLUDE` 指向包含[官方发布版本](https://github.com/nlohmann/json/releases/tag/v3.12.0)中 `nlohmann/json.hpp` 的目录。使用 C++20 编译器、pkg-config、libcurl 开发文件及运行模拟回环所需的 Python 3，执行 `./verify.sh`。脚本复核头文件 SHA-256、将编译警告视为错误并运行真实回环 HTTP；本验证不涵盖 Unreal 引擎运行时、打包、远程鉴权或真实浏览器互操作。
+```text
+cmake -S sdk/cpp -B "<private build directory>" -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release -DNEXVOX_NLOHMANN_INCLUDE="<absolute include directory>"
+cmake --build "<private build directory>" --config Release
+ctest --test-dir "<private build directory>" --build-config Release --output-on-failure --no-tests=error
+```
+
+CMake rechecks the published header digest, compiles with warnings as errors,
+and fetches no dependencies. CTest uses a bounded native client and a private
+IPv4 loopback Python peer, not an engine or deployed service. Linux evidence
+does not qualify Windows, macOS, Unreal packaging, remote authentication,
+or browser interoperability.
+
+需要 CMake 3.25+、Python 3.9+、C++20 工具链及现有 libcurl 7.85+ 开发包。
+Windows 需匹配编译器和 libcurl ABI；动态 DLL 必须可供执行程序直接加载，
+不依赖开发者 PATH。指定上游 3.12.0 头文件所在绝对目录后，三平台均使用
+上述原生命令并自行清理私有构建目录。CMake 复核摘要、将警告视为错误，
+不下载依赖；CTest 只运行有界的本机 IPv4 回环测试。Linux 结果不代表
+Windows、macOS、Unreal 打包、远程鉴权或浏览器互操作已验收。
