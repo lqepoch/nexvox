@@ -37,7 +37,7 @@ func TestDispatchDiagnosticsHighAndFullWithRealMemoryLeases(t *testing.T) {
 				defer cancel()
 				t.Cleanup(func() { _ = pump.Shutdown(context.Background()) })
 				cfg.Diagnostics = pump
-				d := mustNew(t, store, publishFunc(func(context.Context, channel.WorldChannelKey, []byte) error {
+				d := mustNew(t, store.DispatchOutbox(), publishFunc(func(context.Context, channel.WorldChannelKey, []byte) error {
 					return errors.New(sentinel)
 				}), cfg)
 				stats, err := d.RunOnce(ctx)

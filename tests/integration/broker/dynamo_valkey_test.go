@@ -12,7 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
-	"github.com/lqepoch/nexvox/internal/app/dispatch"
+	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
@@ -54,7 +54,7 @@ func knownLocalV2Once(
 	if len(bodies) != 1 || bodies[0].ID() != id || !bodies[0].AcceptedAt().Equal(lease.AcceptedAt()) {
 		return errors.New("body did not match confirmed lease")
 	}
-	payload, err := dispatch.EncodePublication(bodies[0])
+	payload, err := publication.Encode(bodies[0])
 	if err != nil {
 		return err
 	}

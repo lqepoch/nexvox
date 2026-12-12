@@ -98,7 +98,7 @@ func New(cfg Config) (*Chat, error) {
 	// Use the same process recorder as the realtime adapter.
 	// 使用与实时适配器相同的进程记录器。
 	cfg.Dispatch.Diagnostics = cfg.Diagnostics
-	d, err := dispatch.New(repo, rt, cfg.Dispatch)
+	d, err := dispatch.New(repo.DispatchOutbox(), rt, cfg.Dispatch)
 	if err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/lqepoch/nexvox/internal/app/dispatch"
+	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 )
@@ -126,7 +126,7 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 	if cmd.Route.Tenant() != actor.Tenant {
 		return Result{}, ErrDenied
 	}
-	if _, err := message.ParseID(cmd.IdempotencyKey); err != nil || len(cmd.Body) > dispatch.MaxPublicationBytes ||
+	if _, err := message.ParseID(cmd.IdempotencyKey); err != nil || len(cmd.Body) > publication.MaxBytes ||
 		!utf8.ValidString(cmd.Body) || strings.TrimSpace(cmd.Body) == "" {
 		return Result{}, ErrInvalid
 	}
@@ -149,7 +149,7 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 	if err != nil {
 		return Result{}, ErrUnavailable
 	}
-	if _, err := dispatch.EncodePublication(envelope); err != nil {
+	if _, err := publication.Encode(envelope); err != nil {
 		return Result{}, ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -179,7 +179,7 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 	if receipt.Route != cmd.Route || receipt.Envelope.Body() != cmd.Body {
 		return Result{}, ErrUnavailable
 	}
-	if _, err := dispatch.EncodePublication(receipt.Envelope); err != nil {
+	if _, err := publication.Encode(receipt.Envelope); err != nil {
 		return Result{}, ErrUnavailable
 	}
 	return Result{
