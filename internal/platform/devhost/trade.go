@@ -72,17 +72,21 @@ func (f fixture) newTradeHTTP(chat *localchat.Chat, expires time.Time, timeout t
 	if f.trade == nil || chat == nil || chat.Trade() == nil {
 		return nil, errRuntime
 	}
-	edge := tradeHTTP{fixture: f, expires: expires, service: chat.Trade()}
+	edge := tradeHTTP{localPlayerHTTP: localPlayerHTTP{fixture: f, expires: expires}, service: chat.Trade()}
 	return httpapi.NewTradeHandler(edge, edge, edge, edge, timeout, diagnostics)
 }
 
-type tradeHTTP struct {
+type localPlayerHTTP struct {
 	fixture fixture
 	expires time.Time
+}
+
+type tradeHTTP struct {
+	localPlayerHTTP
 	service *trade.Service
 }
 
-func (h tradeHTTP) Authenticate(ctx context.Context, raw string) (httpapi.Actor, error) {
+func (h localPlayerHTTP) Authenticate(ctx context.Context, raw string) (httpapi.Actor, error) {
 	digest := sha256.Sum256([]byte(raw))
 	limit, bounded := ctx.Deadline()
 	f := h.fixture

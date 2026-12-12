@@ -7,7 +7,6 @@ import (
 	"errors"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
@@ -251,63 +250,50 @@ func (s *Service) AuthorizeSubscribe(ctx context.Context, actor Player, key chan
 // positive broker result; it never means persistence, delivery or replay.
 // Broadcast 执行一次 A 级发布。成功仅证明消息代理在时限内确认发布，不表示持久化、送达或重放。
 func (s *Service) Broadcast(ctx context.Context, actor Player, key channel.RoutingKey, body string) (message.ID, error) {
-	op, cancel, err := s.operationContext(ctx)
-	if err != nil {
-		return message.ID{}, err
+	if s == nil || s.publisher == nil {
+		return message.ID{}, ErrUnavailable
 	}
-	defer cancel()
-	if len(body) == 0 || len(body) > publication.MaxBytes || !utf8.ValidString(body) {
+	var definition channel.ChannelDefinition
+	id, err := publication.RunDirect(ctx, body, publication.DirectConfig{Timeout: s.cfg.Timeout, Now: s.cfg.Now, NewID: s.cfg.NewID}, publication.DirectHooks{
+		Preflight: func(op context.Context) (time.Time, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			now, _ := s.observeLocked()
+			var err error
+			definition, err = s.authorizeLocked(op, actor, key, broadcast, now)
+			return now, err
+		},
+		CheckContent: func(op context.Context) error {
+			err := s.cfg.CheckContent(op, actor, key, body)
+			if errors.Is(err, ErrDenied) {
+				return ErrDenied
+			}
+			if err != nil {
+				return ErrUnavailable
+			}
+			return nil
+		},
+		Admit: func(op context.Context, encodedAt time.Time) error {
+			return s.admitAndCharge(op, actor, definition, encodedAt)
+		},
+		Publish: func(op context.Context, payload []byte) error {
+			return s.publisher.PublishTrade(op, key, payload)
+		},
+	})
+	switch err {
+	case publication.ErrDirectInvalid:
 		return message.ID{}, ErrInvalid
-	}
-	s.mu.Lock()
-	preflightAt, _ := s.observeLocked()
-	def, err := s.authorizeLocked(op, actor, key, broadcast, preflightAt)
-	s.mu.Unlock()
-	if err != nil {
-		return message.ID{}, err
-	}
-	err = s.cfg.CheckContent(op, actor, key, body)
-	if expired(op) {
+	case publication.ErrDirectUnavailable:
 		return message.ID{}, ErrUnavailable
-	}
-	if err != nil {
-		if errors.Is(err, ErrDenied) {
-			return message.ID{}, ErrDenied
-		}
-		return message.ID{}, ErrUnavailable
-	}
-	id, err := s.cfg.NewID(op)
-	if err != nil || expired(op) {
-		return message.ID{}, ErrUnavailable
-	}
-	now := s.cfg.Now()
-	if now.Before(preflightAt) {
-		return message.ID{}, ErrUnavailable
-	}
-	envelope, err := message.NewEnvelope(id, body, now)
-	if err != nil {
-		return message.ID{}, ErrUnavailable
-	}
-	payload, err := publication.Encode(envelope)
-	if err != nil {
-		return message.ID{}, ErrInvalid
-	}
-	if err := s.admitAndCharge(op, actor, def, now); err != nil {
-		return message.ID{}, err
-	}
-	// Archive linearizes against admission, not against the broker call. An
-	// admitted broadcast may finish after archive; withholding its receipt
-	// does not roll back a broker side effect.
-	// 归档与准入有确定顺序，但不能阻止已准入的发布完成；隐去回执不会撤销代理副作用。
-	if expired(op) {
-		return message.ID{}, ErrUnavailable
-	}
-	if err := s.publisher.PublishTrade(op, key, payload); err != nil || expired(op) {
+	case publication.ErrDirectUnconfirmed:
 		return message.ID{}, ErrPublicationUnconfirmed
+	default:
+		return id, err
 	}
-	return id, nil
 }
 
+// Archive linearizes against admission, not against the subsequent broker call.
+// 归档与准入有确定顺序，但不能阻止已准入的发布随后调用代理。
 func (s *Service) admitAndCharge(op context.Context, actor Player, expected channel.ChannelDefinition, encodedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -55,15 +55,16 @@ var (
 )
 
 type fixtureJSON struct {
-	Bearer         string               `json:"syntheticBearer"`
-	Tenant         string               `json:"tenant"`
-	World          string               `json:"world"`
-	Channel        string               `json:"channel"`
-	Actor          string               `json:"actor"`
-	AllowSend      bool                 `json:"allowSend"`
-	AllowSubscribe bool                 `json:"allowSubscribe"`
-	Trade          *tradeFixtureJSON    `json:"trade"`
-	Alliance       *allianceFixtureJSON `json:"alliance"`
+	Bearer         string                     `json:"syntheticBearer"`
+	Tenant         string                     `json:"tenant"`
+	World          string                     `json:"world"`
+	Channel        string                     `json:"channel"`
+	Actor          string                     `json:"actor"`
+	AllowSend      bool                       `json:"allowSend"`
+	AllowSubscribe bool                       `json:"allowSubscribe"`
+	Trade          *tradeFixtureJSON          `json:"trade"`
+	Alliance       *allianceFixtureJSON       `json:"alliance"`
+	WorldBroadcast *worldBroadcastFixtureJSON `json:"worldBroadcast"`
 }
 
 type fixture struct {
@@ -73,6 +74,7 @@ type fixture struct {
 	canSend, canSubscribe bool
 	trade                 *tradeFixture
 	alliance              *allianceFixture
+	worldDirectQuota      int
 }
 
 func input(args []string) (netip.AddrPort, string, error) {
@@ -149,10 +151,18 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	worldQuota := 0
+	if parsed.WorldBroadcast != nil {
+		worldQuota = parsed.WorldBroadcast.Quota
+		if !parsed.AllowSend || worldQuota < 1 || worldQuota > 1000 {
+			return fixture{}, errFixture
+		}
+	}
 	return fixture{
-		alliance: optionalAlliance,
-		trade:    optionalTrade,
-		digest:   digest, scope: scope,
+		worldDirectQuota: worldQuota,
+		alliance:         optionalAlliance,
+		trade:            optionalTrade,
+		digest:           digest, scope: scope,
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
 		canSend: parsed.AllowSend, canSubscribe: parsed.AllowSubscribe,
 	}, nil
@@ -231,6 +241,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	expiresAt := time.Now().Add(30 * time.Minute)
 	chatSettings := chatConfig(cfg, expiresAt)
 	cfg.configureTrade(&chatSettings)
+	cfg.configureWorldDirect(&chatSettings)
 	if diagnostics != nil {
 		chatSettings.Diagnostics = diagnostics
 	}
@@ -269,6 +280,16 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		for _, path := range []string{httpapi.TradeBroadcastPath, httpapi.TradeCreatePath, httpapi.TradeArchivePath} {
 			mux.Handle("POST "+path, commandAdmission(&phase, tradeHTTP))
 		}
+	}
+	if cfg.worldDirectQuota > 0 {
+		handler, err := cfg.newWorldDirectHTTP(chat, expiresAt, chatSettings)
+		if err != nil {
+			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+			defer cancel()
+			_ = chat.Close(shutdown)
+			return errRuntime
+		}
+		mux.Handle("POST "+httpapi.WorldBroadcastPath, commandAdmission(&phase, handler))
 	}
 	if allianceHTTP != nil {
 		mux.Handle("POST "+httpapi.AllianceMembershipPath, commandAdmission(&phase, allianceHTTP))

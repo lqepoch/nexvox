@@ -255,14 +255,18 @@ func bearer(values []string) (string, bool) {
 }
 
 func parseRoute(r *http.Request) (channel.WorldChannelKey, error) {
+	return parseWorldAction(r, "messages")
+}
+
+func parseWorldAction(r *http.Request, action string) (channel.WorldChannelKey, error) {
 	path := r.URL.Path
-	if len(path) > len("/v1/tenants//worlds//channels//messages")+3*channel.MaxIDBytes ||
+	if len(path) > len("/v1/tenants//worlds//channels//")+len(action)+3*channel.MaxIDBytes ||
 		path != r.URL.EscapedPath() {
 		return channel.WorldChannelKey{}, ErrNotFound
 	}
 	segments := strings.SplitN(path, "/", 10)
 	if len(segments) != 9 || segments[0] != "" || segments[1] != "v1" ||
-		segments[2] != "tenants" || segments[4] != "worlds" || segments[6] != "channels" || segments[8] != "messages" {
+		segments[2] != "tenants" || segments[4] != "worlds" || segments[6] != "channels" || segments[8] != action {
 		return channel.WorldChannelKey{}, ErrNotFound
 	}
 	tenant, tenantErr := channel.ParseTenantID(segments[3])
