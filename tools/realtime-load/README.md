@@ -77,3 +77,28 @@ regular command and its caps are unchanged. The broker address and ephemeral
 synthetic password are generated internally, not supplied by the operator.
 No Valkey persistence, multi-node capacity, existing endpoints, TLS, or
 deployed performance is measured.
+
+## Separate-process formal World calibration (Linux)
+
+```sh
+NEXVOX_LOCAL_WORLD_SPLIT_CALIBRATION=1 \
+  go test -mod=readonly -race -v ./internal/platform/devhost \
+  -run '^TestActualNexVoxWorldSeparateGenerator$' -count=1 -timeout=75s
+```
+
+This separate opt-in runs a real `cmd/nexvox --mode local` process and an
+official Go SDK generator in a different process. The coordinator starts and
+owns both processes. The only listener is literal IPv4 loopback with a Linux
+process/socket ownership check; the worker receives the endpoint and synthetic
+fixture capability through private inherited pipes. No destination can be
+supplied through a command-line option. Both run on the same machine.
+
+The fixed scenario uses 32 sockets, one synthetic identity, eight authorized
+World REST broadcasts and 256 expected data callbacks. It requires every
+socket to witness a warmup and reconciles exact publication IDs and bodies
+through a terminal marker. Warmup and terminal are excluded from the data
+count. It records separate process observations, not peak FDs or hardware
+allocation. The coordinator's time includes report IPC; the worker's elapsed
+time comes from its own clock. Do not compare them as delivery latency or
+treat this as a 10,000-connection test, a networked generator host, WSS,
+Valkey or production evidence.

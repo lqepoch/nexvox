@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,92 +27,22 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		t.Skip("opt-in formal local World Class A calibration")
 	}
 	t.Setenv(logLevelEnv, "Low")
-	const peers, events = 32, 8
+	const peers, events = worldCalibrationPeers, worldCalibrationEvents
 	const phaseBudget = 16 * time.Second
 	const period = 500 * time.Millisecond
-	file, token := writeFixture(t, true, true)
-	raw, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal("read owner-only fixture")
-	}
-	var fixture fixtureJSON
-	if err := json.Unmarshal(raw, &fixture); err != nil {
-		t.Fatal("decode owner-only fixture")
-	}
-	fixture.WorldBroadcast = &worldBroadcastFixtureJSON{Quota: events + 2}
-	raw, err = json.Marshal(fixture)
-	if err != nil || os.WriteFile(file, raw, 0600) != nil {
-		t.Fatal("write owner-only calibration fixture")
-	}
-	bin := filepath.Join(t.TempDir(), "nexvox")
-	build, endBuild := context.WithTimeout(t.Context(), 45*time.Second)
-	cmd := exec.CommandContext(build, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", bin, "../../../cmd/nexvox")
-	output, err := cmd.CombinedOutput()
-	endBuild()
-	if err != nil {
-		t.Fatalf("build formal command: %v\n%s", err, output)
-	}
+	bin, file, token := prepareWorldCalibration(t)
 	origin, stop := liveLocalCommand(t, bin, file)
 	defer stop()
 	defer http.DefaultClient.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(t.Context(), phaseBudget)
 	defer cancel()
-	type frame struct {
-		id   string
-		body string
-		at   time.Time
-	}
-	inboxes := make([]chan frame, peers)
+	inboxes := make([]<-chan worldCalibrationFrame, peers)
 	var failures atomic.Int64
 	setupStart := time.Now()
 	for i := range inboxes {
-		inbox := make(chan frame, events+2)
-		inboxes[i] = inbox
-		peer := sdk.NewJsonClient("ws"+strings.TrimPrefix(origin, "http")+socketPath, sdk.Config{
-			Token: token, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, HandshakeTimeout: 2 * time.Second,
-			Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
-		})
-		defer peer.Close()
-		connected := make(chan struct{}, 1)
-		peer.OnConnected(func(sdk.ConnectedEvent) { offerSDKResult(connected, struct{}{}) })
-		peer.OnError(func(sdk.ErrorEvent) { failures.Add(1) })
-		if err := peer.Connect(); err != nil {
-			t.Fatalf("peer %d did not start an SDK connection", i)
-		}
-		awaitSDKResult(t, ctx, connected, "calibration connect")
-		sub, err := peer.NewSubscription(topic)
-		if err != nil {
-			t.Fatalf("peer %d did not create a World subscription", i)
-		}
-		accepted := make(chan bool, 1)
-		sub.OnSubscribed(func(sdk.SubscribedEvent) { offerSDKResult(accepted, true) })
-		sub.OnError(func(sdk.SubscriptionErrorEvent) {
-			failures.Add(1)
-			offerSDKResult(accepted, false)
-		})
-		sub.OnPublication(func(e sdk.PublicationEvent) {
-			at := time.Now()
-			var value struct {
-				ID   string `json:"message_id"`
-				Body string `json:"body"`
-			}
-			if json.Unmarshal(e.Data, &value) != nil || value.ID == "" {
-				failures.Add(1)
-				return
-			}
-			select {
-			case inbox <- frame{value.ID, value.Body, at}:
-			default:
-				failures.Add(1)
-			}
-		})
-		if err := sub.Subscribe(); err != nil || !awaitSDKResult(t, ctx, accepted, "calibration subscribe") {
-			t.Fatalf("peer %d did not receive its World subscribe reply", i)
-		}
-		// A later command reply orders warmup after the subscribe transaction.
-		// 后续命令回执确保预热发生在订阅事务之后。
-		_, err = peer.Publish(ctx, topic, []byte(`{}`))
-		requireSDKPermissionDenied(t, err)
+		var closePeer func()
+		inboxes[i], closePeer = startWorldCalibrationPeer(t, ctx, origin, token, i, &failures, nil)
+		defer closePeer()
 	}
 	setup := time.Since(setupStart)
 
@@ -137,7 +68,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		}
 		return receipt.ID, item
 	}
-	const warmup, terminal = "formal calibration warmup", "formal calibration terminal"
+	const warmup, terminal = worldCalibrationWarmup, worldCalibrationTerminal
 	warmupID, warm := publish(-1, warmup)
 	for _, inbox := range inboxes {
 		got := awaitSDKResult(t, ctx, inbox, "all-peer warmup")
@@ -159,7 +90,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 			t.Fatal("calibration elapsed before scheduled publication")
 		case <-timer.C:
 		}
-		id, item := publish(i, fmt.Sprintf("formal calibration data %02d", i))
+		id, item := publish(i, worldCalibrationBody(i))
 		if _, duplicate := timed[id]; duplicate || id == warmupID {
 			t.Fatal("publication identifier reused")
 		}
@@ -206,4 +137,100 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 	t.Logf("local_only=true fixture_accounts=1 sockets=%d setup=%s warmup=1/%d warmup_elapsed=%s scheduled_publications_per_s=2 confirmed_http=%d timed_unique=%d timed_expected=%d terminal=1/%d missing=0 duplicate=0 unexpected=0 sdk_errors=0 through_terminal=true last_data_callback_since_start=%s http_p95=%s publish_start_to_callback_p95=%s",
 		peers, setup, peers, warmupElapsed, len(acks), len(latencies), peers*events, peers, latest.Sub(epoch),
 		acks[(95*len(acks)+99)/100-1], latencies[(95*len(latencies)+99)/100-1])
+}
+
+const (
+	worldCalibrationPeers    = 32
+	worldCalibrationEvents   = 8
+	worldCalibrationWarmup   = "formal calibration warmup"
+	worldCalibrationTerminal = "formal calibration terminal"
+)
+
+type worldCalibrationFrame struct {
+	id, body string
+	at       time.Time
+}
+
+func worldCalibrationBody(i int) string { return fmt.Sprintf("formal calibration data %02d", i) }
+
+func prepareWorldCalibration(t *testing.T) (string, string, string) {
+	t.Helper()
+	file, token := writeFixture(t, true, true)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal("read owner-only fixture")
+	}
+	var fixture fixtureJSON
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal("decode owner-only fixture")
+	}
+	fixture.WorldBroadcast = &worldBroadcastFixtureJSON{Quota: worldCalibrationEvents + 2}
+	raw, err = json.Marshal(fixture)
+	if err != nil || os.WriteFile(file, raw, 0600) != nil {
+		t.Fatal("write owner-only calibration fixture")
+	}
+	bin := filepath.Join(t.TempDir(), "nexvox")
+	build, endBuild := context.WithTimeout(t.Context(), 45*time.Second)
+	cmd := exec.CommandContext(build, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", bin, "../../../cmd/nexvox")
+	output, err := cmd.CombinedOutput()
+	endBuild()
+	if err != nil {
+		t.Fatalf("build formal command: %v\n%s", err, output)
+	}
+	return bin, file, token
+}
+
+func startWorldCalibrationPeer(t *testing.T, ctx context.Context, origin, token string, i int, failures *atomic.Int64,
+	dial func(context.Context, string, string) (net.Conn, error),
+) (<-chan worldCalibrationFrame, func()) {
+	t.Helper()
+	inbox := make(chan worldCalibrationFrame, worldCalibrationEvents+2)
+	peer := sdk.NewJsonClient("ws"+strings.TrimPrefix(origin, "http")+socketPath, sdk.Config{
+		Token: token, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, HandshakeTimeout: 2 * time.Second,
+		NetDialContext: dial,
+		Proxy:          func(*http.Request) (*url.URL, error) { return nil, nil },
+	})
+	t.Cleanup(peer.Close)
+
+	connected := make(chan struct{}, 1)
+	peer.OnConnected(func(sdk.ConnectedEvent) { offerSDKResult(connected, struct{}{}) })
+	peer.OnError(func(sdk.ErrorEvent) { failures.Add(1) })
+	if err := peer.Connect(); err != nil {
+		t.Fatalf("peer %d did not start an SDK connection", i)
+	}
+	awaitSDKResult(t, ctx, connected, "calibration connect")
+	sub, err := peer.NewSubscription(topic)
+	if err != nil {
+		t.Fatalf("peer %d did not create a World subscription", i)
+	}
+	accepted := make(chan bool, 1)
+	sub.OnSubscribed(func(sdk.SubscribedEvent) { offerSDKResult(accepted, true) })
+	sub.OnError(func(sdk.SubscriptionErrorEvent) {
+		failures.Add(1)
+		offerSDKResult(accepted, false)
+	})
+	sub.OnPublication(func(e sdk.PublicationEvent) {
+		at := time.Now()
+		var value struct {
+			ID   string `json:"message_id"`
+			Body string `json:"body"`
+		}
+		if json.Unmarshal(e.Data, &value) != nil || value.ID == "" {
+			failures.Add(1)
+			return
+		}
+		select {
+		case inbox <- worldCalibrationFrame{value.ID, value.Body, at}:
+		default:
+			failures.Add(1)
+		}
+	})
+	if err := sub.Subscribe(); err != nil || !awaitSDKResult(t, ctx, accepted, "calibration subscribe") {
+		t.Fatalf("peer %d did not receive its World subscribe reply", i)
+	}
+	// A later command reply orders warmup after the subscribe transaction.
+	// 后续命令回执确保预热发生在订阅事务之后。
+	_, err = peer.Publish(ctx, topic, []byte(`{}`))
+	requireSDKPermissionDenied(t, err)
+	return inbox, peer.Close
 }
