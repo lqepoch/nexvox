@@ -59,9 +59,26 @@ func testDueClaimSnapshotChain(t *testing.T, retryOffset time.Duration) {
 			t.Fatalf("missing due hint: %v", err)
 		}
 		got, err := planScheduledV2ClaimFromSnapshot(p, table, pages[0].lane, route, pages[0].hints[0], rows[jobKey], "owner", now, time.Second)
-		want, wErr := planScheduledV2Claim(p, table, c, scheduledPending{route, e.ID(), now, g, rev}, "owner", now, time.Second)
-		if err != nil || wErr != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("snapshot did not preserve exact claim plan: %v / %v", err, wErr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay, err := planScheduledV2ClaimFromSnapshot(p, table, pages[0].lane, route, pages[0].hints[0], rows[jobKey], "owner", now, time.Second)
+		legacy, legacyErr := planScheduledV2Claim(p, table, c, scheduledPending{route, e.ID(), now, g, rev}, "owner", now, time.Second)
+		update := got.TransactItems[0].Update
+		if err != nil || legacyErr != nil || !reflect.DeepEqual(got, replay) ||
+			*got.ClientRequestToken == *legacy.ClientRequestToken ||
+			!reflect.DeepEqual(got.TransactItems[1:], legacy.TransactItems[1:]) ||
+			getString(update.ExpressionAttributeValues, ":accepted") != e.AcceptedAt().Format(time.RFC3339Nano) ||
+			update.ExpressionAttributeNames["#accepted"] != "accepted_at" {
+			t.Fatal("snapshot claim lost exact-time fence, stable token, or marker transition")
+		}
+		if g > 0 {
+			changed := maps.Clone(rows[jobKey])
+			changed["accepted_at"] = str(e.AcceptedAt().Add(time.Nanosecond).Format(time.RFC3339Nano))
+			other, err := planScheduledV2ClaimFromSnapshot(p, table, pages[0].lane, route, pages[0].hints[0], changed, "owner", now, time.Second)
+			if err != nil || *other.ClientRequestToken == *got.ClientRequestToken {
+				t.Fatal("changed canonical acceptance time reused the request token")
+			}
 		}
 		return got
 	}

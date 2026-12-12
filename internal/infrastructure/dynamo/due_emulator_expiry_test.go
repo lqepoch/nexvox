@@ -86,8 +86,60 @@ func TestDynamoDBLocalScheduledExpiredLeaseAndExhaustion(t *testing.T) {
 
 	accept, err := planScheduledV2Append(p, table, c, route, "actor", "expiry-retry-key", e)
 	commit(accept, err)
-	claim, err := planScheduledV2Claim(p, table, c, scheduledPending{route, e.ID(), at, 0, 1}, "owner-1", at, duration)
+	snapshotReader, err := newDueReader(client, p, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _, err := snapshotReader.readTurn(ctx, 0, 1, at, 1, nil)
+	if err != nil || len(page) != 1 || len(page[0].hints) != 1 {
+		t.Fatal("expected one real due hint")
+	}
+	pending := get(accept.TransactItems[1].Put.Item)
+	if len(pending) == 0 {
+		t.Fatal("expected actual pending snapshot")
+	}
+	makeClaim := func(owner string) (*dynamodb.TransactWriteItemsInput, error) {
+		return planScheduledV2ClaimFromSnapshot(p, table, page[0].lane, route, page[0].hints[0], pending, owner, at, duration)
+	}
+	stale, err := makeClaim("stale-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeAccepted := func(value types.AttributeValue) {
+		t.Helper()
+		_, err := client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName: &table, Key: chainRow{"pk": pending["pk"], "sk": pending["sk"]},
+			UpdateExpression:          aws.String("SET #accepted = :accepted"),
+			ExpressionAttributeNames:  map[string]string{"#accepted": "accepted_at"},
+			ExpressionAttributeValues: chainRow{":accepted": value},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := maps.Clone(pending)
+	changed["accepted_at"] = str(at.Add(time.Nanosecond).UTC().Format(time.RFC3339Nano))
+	changeAccepted(changed["accepted_at"])
+	_, err = client.TransactWriteItems(ctx, stale)
+	var canceled *types.TransactionCanceledException
+	if !errors.As(err, &canceled) || len(canceled.CancellationReasons) != 3 ||
+		aws.ToString(canceled.CancellationReasons[0].Code) != "ConditionalCheckFailed" {
+		t.Fatal("stale acceptance time did not lose on the job condition")
+	}
+	exact("pending row after stale claim", get(pending), changed)
+	dueMarker := accept.TransactItems[3].Put.Item
+	exact("unchanged due marker", get(dueMarker), dueMarker)
+	if len(get(stale.TransactItems[2].Put.Item)) != 0 {
+		t.Fatal("stale claim created an expiry marker")
+	}
+	for _, leg := range []int{0, 2} {
+		record := accept.TransactItems[leg].Put.Item
+		exact("immutable acceptance data after stale claim", get(record), record)
+	}
+	changeAccepted(pending["accepted_at"])
+	claim, err := makeClaim("owner-1")
 	commit(claim, err)
+	commit(makeClaim("owner-1"))
 	job := maps.Clone(accept.TransactItems[1].Put.Item)
 	job["state"], job["lease_owner"], job["lease_generation"], job["lease_expires_ns"] = str("leased"), str("owner-1"), number(1), number(at.Add(duration).UnixNano())
 	job[dueMarkerRevisionField] = dueMarkerRevision(2)
