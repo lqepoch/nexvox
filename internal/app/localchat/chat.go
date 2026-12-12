@@ -177,13 +177,16 @@ func New(cfg Config) (*Chat, error) {
 			}
 		}
 	}
+	var systemConfig *systemannouncement.Config
 	if cfg.System != nil {
-		systemConfig := *cfg.System
-		if systemConfig.Route.Scope().Tenant() != cfg.Dispatch.Tenant {
+		snapshot := *cfg.System
+		route, defined := snapshot.ConfiguredRoute()
+		if !defined || route.Scope().Tenant() != cfg.Dispatch.Tenant {
 			return nil, ErrConfig
 		}
+		systemConfig = &snapshot
 		realtimeConfig.AuthorizeSystemSubscribe = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
-			scope := systemConfig.Route.Scope()
+			scope := route.Scope()
 			if systemService == nil || subject.TenantID != scope.Tenant().String() {
 				return authorization.ErrDenied
 			}
@@ -202,8 +205,8 @@ func New(cfg Config) (*Chat, error) {
 			return nil, errors.Join(ErrConfig, rt.Shutdown(ctx))
 		}
 	}
-	if cfg.System != nil {
-		systemService, err = systemannouncement.New(*cfg.System, rt)
+	if systemConfig != nil {
+		systemService, err = systemannouncement.New(*systemConfig, rt)
 		if err != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
