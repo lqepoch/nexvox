@@ -55,14 +55,15 @@ var (
 )
 
 type fixtureJSON struct {
-	Bearer         string            `json:"syntheticBearer"`
-	Tenant         string            `json:"tenant"`
-	World          string            `json:"world"`
-	Channel        string            `json:"channel"`
-	Actor          string            `json:"actor"`
-	AllowSend      bool              `json:"allowSend"`
-	AllowSubscribe bool              `json:"allowSubscribe"`
-	Trade          *tradeFixtureJSON `json:"trade"`
+	Bearer         string               `json:"syntheticBearer"`
+	Tenant         string               `json:"tenant"`
+	World          string               `json:"world"`
+	Channel        string               `json:"channel"`
+	Actor          string               `json:"actor"`
+	AllowSend      bool                 `json:"allowSend"`
+	AllowSubscribe bool                 `json:"allowSubscribe"`
+	Trade          *tradeFixtureJSON    `json:"trade"`
+	Alliance       *allianceFixtureJSON `json:"alliance"`
 }
 
 type fixture struct {
@@ -71,6 +72,7 @@ type fixture struct {
 	actor                 send.VerifiedActor
 	canSend, canSubscribe bool
 	trade                 *tradeFixture
+	alliance              *allianceFixture
 }
 
 func input(args []string) (netip.AddrPort, string, error) {
@@ -124,10 +126,8 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil || len(raw) > maxFixtureSize || json.Unmarshal(raw, &parsed, json.RejectUnknownMembers(true)) != nil {
 		return fixture{}, errFixture
 	}
-	suffix, prefixed := strings.CutPrefix(parsed.Bearer, syntheticTag)
-	decoded, decodeErr := base64.RawURLEncoding.Strict().DecodeString(suffix)
-	if !prefixed || len(suffix) != 43 || decodeErr != nil || len(decoded) != 32 ||
-		strings.ContainsAny(suffix, "\r\n") || (!parsed.AllowSend && !parsed.AllowSubscribe) {
+	digest, valid := localCredentialDigest(parsed.Bearer)
+	if !valid || (!parsed.AllowSend && !parsed.AllowSubscribe) {
 		return fixture{}, errFixture
 	}
 	tenant, tErr := channel.ParseTenantID(parsed.Tenant)
@@ -145,12 +145,26 @@ func loadFixture(path string) (fixture, error) {
 	if err != nil {
 		return fixture{}, err
 	}
+	optionalAlliance, err := loadAllianceFixture(parsed, scope)
+	if err != nil {
+		return fixture{}, err
+	}
 	return fixture{
-		trade:  optionalTrade,
-		digest: sha256.Sum256([]byte(parsed.Bearer)), scope: scope,
+		alliance: optionalAlliance,
+		trade:    optionalTrade,
+		digest:   digest, scope: scope,
 		actor:   send.VerifiedActor{Tenant: tenant, Subject: parsed.Actor},
 		canSend: parsed.AllowSend, canSubscribe: parsed.AllowSubscribe,
 	}, nil
+}
+
+func localCredentialDigest(raw string) ([sha256.Size]byte, bool) {
+	suffix, prefixed := strings.CutPrefix(raw, syntheticTag)
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(suffix)
+	if !prefixed || len(suffix) != 43 || err != nil || len(decoded) != 32 || strings.ContainsAny(suffix, "\r\n") {
+		return [sha256.Size]byte{}, false
+	}
+	return sha256.Sum256([]byte(raw)), true
 }
 
 func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
@@ -220,6 +234,10 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	if diagnostics != nil {
 		chatSettings.Diagnostics = diagnostics
 	}
+	allianceHTTP, err := cfg.configureAlliance(&chatSettings, expiresAt)
+	if err != nil {
+		return errRuntime
+	}
 	chat, err := localchat.New(chatSettings)
 	if err != nil {
 		return errRuntime
@@ -251,6 +269,9 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		for _, path := range []string{httpapi.TradeBroadcastPath, httpapi.TradeCreatePath, httpapi.TradeArchivePath} {
 			mux.Handle("POST "+path, commandAdmission(&phase, tradeHTTP))
 		}
+	}
+	if allianceHTTP != nil {
+		mux.Handle("POST "+httpapi.AllianceMembershipPath, commandAdmission(&phase, allianceHTTP))
 	}
 	for _, path := range []string{localops.LivePath, localops.ReadyPath, localops.MetricsPath} {
 		mux.Handle(path, probes)

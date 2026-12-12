@@ -40,11 +40,9 @@ type Authenticate func(ctx context.Context, token string) (Subject, error)
 // AuthorizeSubscribe 按当前服务端策略校验该身份能否订阅指定规范频道键。
 type AuthorizeSubscribe func(ctx context.Context, subject Subject, key channel.WorldChannelKey) error
 
-// AuthorizeTradeSubscribe checks current authority for an exact Trade route.
-// AuthorizeTradeSubscribe 校验确切交易频道路由的当前权威授权。
-// The typed send use case must terminate at the same Trade authority.
-// 类型化发送用例必须使用同一个交易频道权威授权入口。
-type AuthorizeTradeSubscribe func(ctx context.Context, subject Subject, key channel.RoutingKey) error
+// AuthorizeTypedSubscribe checks current authority for an exact typed route.
+// AuthorizeTypedSubscribe 校验确切类型化频道路由的当前权威授权。
+type AuthorizeTypedSubscribe func(ctx context.Context, subject Subject, key channel.RoutingKey) error
 
 // BrokerAttachment installs a broker before the node starts and returns its release function.
 // BrokerAttachment 在节点启动前安装消息中间件，并返回其资源释放函数。
@@ -67,11 +65,12 @@ type DiagnosticRecorder interface {
 // Each nil subscription hook denies its own namespace; nil AttachBroker uses the in-memory broker.
 // 未设置某个订阅授权时拒绝其命名空间内的订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
-	Authenticate            Authenticate
-	AuthorizeSubscribe      AuthorizeSubscribe
-	AuthorizeTradeSubscribe AuthorizeTradeSubscribe
-	AttachBroker            BrokerAttachment
-	Diagnostics             DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
+	Authenticate               Authenticate
+	AuthorizeSubscribe         AuthorizeSubscribe
+	AuthorizeTradeSubscribe    AuthorizeTypedSubscribe
+	AuthorizeAllianceSubscribe AuthorizeTypedSubscribe
+	AttachBroker               BrokerAttachment
+	Diagnostics                DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
 
 // Adapter owns the Centrifuge node and any attached broker resources.
@@ -217,14 +216,24 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 		}
 		return cfg.AuthorizeSubscribe(ctx, subject, key)
 	case "v1":
-		key, err := parseTradeTopic(e.Channel)
-		if cfg.AuthorizeTradeSubscribe == nil || err != nil || key.Scope().Tenant().String() != subject.TenantID ||
+		key, err := parseTypedTopic(e.Channel)
+		if err != nil || key.Scope().Tenant().String() != subject.TenantID ||
 			e.Type != upstream.SubscriptionTypeStream || e.Positioned || e.Recoverable || e.JoinLeave {
 			return upstream.ErrorPermissionDenied
 		}
-		// Native subscription options stay zero: no history, recovery or presence.
-		// 保持原生订阅选项为零：不启用历史、恢复或在线状态。
-		return cfg.AuthorizeTradeSubscribe(ctx, subject, key)
+		// Native options stay zero; namespace selects a policy hook, never a grant.
+		// 原生选项保持为零；命名空间只选择策略回调，从不授予权限。
+		switch key.Kind() {
+		case channel.KindTrade:
+			if cfg.AuthorizeTradeSubscribe != nil {
+				return cfg.AuthorizeTradeSubscribe(ctx, subject, key)
+			}
+		case channel.KindAlliance:
+			if cfg.AuthorizeAllianceSubscribe != nil {
+				return cfg.AuthorizeAllianceSubscribe(ctx, subject, key)
+			}
+		}
+		return upstream.ErrorPermissionDenied
 	default:
 		return upstream.ErrorPermissionDenied
 	}
@@ -335,13 +344,22 @@ func TradeTopic(key channel.RoutingKey) (string, error) {
 	return "v1:tr:" + scope.Tenant().String() + ":" + scope.World().String() + ":" + key.ID().String(), nil
 }
 
-func parseTradeTopic(topic string) (channel.RoutingKey, error) {
+func parseTypedTopic(topic string) (channel.RoutingKey, error) {
 	invalid := channel.RoutingKey{}
 	if len(topic) > maxChannelSize {
 		return invalid, channel.ErrInvalidID
 	}
 	parts := strings.SplitN(topic, ":", 5)
-	if len(parts) != 5 || parts[0] != "v1" || parts[1] != "tr" {
+	if len(parts) != 5 || parts[0] != "v1" {
+		return invalid, channel.ErrInvalidID
+	}
+	var kind channel.ChannelKind
+	switch parts[1] {
+	case "tr":
+		kind = channel.KindTrade
+	case "al":
+		kind = channel.KindAlliance
+	default:
 		return invalid, channel.ErrInvalidID
 	}
 	tenant, err := channel.ParseTenantID(parts[2])
@@ -360,7 +378,7 @@ func parseTradeTopic(topic string) (channel.RoutingKey, error) {
 	if !ok {
 		return invalid, channel.ErrInvalidID
 	}
-	key, ok := channel.NewRoutingKey(channel.KindTrade, scope, id)
+	key, ok := channel.NewRoutingKey(kind, scope, id)
 	if !ok {
 		return invalid, channel.ErrInvalidID
 	}

@@ -53,3 +53,18 @@ consume World quota, and missing/stale/archived definitions deny without
 legacy fallback. Demonstrate malformed wire keys and raw client publish
 remain denied. Fresh admission evidence is not evidence about active
 connections, buffered frames, future recovery, production or scale.
+
+## First Alliance admission slice
+
+The opt-in local runtime accepts direct membership deltas from one separately
+verified game-server writer for an immutable exact Alliance definition. Its
+epoch, assignment and account-to-character projection come from owner
+configuration, never player or writer-supplied claims. Apply validates current
+assignment before replay and commits each change set, receipt and revision
+under the same owner. Fresh subscriptions consult that same authority.
+`v1:al:` and the Trade transport share the typed decoder without changing
+legacy World bytes or the common wire limit.
+
+This local slice has no fanout permission for Alliance. An existing socket
+may outlive a successful membership removal; publication and recovery stay
+disabled until scoped active-session policy and shared authority can be proven.

@@ -16,7 +16,7 @@ const tradeFixtureTopic = "v1:tr:team-a:primary:general"
 func TestTradeTopicExactNamespace(t *testing.T) {
 	component := strings.Repeat("A", channel.MaxIDBytes)
 	canonical := "v1:tr:" + component + ":" + component + ":" + component
-	key, err := parseTradeTopic(canonical)
+	key, err := parseTypedTopic(canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestTradeTopicExactNamespace(t *testing.T) {
 		"v1:tr:team-a::general", "v1:tr:team-a:primary:",
 		"v1:tr:team-a:primary:general:extra", "v1:tr:team-a:primary:with space", canonical + "A",
 	} {
-		if got, err := parseTradeTopic(invalid); err == nil || got != (channel.RoutingKey{}) {
+		if got, err := parseTypedTopic(invalid); err == nil || got != (channel.RoutingKey{}) {
 			t.Errorf("invalid Trade topic accepted: %q", invalid)
 		}
 	}
@@ -46,7 +46,7 @@ func TestTradeTopicExactNamespace(t *testing.T) {
 }
 
 func TestTradeOptInTransportUsesExactAuthorityAndNeverAliasesWorld(t *testing.T) {
-	key, err := parseTradeTopic(tradeFixtureTopic)
+	key, err := parseTypedTopic(tradeFixtureTopic)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestTradeDisabledDoesNotFallBackToLegacyAuthority(t *testing.T) {
 	if legacyCalls.Load() != 0 {
 		t.Fatal("Trade incorrectly consulted legacy authority")
 	}
-	key, err := parseTradeTopic(tradeFixtureTopic)
+	key, err := parseTypedTopic(tradeFixtureTopic)
 	if err != nil {
 		t.Fatal(err)
 	}
