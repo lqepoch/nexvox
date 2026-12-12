@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lqepoch/nexvox/internal/app/outbox"
+	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
@@ -27,25 +29,30 @@ type fakeOutbox struct {
 	retry func(context.Context, memory.Claim, time.Duration) error
 }
 
-func (f fakeOutbox) ClaimDue(ctx context.Context, tenant channel.TenantID, owner string, limit int, lease time.Duration) ([]memory.Claim, error) {
-	if f.claim != nil {
-		return f.claim(ctx, tenant, owner, limit, lease)
+func (f fakeOutbox) ClaimDue(ctx context.Context, tenant channel.TenantID, owner string, limit int, lease time.Duration) ([]outbox.Claim, error) {
+	if f.claim == nil {
+		return f.Repository.DispatchOutbox().ClaimDue(ctx, tenant, owner, limit, lease)
 	}
-	return f.Repository.ClaimDue(ctx, tenant, owner, limit, lease)
+	claims, err := f.claim(ctx, tenant, owner, limit, lease)
+	out := make([]outbox.Claim, len(claims))
+	for i, c := range claims {
+		out[i] = c
+	}
+	return out, err
 }
 
-func (f fakeOutbox) Acknowledge(ctx context.Context, c memory.Claim) error {
+func (f fakeOutbox) Acknowledge(ctx context.Context, c outbox.Claim) error {
 	if f.ack != nil {
-		return f.ack(ctx, c)
+		return f.ack(ctx, c.(memory.Claim))
 	}
-	return f.Repository.Acknowledge(ctx, c)
+	return f.Repository.DispatchOutbox().Acknowledge(ctx, c)
 }
 
-func (f fakeOutbox) Retry(ctx context.Context, c memory.Claim, delay time.Duration) error {
+func (f fakeOutbox) Retry(ctx context.Context, c outbox.Claim, delay time.Duration) error {
 	if f.retry != nil {
-		return f.retry(ctx, c, delay)
+		return f.retry(ctx, c.(memory.Claim), delay)
 	}
-	return f.Repository.Retry(ctx, c, delay)
+	return f.Repository.DispatchOutbox().Retry(ctx, c, delay)
 }
 
 func scope(t *testing.T, tenant string) channel.WorldChannelKey {
@@ -97,7 +104,7 @@ func appendMessage(t *testing.T, store *memory.Repository, route channel.WorldCh
 	return e.ID()
 }
 
-func mustNew(t *testing.T, store Outbox, publisher Publisher, cfg Config) *Dispatcher {
+func mustNew(t *testing.T, store outbox.Store, publisher Publisher, cfg Config) *Dispatcher {
 	t.Helper()
 	d, err := New(store, publisher, cfg)
 	if err != nil {
@@ -170,7 +177,7 @@ func TestAmbiguousPublishRetriesSameJSONAndDoesNotAcknowledgeLateSuccess(t *test
 			id := appendMessage(t, store, route, "m1", "hello")
 			private := errors.New("private broker response")
 			var payloads []string
-			d := mustNew(t, store, publishFunc(func(ctx context.Context, _ channel.WorldChannelKey, body []byte) error {
+			d := mustNew(t, store.DispatchOutbox(), publishFunc(func(ctx context.Context, _ channel.WorldChannelKey, body []byte) error {
 				payloads = append(payloads, string(body))
 				if len(payloads) > 1 {
 					return nil
@@ -234,44 +241,17 @@ func TestExpiredFenceAndCancellationNeverAcknowledge(t *testing.T) {
 	}
 }
 
-func TestEncodingBoundariesRejectUnportableBodies(t *testing.T) {
-	at := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
-	empty, err := EncodePublication(env(t, "id", "", at))
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload, err := EncodePublication(env(t, "id", strings.Repeat("x", MaxPublicationBytes-len(empty)), at))
-	if err != nil || len(payload) != MaxPublicationBytes {
-		t.Fatalf("exact limit = %d, %v", len(payload), err)
-	}
-	for _, body := range []string{
-		strings.Repeat("x", MaxPublicationBytes-len(empty)+1),
-		strings.Repeat("<", MaxPublicationBytes/6),
-		strings.Repeat("\x00", MaxPublicationBytes/6),
-		string([]byte{0xff}),
-		strings.Repeat("x", MaxPublicationBytes+1),
-	} {
-		if _, err := EncodePublication(env(t, "id", body, at)); !errors.Is(err, ErrPayload) {
-			t.Fatalf("nonportable payload of size %d accepted", len(body))
-		}
-	}
-	if _, err := EncodePublication(env(t, "id", "body", time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC))); !errors.Is(err, ErrPayload) {
-		t.Fatal("invalid JSON time accepted")
-	}
-	if _, err := EncodePublication(message.Envelope{}); !errors.Is(err, ErrPayload) {
-		t.Fatal("zero envelope accepted")
-	}
-
+func TestUnportableStoredPayloadRetriesWithoutPublishing(t *testing.T) {
 	store, route, cfg, _ := fixture(t, 2, 1)
 	poison := appendMessage(t, store, route, "poison", strings.Repeat("<", 4096))
 	valid := appendMessage(t, store, route, "valid", "valid")
 	calls := 0
-	d := mustNew(t, store, publishFunc(func(context.Context, channel.WorldChannelKey, []byte) error {
+	d := mustNew(t, store.DispatchOutbox(), publishFunc(func(context.Context, channel.WorldChannelKey, []byte) error {
 		calls++
 		return nil
 	}), cfg)
 	got, err := d.RunOnce(t.Context())
-	if !errors.Is(err, ErrPayload) || got != (Stats{Claimed: 2, Acknowledged: 1, RetryRecorded: 1}) || calls != 1 {
+	if !errors.Is(err, publication.ErrPayload) || got != (Stats{Claimed: 2, Acknowledged: 1, RetryRecorded: 1}) || calls != 1 {
 		t.Fatalf("poison handling prevented valid publish: %+v, %v, calls=%d", got, err, calls)
 	}
 	assertState(t, store, route, poison, memory.Exhausted)
@@ -289,7 +269,7 @@ func TestInvalidClaimAndConfigNeverPublish(t *testing.T) {
 		{Tenant: route.Tenant(), WorkerID: "w", BatchSize: 65, Lease: time.Second, PublishTimeout: time.Millisecond, RetryDelay: time.Second},
 		{Tenant: route.Tenant(), WorkerID: "w", BatchSize: 1, Lease: time.Second, PublishTimeout: time.Second, RetryDelay: time.Second},
 	} {
-		if _, err := New(store, pub, invalid); !errors.Is(err, ErrConfig) {
+		if _, err := New(store.DispatchOutbox(), pub, invalid); !errors.Is(err, ErrConfig) {
 			t.Fatal("invalid configuration accepted")
 		}
 	}
@@ -316,7 +296,7 @@ func TestInvalidClaimAndConfigNeverPublish(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	d := mustNew(t, store, pub, cfg)
+	d := mustNew(t, store.DispatchOutbox(), pub, cfg)
 	if got, err := d.RunOnce(ctx); got != (Stats{}) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled run = %+v, %v", got, err)
 	}
@@ -344,7 +324,7 @@ func TestConcurrentDispatchersNeverShareAnActiveLease(t *testing.T) {
 		wg.Go(func() {
 			cfg := cfg
 			cfg.WorkerID = fmt.Sprintf("w%d", i)
-			d, err := New(store, pub, cfg)
+			d, err := New(store.DispatchOutbox(), pub, cfg)
 			if err == nil {
 				_, err = d.RunOnce(t.Context())
 			}

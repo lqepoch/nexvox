@@ -30,6 +30,12 @@ func permitted(packagePath, importPath string) bool {
 	if within(packagePath, "internal/service") {
 		return isStdlib || within(importPath, module+"/internal/domain") || within(importPath, module+"/internal/service")
 	}
+	if within(packagePath, "internal/app/dispatch") && within(importPath, module+"/internal/infrastructure/memory") {
+		return false
+	}
+	if within(packagePath, "internal/app/send") && within(importPath, module+"/internal/app/dispatch") {
+		return false
+	}
 	if within(importPath, "github.com/centrifugal/centrifuge") {
 		return within(packagePath, "internal/realtime/centrifuge")
 	}
@@ -69,6 +75,11 @@ func TestBoundaryPolicy(t *testing.T) {
 		{"internal/service/channel", module + "/internal/domain/tenant", true},
 		{"internal/service/chat", module + "/internal/infrastructure/aws", false},
 		{"internal/service/chat", "github.com/aws/aws-sdk-go-v2/aws", false},
+		{"internal/app/send", module + "/internal/app/dispatch", false},
+		{"internal/app/send", module + "/internal/app/publication", true},
+		{"internal/app/dispatch", module + "/internal/app/publication", true},
+		{"internal/app/dispatch", module + "/internal/infrastructure/memory", false},
+		{"internal/app/localchat", module + "/internal/infrastructure/memory", true},
 		{"cmd/nexvox", "github.com/centrifugal/centrifuge", false},
 		{"internal/realtime/centrifuge", "github.com/centrifugal/centrifuge", true},
 		{"internal/realtime/centrifugex", "github.com/centrifugal/centrifuge", false},

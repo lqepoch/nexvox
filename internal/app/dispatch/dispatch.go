@@ -4,14 +4,13 @@ package dispatch
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
-	"unicode/utf8"
 
+	"github.com/lqepoch/nexvox/internal/app/outbox"
+	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
-	"github.com/lqepoch/nexvox/internal/infrastructure/memory"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
 
@@ -22,10 +21,6 @@ const (
 	settlementReserve = 50 * time.Millisecond
 )
 
-// MaxPublicationBytes matches the current Centrifuge application JSON limit.
-// MaxPublicationBytes 与当前 Centrifuge 应用层 JSON 大小上限一致。
-const MaxPublicationBytes = 16 * 1024
-
 var (
 	// ErrConfig reports an invalid tenant, worker or dispatch budget.
 	// ErrConfig 表示租户、工作标识或调度预算不合法。
@@ -33,9 +28,6 @@ var (
 	// ErrClaim reports unavailable or inconsistent claimed work.
 	// ErrClaim 表示认领不可用，或认领数据不一致。
 	ErrClaim = errors.New("outbox claim failed")
-	// ErrPayload reports unsupported application JSON.
-	// ErrPayload 表示应用层 JSON 不受支持。
-	ErrPayload = errors.New("invalid outbox publication payload")
 	// ErrPublish means the publisher did not confirm success inside its budget.
 	// ErrPublish 表示发布方未在给定时限内确认成功。
 	ErrPublish = errors.New("outbox publication not confirmed")
@@ -43,17 +35,6 @@ var (
 	// ErrSettle 表示未能通过当前租约记录完成或重试。
 	ErrSettle = errors.New("outbox settlement not confirmed")
 )
-
-// Outbox is the local storage seam. Claims retain the memory adapter's opaque
-// lease fence until a storage-neutral claim port is introduced.
-// Outbox 是本地存储接口。在引入通用认领接口前，保留内存适配器的不透明租约凭证。
-type Outbox interface {
-	ClaimDue(context.Context, channel.TenantID, string, int, time.Duration) ([]memory.Claim, error)
-	Acknowledge(context.Context, memory.Claim) error
-	Retry(context.Context, memory.Claim, time.Duration) error
-}
-
-var _ Outbox = (*memory.Repository)(nil)
 
 // Publisher matches the server-only Centrifuge publication method.
 // Implementations must honor context cancellation for bounded execution.
@@ -94,14 +75,14 @@ type Stats struct {
 // Dispatcher runs bounded polls; it does not own a background goroutine.
 // Dispatcher 执行有界轮询，不自行启动后台协程。
 type Dispatcher struct {
-	outbox    Outbox
+	outbox    outbox.Store
 	publisher Publisher
 	config    Config
 }
 
 // New binds a dispatcher to one tenant and validates its budgets.
 // New 将调度器绑定到一个租户并校验其预算。
-func New(outbox Outbox, publisher Publisher, config Config) (*Dispatcher, error) {
+func New(outbox outbox.Store, publisher Publisher, config Config) (*Dispatcher, error) {
 	_, ownerErr := message.ParseID(config.WorkerID)
 	if outbox == nil || publisher == nil || config.Tenant.String() == "" || ownerErr != nil ||
 		config.BatchSize <= 0 || config.BatchSize > maxBatch || config.Lease <= settlementReserve || config.Lease > maxLease ||
@@ -136,17 +117,18 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (Stats, error) {
 			break
 		}
 		c := batch[0]
-		if !c.MatchesPublication(d.config.Tenant, d.config.WorkerID) ||
-			!c.Entry.Route.Valid() || c.Entry.Route.Tenant() != d.config.Tenant ||
-			c.Entry.State != memory.Leased || c.Entry.Attempts <= 0 ||
-			c.ExpiresAt.IsZero() {
+		if c == nil {
+			return stats, errors.Join(problems, ErrClaim)
+		}
+		snapshot, ok := c.PublicationFor(d.config.Tenant, d.config.WorkerID)
+		if !ok || !snapshot.Route.Valid() || snapshot.Route.Tenant() != d.config.Tenant || snapshot.ExpiresAt.IsZero() {
 			return stats, errors.Join(problems, ErrClaim)
 		}
 		stats.Claimed++
 		if stats.Claimed == 1 && ctx.Err() == nil {
 			d.record(logging.DispatchClaimObserved)
 		}
-		dispatchErr := d.dispatch(ctx, c, &stats, &observedDisposition)
+		dispatchErr := d.dispatch(ctx, c, snapshot, &stats, &observedDisposition)
 		problems = errors.Join(problems, dispatchErr)
 		if errors.Is(dispatchErr, ErrSettle) {
 			return stats, problems
@@ -161,12 +143,12 @@ func (d *Dispatcher) record(code logging.Code) {
 	}
 }
 
-func (d *Dispatcher) dispatch(ctx context.Context, c memory.Claim, stats *Stats, observedDisposition *bool) error {
-	expiresAt := c.ExpiresAt
+func (d *Dispatcher) dispatch(ctx context.Context, c outbox.Claim, snapshot outbox.Publication, stats *Stats, observedDisposition *bool) error {
+	expiresAt := snapshot.ExpiresAt
 	if leaseCap := time.Now().Add(d.config.Lease); expiresAt.After(leaseCap) {
 		expiresAt = leaseCap
 	}
-	payload, result := EncodePublication(c.Entry.Envelope)
+	payload, result := publication.Encode(snapshot.Envelope)
 	if result == nil {
 		// Preserve lease time for settlement. Check the clock after Publish too:
 		// a publisher returning nil after its deadline is ambiguous.
@@ -180,7 +162,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, c memory.Claim, stats *Stats,
 		if publishCtx.Err() != nil {
 			result = ErrPublish
 		} else {
-			err := d.publisher.Publish(publishCtx, c.Entry.Route, payload)
+			err := d.publisher.Publish(publishCtx, snapshot.Route, payload)
 			if err != nil || publishCtx.Err() != nil || !time.Now().Before(deadline) {
 				result = ErrPublish
 			}
@@ -212,29 +194,4 @@ func (d *Dispatcher) dispatch(ctx context.Context, c memory.Claim, stats *Stats,
 	}
 	stats.Acknowledged++
 	return nil
-}
-
-type publication struct {
-	MessageID  string    `json:"message_id"`
-	Body       string    `json:"body"`
-	AcceptedAt time.Time `json:"accepted_at"`
-}
-
-// EncodePublication validates and encodes the exact application JSON envelope.
-// The byte limit applies after escaping, not just to the original body.
-// EncodePublication 校验并编码实际发送的应用层 JSON 信封。字节上限适用于
-// 转义后的完整结果，而不只适用于输入正文。
-func EncodePublication(envelope message.Envelope) ([]byte, error) {
-	body := envelope.Body()
-	if envelope.ID().String() == "" || envelope.AcceptedAt().IsZero() ||
-		len(body) > MaxPublicationBytes || !utf8.ValidString(body) {
-		return nil, ErrPayload
-	}
-	data, err := json.Marshal(publication{
-		MessageID: envelope.ID().String(), Body: body, AcceptedAt: envelope.AcceptedAt().UTC(),
-	})
-	if err != nil || len(data) > MaxPublicationBytes {
-		return nil, ErrPayload
-	}
-	return data, nil
 }

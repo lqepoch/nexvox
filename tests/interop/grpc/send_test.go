@@ -299,7 +299,7 @@ func TestActualGRPCSendReplayAndCentrifugePublication(t *testing.T) {
 			t.Error("realtime shutdown:", err)
 		}
 	})
-	outbox, err := dispatch.New(repo, realtime, dispatch.Config{
+	outbox, err := dispatch.New(repo.DispatchOutbox(), realtime, dispatch.Config{
 		Tenant: scope.Tenant(), WorkerID: "grpc-fixture-worker", BatchSize: 4,
 		Lease: time.Second, PublishTimeout: time.Millisecond * 200, RetryDelay: time.Millisecond * 10,
 	})
