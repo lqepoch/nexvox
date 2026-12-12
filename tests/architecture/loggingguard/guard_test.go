@@ -135,7 +135,9 @@ func checkSource(path string, source []byte) ([]string, error) {
 					}
 				}
 			case *ast.CompositeLit:
-				if path != "internal/platform/devhost/main.go" || f.Name.Name != "run" || !sel(n.Type, "net/http", "Server") {
+				devHTTP := path == "internal/platform/devhost/main.go" && f.Name.Name == "run"
+				protectedHTTP := path == "internal/platform/protectedruntime/host.go" && f.Name.Name == "Start"
+				if !sel(n.Type, "net/http", "Server") || (!devHTTP && !protectedHTTP) {
 					break
 				}
 				for _, elt := range n.Elts {
@@ -260,6 +262,30 @@ func TestOfflineDeploymentOutputDoesNotBroadenDiagnosticBoundary(t *testing.T) {
 			issues, err := checkSource(test.file, source)
 			if err != nil || (len(issues) == 0) != test.allowed {
 				t.Fatalf("unexpected offline-deployment exemption: %v %v", err, issues)
+			}
+		})
+	}
+}
+
+func TestProtectedHostDiscardsOnlyNativeHTTPDiagnostics(t *testing.T) {
+	const owner = "internal/platform/protectedruntime/host.go"
+	for _, tc := range []struct {
+		name, path, function, field, writer string
+		allowed                             bool
+	}{
+		{"exact discard", owner, "Start", "ErrorLog", "io.Discard", true},
+		{"different writer", owner, "Start", "ErrorLog", "other", false},
+		{"different field", owner, "Start", "different", "io.Discard", false},
+		{"different function", owner, "other", "ErrorLog", "io.Discard", false},
+		{"different path", "internal/platform/protectedruntime/other.go", "Start", "ErrorLog", "io.Discard", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := []byte(`package fixture
+import ("net/http";"log";"io")
+func ` + tc.function + `() { _ = &http.Server{` + tc.field + `: log.New(` + tc.writer + `, "", 0)} }`)
+			problems, err := checkSource(tc.path, source)
+			if err != nil || (len(problems) == 0) != tc.allowed {
+				t.Fatalf("unexpected discard exception: %v %v", err, problems)
 			}
 		})
 	}

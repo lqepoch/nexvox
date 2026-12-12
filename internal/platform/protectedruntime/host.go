@@ -1,0 +1,257 @@
+// Package protectedruntime composes HTTPS session exchange and fresh World admission.
+// protectedruntime 组装 HTTPS 会话交换和世界频道新准入。
+package protectedruntime
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"reflect"
+	"slices"
+	"time"
+
+	httpapi "github.com/lqepoch/nexvox/internal/api/http"
+	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
+	"github.com/lqepoch/nexvox/internal/platform/transporthost"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
+)
+
+const websocketPath = "/connection/websocket"
+
+// ErrConfig rejects incomplete providers, authority, listener or operation bounds.
+// ErrConfig 拒绝不完整的提供方、权威、监听器或操作时限。
+var ErrConfig = errors.New("invalid protected ingress configuration")
+
+// Config requires independently owned authority and a trusted certificate.
+// Config 要求独立管理的权威和可信证书。
+// Providers and the certificate private key must remain valid and immutable through shutdown.
+// 提供方和证书私钥须在关闭之前保持有效及不可变。
+type Config struct {
+	Accounts    identity.CognitoAccount
+	Sessions    identity.ProtectedSessionStore
+	Session     identity.SessionConfig
+	Authorize   func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error
+	Certificate tls.Certificate
+	Diagnostics httpapi.SendDiagnostics
+	Exchange    time.Duration
+	ReadHeader  time.Duration
+	ReadRequest time.Duration
+	Write       time.Duration
+	Idle        time.Duration
+	Drain       time.Duration
+}
+
+// Host owns one local protected ingress listener; it never offers fanout or recovery.
+// Host 持有单一的本地受保护入口监听器，不提供扇出或恢复。
+type Host struct {
+	addr   netip.AddrPort
+	done   chan struct{}
+	result error
+}
+
+// Start takes ownership of an already-bound literal loopback listener even on failure.
+// Start 接管已绑定的字面回环监听器，失败时也负责关闭。
+// The caller retains provider ownership until Wait returns; no provider is selected implicitly.
+// Wait 返回前，提供方仍归调用方所有；不隐式选择提供方。
+func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error) {
+	if absentOwner(listener) {
+		return nil, ErrConfig
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			_ = listener.Close()
+		}
+	}()
+	addr, ok := exactLoopback(listener.Addr())
+	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(addr, cfg.Certificate, time.Now()) {
+		return nil, ErrConfig
+	}
+	sessions, err := identity.NewProtectedSessions(cfg.Accounts, cfg.Sessions, cfg.Session)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	exchange, err := httpapi.NewProtectedExchangeHandler(sessions, cfg.Exchange, cfg.Diagnostics)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	rt, err := centrifuge.New(centrifuge.Config{
+		ProtectedWorld: &centrifuge.ProtectedWorldConfig{Bind: sessions.Bind, Authorize: cfg.Authorize},
+		Diagnostics:    cfg.Diagnostics,
+	})
+	if err != nil {
+		return nil, ErrConfig
+	}
+	defer func() {
+		if !handedOff {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Drain)
+			defer cancel()
+			_ = rt.Shutdown(cleanup)
+		}
+	}()
+	var phase lifecycle.Lifecycle
+	mux := http.NewServeMux()
+	mux.Handle(httpapi.ProtectedExchangePath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ctx.Err() != nil {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		done, ok := phase.Admit()
+		if !ok {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer done()
+		exchange.ServeHTTP(w, r)
+	}))
+	mux.Handle("GET "+websocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ctx.Err() != nil || phase.State() != lifecycle.Ready {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		rt.ServeHTTP(w, r)
+	}))
+	server := &http.Server{
+		Handler: localHTTPS(addr, mux), ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
+		WriteTimeout: cfg.Write, IdleTimeout: cfg.Idle, MaxHeaderBytes: 16 * 1024,
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+	cert := cfg.Certificate
+	cert.Leaf = nil
+	cert.Certificate = slices.Clone(cert.Certificate)
+	for i, der := range cert.Certificate {
+		cert.Certificate[i] = slices.Clone(der)
+	}
+	ownedTLS := tls.NewListener(listener, &tls.Config{
+		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
+	})
+	if ctx.Err() != nil || !phase.MarkReady() {
+		return nil, ErrConfig
+	}
+	host, err := transporthost.Start(server, ownedTLS, rt.Shutdown)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	handedOff = true
+	h := &Host{addr: addr, done: make(chan struct{})}
+	go func() {
+		defer close(h.done)
+		select {
+		case <-ctx.Done():
+		case <-host.Done():
+		}
+		drained := phase.BeginDrain()
+		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Drain)
+		defer cancel()
+		h.result = host.Shutdown(stop)
+		select {
+		case <-drained:
+		case <-stop.Done():
+			h.result = errors.Join(h.result, stop.Err())
+		}
+	}()
+	return h, nil
+}
+
+// Addr returns the owned literal backend address.
+// Addr 返回所管理的字面量后端地址。
+func (h *Host) Addr() netip.AddrPort { return h.addr }
+
+// Wait waits for the existing owner to cancel or Serve to finish, plus bounded cleanup.
+// Wait 等待现有所有者取消或 Serve 结束，以及有界清理。
+func (h *Host) Wait() error { <-h.done; return h.result }
+
+func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
+	tcp, ok := raw.(*net.TCPAddr)
+	if !ok || tcp == nil {
+		return netip.AddrPort{}, false
+	}
+	addr := tcp.AddrPort()
+	return addr, addr.Port() != 0 && (addr.Addr() == netip.MustParseAddr("127.0.0.1") || addr.Addr() == netip.IPv6Loopback())
+}
+
+func validConfig(c Config) bool {
+	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
+		absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
+		c.Exchange > 5*time.Second || c.Exchange > c.Write || c.ReadHeader > c.ReadRequest {
+		return false
+	}
+	for _, budget := range []time.Duration{c.Exchange, c.ReadHeader, c.ReadRequest, c.Write, c.Idle, c.Drain} {
+		if budget <= 0 || budget > 15*time.Second {
+			return false
+		}
+	}
+	bytes := 0
+	for _, der := range c.Certificate.Certificate {
+		if len(der) == 0 || len(der) > 64*1024-bytes {
+			return false
+		}
+		bytes += len(der)
+	}
+	return true
+}
+
+func absentOwner(owner any) bool {
+	if owner == nil {
+		return true
+	}
+	value := reflect.ValueOf(owner)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
+func validCertificate(addr netip.AddrPort, cfg tls.Certificate, now time.Time) bool {
+	key, ok := cfg.PrivateKey.(crypto.Signer)
+	if !ok || absentOwner(key) {
+		return false
+	}
+	var leaf *x509.Certificate
+	for i, der := range cfg.Certificate {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return false
+		}
+		if i == 0 {
+			leaf = cert
+		}
+	}
+	if leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.VerifyHostname(addr.Addr().String()) != nil {
+		return false
+	}
+	actual, err := x509.MarshalPKIXPublicKey(key.Public())
+	wanted, certErr := x509.MarshalPKIXPublicKey(leaf.PublicKey)
+	return err == nil && certErr == nil && bytes.Equal(actual, wanted)
+}
+
+func localHTTPS(addr netip.AddrPort, next http.Handler) http.Handler {
+	host, origin := addr.String(), "https://"+addr.String()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, err := netip.ParseAddrPort(r.RemoteAddr)
+		origins := r.Header.Values("Origin")
+		if err != nil || !peer.Addr().IsLoopback() || r.TLS == nil || r.Host != host ||
+			len(origins) > 1 || len(origins) == 1 && origins[0] != origin ||
+			len(r.Header.Values("Forwarded")) != 0 || len(r.Header.Values("X-Forwarded-For")) != 0 ||
+			len(r.Header.Values("X-Forwarded-Host")) != 0 || len(r.Header.Values("X-Forwarded-Proto")) != 0 {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
