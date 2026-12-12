@@ -466,6 +466,17 @@ maximum 32) and, when returned, the exact opaque `nextPageToken` as
 after one minute, is bound to the actor and route, and never grants access.
 Responses from mounted history are private and not cached.
 
+This local profile also accepts optional inclusive `from` and `through`
+filters on accepted time, using canonical UTC RFC3339 with `Z` and optional
+fractional seconds (up to nine digits, no trailing zero). For example,
+`from=2026-01-01T00:00:00Z&through=2026-01-02T00:00:00Z`. Repeat the same
+filters on every continuation; changing or omitting a bound invalidates its
+token. A reversed range is invalid. A future upper bound is capped at the first
+page's server time; a range entirely in the future is empty. Ordering stays
+timestamp then message ID, descending. Filtering still conceals hidden rows.
+With neither bound, the existing local GET behavior is unchanged. These
+query options are not part of the public REST v1 or gRPC contract.
+
 The page contains accepted legacy messages, even if not broker-published.
 Direct World and Trade publications and System announcements never enter this
 history. Data and cursors do not survive a process restart. This is not a

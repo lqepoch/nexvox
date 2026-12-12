@@ -77,7 +77,7 @@ func buildWorldHistory(repo *memory.Repository, verify verifier, cfg Config) (ht
 		return nil, nil, nil, ErrConfig
 	}
 	handler, err := httpapi.NewHistoryHandler(verify, adapters.REST(), httpapi.HistoryConfig{
-		DefaultPageSize: defaultPage, MaxPageSize: maxPage, Timeout: cfg.Send.Timeout, OnlyRoute: profile.Route,
+		DefaultPageSize: defaultPage, MaxPageSize: maxPage, Timeout: cfg.Send.Timeout, OnlyRoute: profile.Route, LocalTimeWindow: true,
 	})
 	if err != nil {
 		return nil, nil, nil, ErrConfig

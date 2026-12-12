@@ -301,7 +301,7 @@ func TestHistoryDiagnosticDoesNotReportOrRecoverPanic(t *testing.T) {
 			t.Errorf("panic emitted an application outcome: %+v", got)
 		}
 	}()
-	_, _ = app.list(t.Context(), actor.Tenant, actor.Subject, target, 1, "")
+	_, _ = app.list(t.Context(), actor.Tenant, actor.Subject, target, 1, "", history.Filter{})
 }
 
 func TestHistoryUnavailableDiagnosticDoesNotAttributeProviderFailure(t *testing.T) {

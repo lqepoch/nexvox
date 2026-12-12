@@ -29,7 +29,10 @@ const (
 type HistoryConfig struct {
 	// OnlyRoute optionally conceals all other routes before inspecting the query.
 	// OnlyRoute 可选地在检查查询前隐藏所有其他路由。
-	OnlyRoute       channel.WorldChannelKey
+	OnlyRoute channel.WorldChannelKey
+	// LocalTimeWindow enables canonical time filters only on one explicitly local route.
+	// LocalTimeWindow 仅在一条明确的本地路由上启用规范时间过滤。
+	LocalTimeWindow bool
 	DefaultPageSize uint32
 	MaxPageSize     uint32
 	Timeout         time.Duration
@@ -38,10 +41,11 @@ type HistoryConfig struct {
 // HistoryQuery carries the verified actor and route for reauthorization on every page.
 // HistoryQuery 携带已验证主体及路由，供每页重新授权。
 type HistoryQuery struct {
-	Actor     Actor
-	Channel   channel.WorldChannelKey
-	PageSize  uint32
-	PageToken string
+	Actor         Actor
+	Channel       channel.WorldChannelKey
+	PageSize      uint32
+	PageToken     string
+	From, Through time.Time
 }
 
 // HistoryPage contains only durable or retained messages approved for this caller.
@@ -72,7 +76,8 @@ type historyHandler struct {
 func NewHistoryHandler(auth Authenticator, history Historian, config HistoryConfig) (http.Handler, error) {
 	if auth == nil || history == nil || config.Timeout <= 0 || config.DefaultPageSize == 0 ||
 		config.DefaultPageSize > config.MaxPageSize || config.MaxPageSize > maxHistoryPageSize ||
-		(config.OnlyRoute != (channel.WorldChannelKey{}) && !config.OnlyRoute.Valid()) {
+		(config.OnlyRoute != (channel.WorldChannelKey{}) && !config.OnlyRoute.Valid()) ||
+		(config.LocalTimeWindow && !config.OnlyRoute.Valid()) {
 		return nil, ErrUnavailable
 	}
 	return &historyHandler{auth: auth, history: history, config: config}, nil
@@ -131,7 +136,7 @@ func (h *historyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, ErrInvalidRequest)
 		return
 	}
-	size, cursor, err := parseHistoryQuery(r.URL.RawQuery, h.config)
+	query, err := parseHistoryQuery(r.URL.RawQuery, h.config)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -140,7 +145,8 @@ func (h *historyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, ErrUnavailable)
 		return
 	}
-	result, err := h.history.ListMessages(ctx, HistoryQuery{Actor: actor, Channel: key, PageSize: size, PageToken: cursor})
+	query.Actor, query.Channel = actor, key
+	result, err := h.history.ListMessages(ctx, query)
 	// Do not expose a result delivered after its authorization budget expired.
 	// 授权时限到期后返回的结果不得对外公开。
 	if ctx.Err() != nil {
@@ -151,7 +157,7 @@ func (h *historyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, err)
 		return
 	}
-	page, ok := historyResponse(result, size, cursor)
+	page, ok := historyResponse(result, query.PageSize, query.PageToken)
 	if !ok {
 		writeFailure(w, nil)
 		return
@@ -159,39 +165,52 @@ func (h *historyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page)
 }
 
-func parseHistoryQuery(raw string, config HistoryConfig) (uint32, string, error) {
+func parseHistoryQuery(raw string, config HistoryConfig) (HistoryQuery, error) {
 	if len(raw) > maxHistoryQuerySize {
-		return 0, "", ErrInvalidRequest
+		return HistoryQuery{}, ErrInvalidRequest
 	}
 	values, err := url.ParseQuery(raw)
 	if err != nil {
-		return 0, "", ErrInvalidRequest
+		return HistoryQuery{}, ErrInvalidRequest
 	}
-	size, cursor := config.DefaultPageSize, ""
+	out := HistoryQuery{PageSize: config.DefaultPageSize}
 	for key, elements := range values {
 		if len(elements) != 1 {
-			return 0, "", ErrInvalidRequest
+			return HistoryQuery{}, ErrInvalidRequest
 		}
 		value := elements[0]
 		switch key {
 		case "pageSize":
 			n, err := strconv.ParseUint(value, 10, 32)
 			if err != nil || n > uint64(config.MaxPageSize) {
-				return 0, "", ErrInvalidRequest
+				return HistoryQuery{}, ErrInvalidRequest
 			}
 			if n != 0 {
-				size = uint32(n)
+				out.PageSize = uint32(n)
 			}
 		case "pageToken":
 			if !validCursor(value) {
-				return 0, "", ErrInvalidRequest
+				return HistoryQuery{}, ErrInvalidRequest
 			}
-			cursor = value
+			out.PageToken = value
+		case "from", "through":
+			if !config.LocalTimeWindow {
+				return HistoryQuery{}, ErrInvalidRequest
+			}
+			at, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil || at.IsZero() || at.Year() < 1 || at.UTC().Format(time.RFC3339Nano) != value {
+				return HistoryQuery{}, ErrInvalidRequest
+			}
+			if key == "from" {
+				out.From = at
+			} else {
+				out.Through = at
+			}
 		default:
-			return 0, "", ErrInvalidRequest
+			return HistoryQuery{}, ErrInvalidRequest
 		}
 	}
-	return size, cursor, nil
+	return out, nil
 }
 
 func validCursor(value string) bool {
