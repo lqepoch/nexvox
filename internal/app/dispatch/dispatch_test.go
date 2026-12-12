@@ -400,3 +400,42 @@ func TestRunOnceDoesNotClaimAfterUnsignalledEffectiveDeadline(t *testing.T) {
 		t.Fatalf("current request did not claim once: calls=%d, stats=%+v, err=%v", claims, stats, err)
 	}
 }
+
+func TestDispatchKeepsOwnedLeaseWhenSettlementBudgetElapsedUnsignalled(t *testing.T) {
+	store, route, cfg, _ := fixture(t, 1, 2)
+	id := appendMessage(t, store, route, "held-lease", "owned fixture")
+	leases, err := store.DispatchOutbox().ClaimDue(t.Context(), cfg.Tenant, cfg.WorkerID, 1, cfg.Lease)
+	if err != nil || len(leases) != 1 {
+		t.Fatal("expected one owned fixture lease")
+	}
+	c := leases[0]
+	snapshot, ok := c.PublicationFor(cfg.Tenant, cfg.WorkerID)
+	if !ok {
+		t.Fatal("expected an exact owned publication")
+	}
+	var settlements, publishes int
+	f := fakeOutbox{
+		Repository: store,
+		ack: func(context.Context, memory.Claim) error {
+			settlements++
+			return nil
+		},
+		retry: func(context.Context, memory.Claim, time.Duration) error {
+			settlements++
+			return nil
+		},
+	}
+	d := mustNew(t, f, publishFunc(func(context.Context, channel.WorldChannelKey, []byte) error {
+		publishes++
+		return nil
+	}), cfg)
+	ctx := deadlineWithoutSignal{Context: t.Context(), deadline: time.Now().Add(-time.Second)}
+	var stats Stats
+	var observed bool
+	err = d.dispatch(ctx, c, snapshot, &stats, &observed)
+	if !errors.Is(err, ErrPublish) || !errors.Is(err, ErrSettle) || publishes != 0 ||
+		settlements != 0 || stats != (Stats{}) || observed {
+		t.Fatalf("expired lease work reached an external path: publishes=%d, settlements=%d, stats=%+v, err=%v", publishes, settlements, stats, err)
+	}
+	assertState(t, store, route, id, memory.Leased)
+}
