@@ -428,6 +428,120 @@
           }
         }
       }
+    },
+    "/v1/tenants/{tenantId}/settings/blocks": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/tenantId"
+        }
+      ],
+      "get": {
+        "operationId": "LocalListOwnBlocks",
+        "description": "List only the verified account’s outgoing blocked peers and their edge revisions. No body, query or Idempotency-Key. No incoming, aggregate, audit, or messaging state.",
+        "security": [
+          {
+            "LocalOwnBlocksOwner": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Outgoing projection only; empty is a JSON array, not null.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnBlocksList"
+                },
+                "example": {
+                  "blocks": [
+                    {
+                      "peerId": "peer-a",
+                      "revision": 1
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/OwnBlocksInvalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/OwnBlocksUnavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "LocalChangeOwnBlock",
+        "description": "Set or remove one outgoing block owned by the verified account in the route tenant. The peer is resolved in the caller’s tenant. Unknown, foreign or inaccessible targets are concealed. A confirmed response is the mutation revision only, not delivery, moderation audit, or any peer state. No query.",
+        "security": [
+          {
+            "LocalOwnBlocksOwner": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/OwnBlockCommandKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnBlockChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Exact confirmed revision or authorized same-intent replay.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnBlockReceipt"
+                },
+                "example": {
+                  "revision": 1
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/OwnBlocksConflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/OwnBlocksInvalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/RejectedHost"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/OwnBlocksUnavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -451,6 +565,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Owner-provisioned game writer bearer for exact Guild tenant/world/group/epoch. Never a player, Trade manager, or Alliance writer credential."
+      },
+      "LocalOwnBlocksOwner": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Verified local account bearing a current generation and validity for its own tenant. Service-management credentials do not authorize another account’s settings."
       }
     },
     "parameters": {
@@ -486,6 +605,18 @@
           "minLength": 1,
           "maxLength": 128
         }
+      },
+      "OwnBlockCommandKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "description": "Provide exactly one opaque command key. Reuse it with the exact original owner scope, peer, blocked flag and expected revision when reconciling an uncertain result; never change the intent under that key."
       }
     },
     "schemas": {
@@ -636,6 +767,81 @@
         ],
         "properties": {
           "membershipRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        }
+      },
+      "OwnBlock": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "peerId",
+          "revision"
+        ],
+        "properties": {
+          "peerId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        }
+      },
+      "OwnBlocksList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "blocks"
+        ],
+        "properties": {
+          "blocks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnBlock"
+            }
+          }
+        }
+      },
+      "OwnBlockChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "peerId",
+          "blocked",
+          "expectedRevision"
+        ],
+        "properties": {
+          "peerId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "blocked": {
+            "type": "boolean"
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        }
+      },
+      "OwnBlockReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
             "type": "integer",
             "minimum": 1,
             "maximum": 18446744073709551615
@@ -979,6 +1185,86 @@
           "text/plain": {
             "schema": {
               "type": "string"
+            }
+          }
+        }
+      },
+      "OwnBlocksUnavailable": {
+        "description": "Authority or request outcome unavailable. Late writes may have committed; reconcile only the same command and key while authorized. A draining host may answer plain text.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "unavailable"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "retry_with_backoff"
+                }
+              }
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "OwnBlocksInvalid": {
+        "description": "Malformed, missing or unknown fields, unsupported query, GET content or key, or missing/invalid/duplicate POST command key.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "invalid_request"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "no_retry"
+                }
+              }
+            }
+          }
+        }
+      },
+      "OwnBlocksConflict": {
+        "description": "The currently authorized owner supplied a conflicting edge revision or reused a command key for a different intent.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reason",
+                "retry"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "const": "conflict"
+                },
+                "retry": {
+                  "type": "string",
+                  "const": "no_retry"
+                }
+              }
             }
           }
         }
