@@ -26,6 +26,10 @@ type OwnedGroup struct {
 	removed      map[identity.UserID]struct{}
 	stopped      bool
 	fencedWrites atomic.Uint64
+	observed     atomic.Uint64
+	watched      map[identity.UserID]ownedGroupProof
+	watchCancel  context.CancelFunc
+	watchDone    chan struct{}
 }
 
 // NewOwnedGroup constructs a short-lived, non-renewing one-route fixture.
@@ -41,7 +45,7 @@ func NewOwnedGroup(route channel.RoutingKey, authorize func(context.Context, ide
 	if err != nil || len(topic) > maxChannelSize || authorize == nil || lease <= 0 || lease > 5*time.Second {
 		return nil, errors.New("centrifuge: invalid owned group")
 	}
-	return &OwnedGroup{route: route, topic: topic, authorize: authorize, lease: lease, removed: make(map[identity.UserID]struct{})}, nil
+	return &OwnedGroup{route: route, topic: topic, authorize: authorize, lease: lease, removed: make(map[identity.UserID]struct{}), watched: make(map[identity.UserID]ownedGroupProof)}, nil
 }
 
 // Topic returns the isolated test topic, not a capability.
@@ -53,23 +57,35 @@ func (g *OwnedGroup) Topic() string {
 	return g.topic
 }
 
-// FenceRemoval locally closes this actor's write gate after a trusted owner observes removal.
-// FenceRemoval 在可信方观察到移除后关闭该主体的本地写出栅栏。
-func (g *OwnedGroup) FenceRemoval(actor identity.ProtectedActor) bool {
+func (g *OwnedGroup) fenceRemoval(actor identity.ProtectedActor) bool {
 	if g == nil || actor.Tenant != g.route.Scope().Tenant() || actor.World != g.route.Scope().World() || actor.Account.String() == "" {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.fenceLocked(actor.Account)
+}
+
+func (g *OwnedGroup) fenceLocked(account identity.UserID) bool {
 	if g.stopped {
 		return false
 	}
-	if _, exists := g.removed[actor.Account]; !exists && len(g.removed) >= ownedGroupMaxActors {
+	if _, exists := g.removed[account]; !exists && len(g.removed) >= ownedGroupMaxActors {
 		g.stopped = true
 		return false
 	}
-	g.removed[actor.Account] = struct{}{}
+	g.removed[account] = struct{}{}
+	delete(g.watched, account)
 	return true
+}
+
+// ObservedRemovals counts exact durable rechecks that closed an owned actor's gate.
+// ObservedRemovals 统计确切持久权威复核后关闭的自有主体栅栏。
+func (g *OwnedGroup) ObservedRemovals() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.observed.Load()
 }
 
 // FencedWrites counts observed local fixture dequeue denials, not broker drops or network frames.
@@ -94,6 +110,112 @@ func (g *OwnedGroup) allows(proof *ownedGroupProof, now time.Time) bool {
 	defer g.mu.RUnlock()
 	_, removed := g.removed[proof.actor.Account]
 	return !g.stopped && !removed
+}
+
+func (g *OwnedGroup) deliver(proof *ownedGroupProof, now time.Time) bool {
+	if g == nil || proof == nil || !now.Before(proof.until) {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	current, ok := g.watched[proof.actor.Account]
+	_, removed := g.removed[proof.actor.Account]
+	return !g.stopped && !removed && ok && current.actor == proof.actor
+}
+
+func (g *OwnedGroup) watch(owner context.Context, proof *ownedGroupProof) bool {
+	if g == nil || owner == nil || owner.Err() != nil || proof == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	if _, removed := g.removed[proof.actor.Account]; g.stopped || removed || !now.Before(proof.until) {
+		return false
+	}
+	for account, tracked := range g.watched {
+		if !now.Before(tracked.until) {
+			delete(g.watched, account)
+		}
+	}
+	current, ok := g.watched[proof.actor.Account]
+	if !ok && len(g.watched) >= ownedGroupMaxActors {
+		return false
+	}
+	if ok && current.actor == proof.actor && current.until.After(proof.until) {
+		return true
+	}
+	g.watched[proof.actor.Account] = *proof
+	if g.watchDone == nil {
+		run, stop := context.WithCancel(owner)
+		g.watchCancel, g.watchDone = stop, make(chan struct{})
+		go g.recheck(run, g.watchDone)
+	}
+	return true
+}
+
+func (g *OwnedGroup) recheck(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-tick.C:
+			g.checkWatched(ctx, now)
+		}
+	}
+}
+
+func (g *OwnedGroup) checkWatched(ctx context.Context, now time.Time) {
+	g.mu.Lock()
+	selected := make([]ownedGroupProof, 0, len(g.watched))
+	for account, tracked := range g.watched {
+		if now.Before(tracked.until) {
+			selected = append(selected, tracked)
+		} else {
+			delete(g.watched, account)
+		}
+	}
+	g.mu.Unlock()
+	for _, tracked := range selected {
+		if ctx.Err() != nil {
+			return
+		}
+		call, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+		err := g.authorize(call, tracked.actor, g.route)
+		current := call.Err() == nil && ctx.Err() == nil
+		stop()
+		if !current || !errors.Is(err, identity.ErrUnauthenticated) {
+			continue
+		}
+		g.mu.Lock()
+		live, present := g.watched[tracked.actor.Account]
+		if present && live.actor == tracked.actor && time.Now().Before(live.until) && g.fenceLocked(tracked.actor.Account) {
+			g.observed.Add(1)
+		}
+		g.mu.Unlock()
+	}
+}
+
+func (g *OwnedGroup) stopWatching(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	g.stopped = true
+	stop, done := g.watchCancel, g.watchDone
+	g.mu.Unlock()
+	if stop != nil {
+		stop()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func (g *OwnedGroup) admit(ctx, owner context.Context, ref identity.SessionReference, event upstream.SubscribeEvent) (*ownedGroupProof, error) {

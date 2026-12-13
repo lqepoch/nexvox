@@ -16,15 +16,18 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	realtime "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
 type ownedGroupSocket struct {
-	before func()
-	after  func()
+	publish        func(string)
+	expectBefore   func(string)
+	waitForRemoval func()
+	assertFenced   func()
 }
 
 func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionAuthority, sessions *identity.ProtectedSessions, credential string,
-	actor identity.ProtectedActor, route channel.RoutingKey, provider *ProtectedGroupSubscription) ownedGroupSocket {
+	actor identity.ProtectedActor, route channel.RoutingKey, provider *ProtectedGroupSubscription, broker *valkey.ProtectedLoopback) ownedGroupSocket {
 	t.Helper()
 	registry, err := authority.NewReadOnlyLocalRegistry(actor.Tenant, sessionregistry.Config{
 		GlobalLimit: 4, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second,
@@ -41,7 +44,7 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 	}
 	adapter, err := realtime.New(realtime.Config{ProtectedWorld: &realtime.ProtectedWorldConfig{
 		Admit: func() (context.Context, func(), bool) { return ctx, func() {}, ctx.Err() == nil },
-		Bind:  sessions.Bind, LocalRegistry: registry, OwnedGroup: group,
+		Bind:  sessions.Bind, LocalRegistry: registry, OwnedGroup: group, LocalBroker: broker,
 		Authorize: func(_ context.Context, who identity.ProtectedActor, key channel.WorldChannelKey) error {
 			if who != actor || key != control {
 				return identity.ErrUnauthenticated
@@ -109,32 +112,43 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 	if reply := command(&protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: group.Topic() + "-foreign"}}); reply.Error == nil {
 		t.Fatal("the owned fixture admitted an unrelated topic")
 	}
+	var baseline uint64
 	return ownedGroupSocket{
-		before: func() {
+		publish: func(body string) {
 			t.Helper()
-			const body = `{"marker":"before-member-removal"}`
 			if err := adapter.PublishOwnedGroup(ctx, group, []byte(body)); err != nil {
 				t.Fatal(err)
 			}
+		},
+		expectBefore: func(body string) {
+			t.Helper()
 			reply := read()
 			if reply.Push == nil || reply.Push.Channel != group.Topic() || reply.Push.Pub == nil || string(reply.Push.Pub.Data) != body {
 				t.Fatal("the pre-removal publication was not delivered")
 			}
 		},
-		after: func() {
+		waitForRemoval: func() {
 			t.Helper()
-			if !group.FenceRemoval(actor) {
-				t.Fatal("local removal authority was not applied")
+			observed, stop := context.WithTimeout(ctx, 2*time.Second)
+			defer stop()
+			recheck := time.NewTicker(10 * time.Millisecond)
+			defer recheck.Stop()
+			for group.ObservedRemovals() == 0 {
+				select {
+				case <-observed.Done():
+					t.Fatal("the owned DynamoDB recheck did not observe the removal")
+				case <-recheck.C:
+				}
 			}
-			start := group.FencedWrites()
-			if err := adapter.PublishOwnedGroup(ctx, group, []byte(`{"marker":"after-member-removal"}`)); err != nil {
-				t.Fatal(err)
-			}
+			baseline = group.FencedWrites()
+		},
+		assertFenced: func() {
+			t.Helper()
 			probe, cancel := context.WithTimeout(ctx, time.Second)
 			defer cancel()
 			tick := time.NewTicker(10 * time.Millisecond)
 			defer tick.Stop()
-			for group.FencedWrites() == start {
+			for group.FencedWrites() == baseline {
 				select {
 				case <-probe.Done():
 					t.Fatal("did not witness actual native transport dequeue denial")
@@ -144,7 +158,6 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 			if reply := command(&protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: controlTopic}}); reply.Error != nil || reply.Subscribe == nil {
 				t.Fatal("group removal must preserve the original World socket")
 			}
-			t.Log("Existing native WSS dropped the observed post-removal Guild publication and retained World admission")
 		},
 	}
 }

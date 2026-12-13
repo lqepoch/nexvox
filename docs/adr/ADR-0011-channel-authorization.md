@@ -114,8 +114,23 @@ authorize a retry or a successful response. This does not authorize a
 timed game-writer credential or release active WebSocket revocation.
 
 The owned transport fixture opts an exact typed group into a short local
-lease and no broker attachment. It checks the current member before
+lease. Without an explicit TLS fixture it uses the in-process broker. It checks the current member before
 subscription and fences native queue dequeue after a trusted local removal
 notice. An actual old WSS socket retains unrelated World admission. This
 does not provide renewal, distributed notification, an egress contract at
 DynamoDB commit time, or production group publication.
+
+An optional owned recheck observes a definite current denial from the exact
+DynamoDB authority and closes the same local gate without a manual notice.
+One bounded loop is tied to adapter shutdown; provider failures never renew
+the short lease, and a response for an older actor generation cannot close
+a newer registration. This fixture still makes no cross-node or commit-time
+guarantee.
+
+When the exact pinned TLS Valkey fixture is supplied, two separate
+protected adapters share the broker but not their session registry or
+member-proof state. One DynamoDB removal is observed independently;
+each original socket rejects the next broker frame at native dequeue
+and can still subscribe to World. Only the post-observation, owned
+two-node case is verified. This is not managed or distributed
+commit-time revocation.

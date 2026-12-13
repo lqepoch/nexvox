@@ -13,6 +13,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
@@ -196,8 +197,21 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 	if err := provider.Authorize(ctx, fresh, route); err != nil {
 		t.Fatal("a rejected owner action changed current membership", err)
 	}
-	activeSocket := openOwnedGroupSocket(t, ctx, authority, sessions, login.token, fresh, route, provider)
-	activeSocket.before()
+	var broker *valkey.ProtectedLoopback
+	nodes := 1
+	if pinned := os.Getenv("NEXVOX_DYNAMO_VALKEY_SERVER"); pinned != "" {
+		broker = ownedProtectedClaimBroker(t, ctx, pinned)
+		nodes = 2
+	}
+	sockets := make([]ownedGroupSocket, 0, nodes)
+	for range nodes {
+		sockets = append(sockets, openOwnedGroupSocket(t, ctx, authority, sessions, login.token, fresh, route, provider, broker))
+	}
+	const markerBefore = `{"marker":"before-member-removal"}`
+	sockets[0].publish(markerBefore)
+	for _, socket := range sockets {
+		socket.expectBefore(markerBefore)
+	}
 	type removal struct {
 		revision uint64
 		err      error
@@ -227,7 +241,14 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 		t.Fatal("the exact removal transaction did not have one confirmed winner")
 	}
 	deny(fresh, route)
-	activeSocket.after()
+	for _, socket := range sockets {
+		socket.waitForRemoval()
+	}
+	sockets[0].publish(`{"marker":"after-member-removal"}`)
+	for _, socket := range sockets {
+		socket.assertFenced()
+	}
+	t.Logf("Independent owned DynamoDB rechecks fenced %d existing Guild WSS connections and retained World admission", nodes)
 	other, _ := channel.NewRoutingKey(channel.KindAlliance, route.Scope(), route.ID())
 	if err := provider.Authorize(ctx, fresh, other); err != nil {
 		t.Fatal("Guild membership removal changed the unrelated Alliance owner", err)
