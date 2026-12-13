@@ -1,0 +1,80 @@
+package dynamo
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
+
+	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
+	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
+)
+
+// Use the owned table's sole stream without pretending to implement a production reader.
+// 使用自有测试表的唯一数据流，不将此实现视为生产流消费者。
+func awaitEmulatorGenerationNotice(t *testing.T, ctx context.Context, table string, principal sessionregistry.Principal) GenerationNotice {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	emulator, err := localfixture.OpenAWSEmulator(ctx, os.Getenv(localfixture.AWSEmulatorDirEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer emulator.Close()
+	config := emulator.SDK()
+	config.AccountIDEndpointMode = aws.AccountIDEndpointModeDisabled
+	client := dynamodbstreams.NewFromConfig(config)
+	streams, err := client.ListStreams(ctx, &dynamodbstreams.ListStreamsInput{TableName: &table})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(streams.Streams) != 1 || streams.LastEvaluatedStreamArn != nil || aws.ToString(streams.Streams[0].TableName) != table {
+		t.Fatal("expected one stream for the owned table")
+	}
+	arn := streams.Streams[0].StreamArn
+	description, err := client.DescribeStream(ctx, &dynamodbstreams.DescribeStreamInput{StreamArn: arn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := description.StreamDescription
+	if d == nil || aws.ToString(d.StreamArn) != aws.ToString(arn) || aws.ToString(d.TableName) != table ||
+		d.StreamViewType != types.StreamViewTypeNewAndOldImages || len(d.Shards) != 1 || d.LastEvaluatedShardId != nil {
+		t.Fatal("expected the owned fixture stream to have one shard with old and new images")
+	}
+	position, err := client.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
+		StreamArn: arn, ShardId: d.Shards[0].ShardId, ShardIteratorType: types.ShardIteratorTypeTrimHorizon,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iterator := position.ShardIterator
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for aws.ToString(iterator) != "" {
+		page, err := client.GetRecords(ctx, &dynamodbstreams.GetRecordsInput{ShardIterator: iterator, Limit: aws.Int32(32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, record := range page.Records {
+			notice, ok, err := ProtectedGenerationNotice(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok && notice.Principal == principal {
+				return notice
+			}
+		}
+		iterator = page.NextShardIterator
+		select {
+		case <-ctx.Done():
+			t.Fatal("the owned stream did not report the generation advance")
+		case <-ticker.C:
+		}
+	}
+	t.Fatal("the owned stream ended before the generation advance")
+	return GenerationNotice{}
+}

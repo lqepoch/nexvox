@@ -47,14 +47,14 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires an owned AWS Emulator integration run")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	client, closeTransport, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(closeTransport)
-	table := localfixture.Table(t, ctx, client)
+	table := localfixture.TableWithGenerationStream(t, ctx, client)
 	tenant, _ := channel.ParseTenantID("idle-tenant")
 	world, _ := channel.ParseWorldID("idle-world")
 	room, _ := channel.ParseChannelID("idle-room")
@@ -80,54 +80,63 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	revocations, err := NewLocalProtectedRevocationOwner(table, client, actor, sessionrevocation.Config{
+	revocationConfig := sessionrevocation.Config{
 		AuthorityTimeout: time.Second, ReconcileTimeout: time.Second,
 		Registry: sessionregistry.Config{
 			GlobalLimit: 2, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second,
 			RetryDelay: time.Second, Now: time.Now,
 		},
-	})
+	}
+	revocations, err := NewLocalProtectedRevocationOwner(table, client, actor, revocationConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteRevocations, err := NewLocalProtectedRevocationOwner(table, client, actor, revocationConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
 	verifier, signed := signedProtectedCredential(t)
 	peerVerifier, peerSigned := signedProtectedCredential(t)
 	cert, trust := ownedProtectedTLS(t)
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostCtx, stopHost := context.WithCancel(ctx)
-	defer stopHost()
-	host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
-		Accounts: idleAccountFixtures{
-			first: protectedAccountFixture{verifier, tenant, account}, second: protectedAccountFixture{peerVerifier, tenant, peerAccount},
-		}, Sessions: authority, LocalRevocations: revocations,
-		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
-		Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
-			if (subject != actor && subject != peerActor) || requested != route {
-				return identity.ErrUnauthenticated
-			}
-			return nil
-		},
-		Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
-		Write: 3 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		stopHost()
-		if err := host.Wait(); err != nil {
-			t.Error(err)
+	startHost := func(owner *sessionrevocation.Owner) string {
+		t.Helper()
+		listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
-	address := host.Addr().String()
+		hostCtx, stopHost := context.WithCancel(ctx)
+		host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
+			Accounts: idleAccountFixtures{
+				first: protectedAccountFixture{verifier, tenant, account}, second: protectedAccountFixture{peerVerifier, tenant, peerAccount},
+			}, Sessions: authority, LocalRevocations: owner,
+			Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
+			Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
+				if (subject != actor && subject != peerActor) || requested != route {
+					return identity.ErrUnauthenticated
+				}
+				return nil
+			},
+			Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
+			Write: 3 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
+		})
+		if err != nil {
+			stopHost()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			stopHost()
+			if err := host.Wait(); err != nil {
+				t.Error(err)
+			}
+		})
+		return host.Addr().String()
+	}
+	address, remoteAddress := startHost(revocations), startHost(remoteRevocations)
 	dialOwned := func(ctx context.Context, network, target string) (net.Conn, error) {
-		if network != "tcp" || target != address {
+		if network != "tcp" || (target != address && target != remoteAddress) {
 			return nil, errors.New("refused a non-owned connection")
 		}
-		return (&net.Dialer{}).DialContext(ctx, "tcp4", address)
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", target)
 	}
 	tlsClient := &tls.Config{RootCAs: trust, MinVersion: tls.VersionTLS13}
 	transport := &http.Transport{TLSClientConfig: tlsClient, DialContext: dialOwned}
@@ -163,7 +172,7 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	token, peerToken := issue(signed, character), issue(peerSigned, peerCharacter)
 	dialer := websocket.Dialer{HandshakeTimeout: time.Second, Subprotocols: []string{"centrifuge-json"},
 		TLSClientConfig: tlsClient, NetDialContext: dialOwned}
-	open := func() *websocket.Conn {
+	open := func(address string) *websocket.Conn {
 		t.Helper()
 		socket, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
 		if err != nil {
@@ -175,7 +184,7 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 		}
 		return socket
 	}
-	socket, peer := open(), open()
+	socket, localPeer, remoteTarget, peer := open(address), open(address), open(remoteAddress), open(remoteAddress)
 	command := func(socket *websocket.Conn, c *protocol.Command) *protocol.Reply {
 		t.Helper()
 		data, err := protocol.NewJSONCommandEncoder().Encode(c)
@@ -199,7 +208,7 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	for _, c := range []struct {
 		socket *websocket.Conn
 		token  string
-	}{{socket, token}, {peer, peerToken}} {
+	}{{socket, token}, {localPeer, peerToken}, {remoteTarget, token}, {peer, peerToken}} {
 		if command(c.socket, &protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: c.token}}).Connect == nil {
 			t.Fatal("verified connection did not return a connect receipt")
 		}
@@ -207,8 +216,8 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 			t.Fatal("verified connection did not subscribe before becoming idle")
 		}
 	}
-	if state := revocations.Registry().Stats(); state.Occupancy != 2 || state.Reserved != 0 {
-		t.Fatal("both physical connections were not fully registered")
+	if local, remote := revocations.Registry().Stats(), remoteRevocations.Registry().Stats(); local.Occupancy != 2 || remote.Occupancy != 2 || local.Reserved != 0 || remote.Reserved != 0 {
+		t.Fatal("the local and remote physical connections were not fully registered")
 	}
 	peerPrincipal, _ := sessionregistry.NewPrincipal(tenant, peerAccount.String())
 	blocked, err := revocations.Revoke(ctx, peerPrincipal, peerActor.Generation-1)
@@ -225,42 +234,69 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 		result.Details.Notified != 1 || result.Details.Failed != 0 {
 		t.Fatal("durable revocation did not notify the registered local connection", err)
 	}
-	for {
-		_, _, err := socket.ReadMessage()
-		if err == nil {
-			continue
+	awaitTerminal := func(socket *websocket.Conn) {
+		t.Helper()
+		if err := socket.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
 		}
-		var closed *websocket.CloseError
-		if !errors.As(err, &closed) || closed.Code != int(upstream.DisconnectInvalidToken.Code) {
-			t.Fatal("the idle socket did not observe a terminal invalid-token close", err)
-		}
-		break
-	}
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for revocations.Registry().Stats().Occupancy != 1 {
-		select {
-		case <-ctx.Done():
-			t.Fatal("the physical close did not release registry capacity")
-		case <-ticker.C:
+		for {
+			_, _, err := socket.ReadMessage()
+			if err == nil {
+				continue
+			}
+			var closed *websocket.CloseError
+			if !errors.As(err, &closed) || closed.Code != int(upstream.DisconnectInvalidToken.Code) {
+				t.Fatal("the idle socket did not observe a terminal invalid-token close", err)
+			}
+			return
 		}
 	}
-	if peer.SetReadDeadline(time.Now().Add(3*time.Second)) != nil || peer.SetWriteDeadline(time.Now().Add(3*time.Second)) != nil {
-		t.Fatal("could not bound the unaffected peer WebSocket")
-	}
-	if command(peer, &protocol.Command{Id: 3, Unsubscribe: &protocol.UnsubscribeRequest{Channel: topic}}).Unsubscribe == nil ||
-		command(peer, &protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: topic}}).Subscribe == nil {
-		t.Fatal("the unrelated account did not remain connected and authorized")
-	}
-	if err := peer.Close(); err != nil {
-		t.Fatal("could not close the remaining peer WebSocket")
-	}
-	for revocations.Registry().Stats().Occupancy != 0 {
-		select {
-		case <-ctx.Done():
-			t.Fatal("normal peer close did not release registry capacity")
-		case <-ticker.C:
+	awaitOccupancy := func(registry *sessionregistry.Registry, expected int) {
+		t.Helper()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for registry.Stats().Occupancy != expected {
+			select {
+			case <-ctx.Done():
+				t.Fatal("the physical close did not release registry capacity")
+			case <-ticker.C:
+			}
 		}
 	}
-	t.Log("DynamoDB revocation closed the target idle WebSocket and preserved its same-tenant peer")
+	awaitTerminal(socket)
+	awaitOccupancy(revocations.Registry(), 1)
+	if remoteRevocations.Registry().Stats().Occupancy != 2 {
+		t.Fatal("the remote registry changed before processing the stream notice")
+	}
+	notice := awaitEmulatorGenerationNotice(t, ctx, table, principal)
+	if notice.Generation != result.Generation {
+		t.Fatal("stream did not report the committed generation")
+	}
+	// A claimed generation ahead of DynamoDB cannot close either remote connection.
+	// 高于 DynamoDB 已提交值的代次不能关闭任一远端连接。
+	early, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation+1)
+	if !errors.Is(err, sessionregistry.ErrUnavailable) || early.Notified != 0 || remoteRevocations.Registry().Stats().Occupancy != 2 {
+		t.Fatal("unconfirmed stream generation affected a remote socket")
+	}
+	reconciled, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation)
+	if err != nil || reconciled.Notified != 1 || reconciled.Failed != 0 {
+		t.Fatal("the remote registry did not confirm the signal against DynamoDB", err)
+	}
+	awaitTerminal(remoteTarget)
+	awaitOccupancy(remoteRevocations.Registry(), 1)
+	for _, unaffected := range []*websocket.Conn{localPeer, peer} {
+		if unaffected.SetReadDeadline(time.Now().Add(3*time.Second)) != nil || unaffected.SetWriteDeadline(time.Now().Add(3*time.Second)) != nil {
+			t.Fatal("could not bound the unaffected peer WebSocket")
+		}
+		if command(unaffected, &protocol.Command{Id: 3, Unsubscribe: &protocol.UnsubscribeRequest{Channel: topic}}).Unsubscribe == nil ||
+			command(unaffected, &protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: topic}}).Subscribe == nil {
+			t.Fatal("the unrelated account did not remain connected and authorized")
+		}
+		if err := unaffected.Close(); err != nil {
+			t.Fatal("could not close the remaining peer WebSocket")
+		}
+	}
+	awaitOccupancy(revocations.Registry(), 0)
+	awaitOccupancy(remoteRevocations.Registry(), 0)
+	t.Log("DynamoDB stream and confirmed generation closed both idle target sockets while preserving both same-tenant peer sockets")
 }
