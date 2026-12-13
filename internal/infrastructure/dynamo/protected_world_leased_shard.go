@@ -2,7 +2,6 @@ package dynamo
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
@@ -93,15 +92,7 @@ func (s *leasedWorldShard) dispatch(ctx context.Context, a *ProtectedWorldAppend
 }
 
 func (s *leasedWorldShard) dispatchOwned(ctx context.Context, a *ProtectedWorldAppender, wake ProtectedWorldWake, publish worldruntime.ProtectedPublication) error {
-	permit := &protectedShardPermit{appender: a, lease: s.lease, wake: &wake}
-	c, err := a.claim(ctx, wake.Route, wake.MessageID, s.lease.owner, "pending", permit)
-	if errors.Is(err, ErrNotClaimable) {
-		c, err = a.claim(ctx, wake.Route, wake.MessageID, s.lease.owner, "claimed", permit)
-	}
-	if err == nil {
-		err = a.publishOwned(ctx, c, publish)
-	}
-	return a.confirmDispatch(ctx, wake, err)
+	return a.dispatchWake(ctx, wake, s.lease.owner, publish, &protectedShardPermit{appender: a, lease: s.lease})
 }
 
 func (w *ProtectedWorldShard) storeCheckpoint(ctx context.Context, prior, next string) error {

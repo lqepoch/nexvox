@@ -2,6 +2,7 @@ package dynamo
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -20,17 +21,30 @@ func protectedWorldDueMarker(route channel.WorldChannelKey, id message.ID, accep
 	if err != nil || !route.Valid() || id.String() == "" || revision == 0 {
 		return nil, ErrInvalid
 	}
-	t, w, c := route.Tenant().String(), route.World().String(), route.Channel().String()
-	scope := hash(protectedWorldDueSchema, t, w, c)
-	// Use versioned, stable lanes; these partitions are distinct from ordinary due work.
-	// 使用带版本的稳定分片；这些分区与普通到期任务完全隔离。
-	shard := hash(protectedWorldDueSchema, scope, id.String())[0:1]
 	key := fmt.Sprintf("%019d#%s", ns, id.String())
 	return map[string]types.AttributeValue{
-		"pk": str("TENANT#" + t + "#PROTECTED-DUE#1#" + scope + "#" + shard),
+		"pk": str(protectedWorldDuePartition(route, protectedWorldDueLane(route, id))),
 		"sk": str(key), "schema": str(protectedWorldDueSchema),
 		"message_id": str(id.String()), "send_grant_revision": protectedUint(revision),
 	}, nil
+}
+
+// Use versioned, stable lanes; these partitions are distinct from ordinary due work.
+// 使用带版本的稳定分片；这些分区与普通到期任务完全隔离。
+func protectedWorldDuePartition(route channel.WorldChannelKey, lane uint8) string {
+	return "TENANT#" + route.Tenant().String() + "#PROTECTED-DUE#1#" + protectedWorldDueScope(route) + "#" + strconv.FormatUint(uint64(lane), 16)
+}
+
+func protectedWorldDueScope(route channel.WorldChannelKey) string {
+	return hash(protectedWorldDueSchema, route.Tenant().String(), route.World().String(), route.Channel().String())
+}
+
+func protectedWorldDueLane(route channel.WorldChannelKey, id message.ID) uint8 {
+	digit := hash(protectedWorldDueSchema, protectedWorldDueScope(route), id.String())[0]
+	if digit <= '9' {
+		return digit - '0'
+	}
+	return digit - 'a' + 10
 }
 
 // settleProtectedWorldDue removes only the exact advisory row alongside broker confirmation.

@@ -341,6 +341,21 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 		if err != nil || len(markerRow(rolledBack)) != 0 {
 			t.Fatal("a rolled-back guarded attempt left a due marker")
 		}
+		reader, err := newProtectedWorldDueReader(client, repo.table, route, [32]byte{4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lane := protectedWorldDueLane(route, id)
+		before, err := reader.lanePage(ctx, lane, e.AcceptedAt().Add(-time.Nanosecond), 1, nil)
+		if err != nil || len(before.wakes) != 0 || before.next != nil {
+			t.Fatal("an owned due query crossed its cutoff", err)
+		}
+		ready, err := reader.lanePage(ctx, lane, e.AcceptedAt(), 1, nil)
+		stamp, _ := e.AcceptedAt().MarshalText()
+		if err != nil || len(ready.wakes) != 1 || ready.next != nil ||
+			ready.wakes[0] != (ProtectedWorldWake{Route: route, MessageID: id, revision: 1, accepted: string(stamp)}) {
+			t.Fatal("owned due query did not return its exact protected wake", err)
+		}
 		return id
 	}
 	want := map[channel.WorldChannelKey]message.ID{first: accept(first, "shard-route-one"), second: accept(second, "shard-route-two")}
@@ -422,4 +437,74 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 		t.Fatalf("ambiguous publishing unexpectedly became claimable: %v", err)
 	}
 	t.Log("Protected due evidence: atomic rollback, confirmed removal and held ambiguous publish")
+	t.Log("Protected due query reproduced the exact authorized-route pointer at the cutoff")
+	repairRoute := makeRoute("send-room-due-only")
+	repairID := accept(repairRoute, "shard-route-due-only")
+	reader, err := newProtectedWorldDueReader(client, repo.table, repairRoute, [32]byte{3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairPage, err := reader.lanePage(ctx, protectedWorldDueLane(repairRoute, repairID), time.Now(), 1, nil)
+	if err != nil || len(repairPage.wakes) != 1 {
+		t.Fatal("explicit repair scope could not find the unconsumed wake", err)
+	}
+	attempts := 0
+	scope := func(call context.Context, route channel.WorldChannelKey, id message.ID, run worldruntime.ProtectedDispatchRun) error {
+		if route != repairRoute || id != repairID {
+			t.Fatal("repair widened its owned route or message")
+		}
+		return run(call, func(_ context.Context, gotRoute channel.WorldChannelKey, gotMessage message.Envelope) error {
+			if gotRoute != repairRoute || gotMessage.ID() != repairID {
+				t.Fatal("repair dispatched an unexpected message")
+			}
+			attempts++
+			return nil
+		})
+	}
+	wake := repairPage.wakes[0]
+	stale := wake
+	stale.revision++
+	if err := reader.dispatch(ctx, a, stale, "owned-due-repair", scope); !errors.Is(err, ErrInvalidWorldWake) || attempts != 0 {
+		t.Fatal("repair accepted a stale send-grant witness", err)
+	}
+	for range 2 {
+		if err := reader.dispatch(ctx, a, wake, "owned-due-repair", scope); err != nil {
+			t.Fatal("explicit repair could not reconcile the unconsumed wake", err)
+		}
+	}
+	if attempts != 1 || len(markerRow(markers[repairID])) != 0 {
+		t.Fatal("explicit repair duplicated publication or left a confirmed due row")
+	}
+	t.Log("Protected due repair used the exact owned scope once without consuming the Stream record")
+	revokedRoute := makeRoute("send-room-due-revoked")
+	revokedID := accept(revokedRoute, "shard-route-due-revoked")
+	revokedReader, err := newProtectedWorldDueReader(client, repo.table, revokedRoute, [32]byte{3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokedPage, err := revokedReader.lanePage(ctx, protectedWorldDueLane(revokedRoute, revokedID), time.Now(), 1, nil)
+	if err != nil || len(revokedPage.wakes) != 1 {
+		t.Fatal("could not witness the candidate before route revocation", err)
+	}
+	grant, err := NewProtectedWorldGrantOwner(authorityTable, revokedRoute, WorldGrantSend, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grant.Set(ctx, 1, false); err != nil {
+		t.Fatal("could not revoke the exact owned send route", err)
+	}
+	revokedScope := func(call context.Context, route channel.WorldChannelKey, id message.ID, run worldruntime.ProtectedDispatchRun) error {
+		if route != revokedRoute || id != revokedID {
+			t.Fatal("revocation test used the wrong repair scope")
+		}
+		return run(call, func(context.Context, channel.WorldChannelKey, message.Envelope) error {
+			t.Fatal("revoked due wake reached the publication callback")
+			return nil
+		})
+	}
+	if err := revokedReader.dispatch(ctx, a, revokedPage.wakes[0], "owned-due-repair", revokedScope); !errors.Is(err, identity.ErrUnauthenticated) ||
+		len(markerRow(markers[revokedID])) != 5 {
+		t.Fatal("due repair did not retain but reject the revoked candidate", err)
+	}
+	t.Log("Protected due repair denied a durably revoked route while retaining its candidate")
 }

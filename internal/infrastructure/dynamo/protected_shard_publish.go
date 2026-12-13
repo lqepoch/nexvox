@@ -16,7 +16,6 @@ import (
 type protectedShardPermit struct {
 	appender *ProtectedWorldAppender
 	lease    protectedShardLease
-	wake     *ProtectedWorldWake
 }
 
 func (a *ProtectedWorldAppender) claimFromShard(ctx context.Context, route channel.WorldChannelKey, id message.ID, lease protectedShardLease, recoverExpired bool) (*ProtectedWorldClaim, error) {
@@ -24,7 +23,7 @@ func (a *ProtectedWorldAppender) claimFromShard(ctx context.Context, route chann
 	if recoverExpired {
 		phase = "claimed"
 	}
-	return a.claim(ctx, route, id, lease.owner, phase, &protectedShardPermit{appender: a, lease: lease})
+	return a.claim(ctx, route, id, lease.owner, phase, &protectedShardPermit{appender: a, lease: lease}, nil)
 }
 
 func (p *protectedShardPermit) bound(ctx context.Context, a *ProtectedWorldAppender, owner string) (context.Context, context.CancelFunc, error) {

@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	stream "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
 
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 )
@@ -78,6 +79,22 @@ func (a *ProtectedWorldAppender) processProtectedWorldPage(ctx context.Context, 
 		after = aws.ToString(event.Dynamodb.SequenceNumber)
 	}
 	return after, nil
+}
+
+// dispatchWake rechecks a witnessed route, time and revision on the existing claim path.
+// dispatchWake 在现有认领路径上重新校验已观察的路由、时间和版本。
+func (a *ProtectedWorldAppender) dispatchWake(ctx context.Context, wake ProtectedWorldWake, owner string, publish worldruntime.ProtectedPublication, shard *protectedShardPermit) error {
+	if publish == nil {
+		return ErrInvalid
+	}
+	c, err := a.claim(ctx, wake.Route, wake.MessageID, owner, "pending", shard, &wake)
+	if errors.Is(err, ErrNotClaimable) {
+		c, err = a.claim(ctx, wake.Route, wake.MessageID, owner, "claimed", shard, &wake)
+	}
+	if err == nil {
+		err = a.publishOwned(ctx, c, publish)
+	}
+	return a.confirmDispatch(ctx, wake, err)
 }
 
 func (a *ProtectedWorldAppender) confirmDispatch(ctx context.Context, wake ProtectedWorldWake, issue error) error {

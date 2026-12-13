@@ -143,7 +143,11 @@ func duePK(l dueLane) string {
 }
 
 func (p *duePlanner) mac(parts ...string) [32]byte {
-	h := hmac.New(sha256.New, p.key[:])
+	return dueMAC(p.key, parts...)
+}
+
+func dueMAC(key [32]byte, parts ...string) [32]byte {
+	h := hmac.New(sha256.New, key[:])
 	var prefix [8]byte
 	for _, part := range parts {
 		binary.BigEndian.PutUint64(prefix[:], uint64(len(part)))
