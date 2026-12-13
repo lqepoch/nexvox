@@ -1,4 +1,4 @@
-package protectedruntime
+package gatewayhost
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 func NewManagedGatewayBroker(owner context.Context, storage preflight.ApprovedDynamoGatewayTarget, cache preflight.ApprovedGatewayBrokerTarget) (*valkey.ProtectedManagedGateway, error) {
 	signer, err := awsconfig.NewGatewayElastiCachePresigner(owner, storage, cache)
 	if err != nil {
-		return nil, ErrConfig
+		return nil, err
 	}
 	return valkey.NewProtectedManagedGateway(owner, cache, func(ctx context.Context) (string, string, time.Time, time.Time, error) {
 		token, err := signer.Token(ctx)
