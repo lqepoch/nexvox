@@ -79,13 +79,18 @@ func TestAWSEmulatorProtectedNativeSnapshotSharedPosition(t *testing.T) {
 	testOwnedNativeCommand(t, "position")
 }
 
+func TestAWSEmulatorProtectedNativeWorldReply(t *testing.T) {
+	testOwnedNativeCommand(t, "reply")
+}
+
 func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
 	position := mode == "position"
 	inbox := mode == "inbox"
 	status := mode == "event-status"
 	timed := mode == "events" || status
-	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position
+	replyMode := mode == "reply"
+	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position || replyMode
 	due := mode == "due" || snapshot
 	if runtime.GOOS == "windows" {
 		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
@@ -244,6 +249,11 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		if snapshot {
 			settings["world_role"] = "owned-snapshot-writer-v1"
 			settings["snapshot_from"] = coverageStart.Format(time.RFC3339Nano)
+			if replyMode {
+				settings["world_reply_enabled"] = true
+				outsider = ownedEmulatorPoolUser(t, external.emulator, external.poolID, external.clientID, "formal-world-reply-peer")
+				seedTimedOutsider(t, ctx, client, authority, directory, actor, outsider)
+			}
 			if position {
 				settings["snapshot_position_sync"] = "owned-native-v1"
 			}
@@ -488,7 +498,10 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	}
 	if due {
 		verifyOwnedDueNativeDelivery(t, ctx, client, authority, messages, route, oldDue, id, audienceRev)
-		if snapshot {
+		if replyMode {
+			verifyFormalWorldReply(t, ctx, client, authority, route, outsider.token, token, id, oldDue, topic, address,
+				cert.Certificate[0], post, dialer, read)
+		} else if snapshot {
 			verifyFormalOwnedSnapshotBootstrap(t, ctx, client, authority, route, token, external.token, topic, id, oldDue, post, dialer, address, read)
 			if position {
 				verifyFormalOwnedSnapshotPosition(t, ctx, valkey, socket, dialer, address, token, topic, post)

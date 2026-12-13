@@ -30,6 +30,12 @@ export interface HistoryMessage {
   readonly acceptedAt: string;
 }
 
+/** A native World message with a reply hint, not an authorization to see the original.
+ * 带回复提示的原生世界消息，不代表已有访问原消息的权限。 */
+export interface WorldPublication extends HistoryMessage {
+  readonly reply: boolean;
+}
+
 /** One authorized page and its opaque continuation, if any.
  * 一页获准访问的消息及其可选的后续不透明游标。 */
 export interface HistoryPage {
@@ -241,14 +247,14 @@ function channelPath(route: ChannelRoute): string {
   return `/v1/tenants/${tenantId}/worlds/${worldId}/channels/${channelId}/messages`;
 }
 
-function encodeBody(body: string): string {
+function encodeBody(body: string, replyTo?: string): string {
   if (typeof body !== "string" || /[\uD800-\uDFFF]/u.test(body)) {
     throw new TypeError("Invalid message text.");
   }
   // Match the server's conservative escaped-size calculation before sending.
   // 发送前按服务端保守的转义后字节数计算大小。
   const encoded = JSON.stringify(body).replace(/[<>&\u2028\u2029]/gu, "\\u0000");
-  const request = JSON.stringify({body});
+  const request = JSON.stringify(replyTo === undefined ? {body} : {body, replyTo});
   if (encoder.encode(encoded).length > maxEncodedBodyBytes || encoder.encode(request).length > maxRequestBytes) {
     throw new TypeError("Message exceeds the REST send budget.");
   }
@@ -276,16 +282,28 @@ function history(value: unknown): HistoryPage {
       (Object.hasOwn(value, "nextPageToken") && !isCursor(value.nextPageToken))) {
     throw new ProtocolError();
   }
-  const messages = value.messages.map((m: unknown): HistoryMessage => {
-    if (!isObject(m) || !exactShape(m, ["messageId", "body", "acceptedAt"]) ||
-        !isID(m.messageId) || typeof m.body !== "string" || typeof m.acceptedAt !== "string" ||
-        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(m.acceptedAt) ||
-        /[\r\n]/.test(m.acceptedAt) || !Number.isFinite(Date.parse(m.acceptedAt))) {
-      throw new ProtocolError();
-    }
-    return {messageId: m.messageId, body: m.body, acceptedAt: m.acceptedAt};
-  });
+  const messages = value.messages.map(historyMessage);
   return {messages, nextPageToken: typeof value.nextPageToken === "string" ? value.nextPageToken : ""};
+}
+
+function messageFields(id: unknown, body: unknown, time: unknown): HistoryMessage {
+  if (!isID(id) || typeof body !== "string" || typeof time !== "string" ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(time) ||
+      /[\r\n]/.test(time) || !Number.isFinite(Date.parse(time))) throw new ProtocolError();
+  return {messageId: id, body, acceptedAt: time};
+}
+
+function historyMessage(value: unknown): HistoryMessage {
+  if (!isObject(value) || !exactShape(value, ["messageId", "body", "acceptedAt"])) throw new ProtocolError();
+  return messageFields(value.messageId, value.body, value.acceptedAt);
+}
+
+/** Decode Centrifuge application data, without allowing target metadata in the public frame.
+ * 解码 Centrifuge 应用数据，不允许公共帧携带原消息元数据。 */
+export function decodeWorldPublication(value: unknown): WorldPublication {
+  if (!isObject(value) || !exactShape(value, ["message_id", "body", "accepted_at"], ["reply"]) ||
+      (Object.hasOwn(value, "reply") && value.reply !== true)) throw new ProtocolError();
+  return {...messageFields(value.message_id, value.body, value.accepted_at), reply: value.reply === true};
 }
 
 function validConnectionRef(value: unknown): value is string {
@@ -405,15 +423,38 @@ export class NexVoxRestClient {
   /** Submit once. On an explicit replay, reuse the key only with the same canonical request.
    * 只提交一次。显式重放时，原键仅可用于同一个规范化请求。 */
   async sendMessage(route: ChannelRoute, body: string, idempotencyKey: string, signal?: AbortSignal): Promise<SendReceipt> {
+    return this.#sendWorld(route, body, idempotencyKey, undefined, signal);
+  }
+
+  /** Submit a reply in a supported protected World; reuse the key only for identical text and target.
+   * 在支持的受保护世界中提交回复；仅相同正文和原消息可复用幂等键。 */
+  async sendWorldReply(route: ChannelRoute, body: string, replyTo: string, idempotencyKey: string, signal?: AbortSignal): Promise<SendReceipt> {
+    if (!isID(replyTo)) throw new TypeError("Invalid original message ID.");
+    return this.#sendWorld(route, body, idempotencyKey, replyTo, signal);
+  }
+
+  async #sendWorld(route: ChannelRoute, body: string, idempotencyKey: string, replyTo?: string, signal?: AbortSignal): Promise<SendReceipt> {
     if (!isID(idempotencyKey)) throw new TypeError("Invalid idempotency key.");
     const url = this.#origin + channelPath(route);
-    const requestBody = encodeBody(body);
+    const requestBody = encodeBody(body, replyTo);
     const result = await this.#request(url, {
       method: "POST",
       headers: {"Content-Type": "application/json", "Idempotency-Key": idempotencyKey},
       body: requestBody,
     }, 202, maxFailureBytes, signal);
     return accepted(result);
+  }
+
+  /** Resolve the original from a visible reply ID under current history authorization.
+   * 使用可见回复标识按当前历史访问授权解析原消息。 */
+  async getWorldReplyContext(replyId: string, signal?: AbortSignal): Promise<HistoryMessage> {
+    if (!isID(replyId)) throw new TypeError("Invalid reply message ID.");
+    const value = await this.#request(this.#origin + "/v1/chat/world/replies/context", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({replyId}),
+    }, 200, maxFailureBytes, signal);
+    const original = historyMessage(value);
+    if (original.messageId === replyId) throw new ProtocolError();
+    return original;
   }
 
   /** Fetch one page. This method does not follow cursors automatically.

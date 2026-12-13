@@ -14,11 +14,11 @@ import (
 
 // NewProtectedIngress mounts the already assembled World command use case on v1 REST.
 // NewProtectedIngress 将已组装的世界频道命令用例挂载到 v1 REST。
-func NewProtectedIngress(app *protectedchat.Application, httpTimeout time.Duration, diagnostics httpapi.SendDiagnostics) (http.Handler, error) {
+func NewProtectedIngress(app *protectedchat.Application, httpTimeout time.Duration, diagnostics httpapi.SendDiagnostics, allowReply bool) (http.Handler, error) {
 	if !app.WorldSendEnabled() {
 		return nil, send.ErrInvalid
 	}
-	return httpapi.NewBoundSendHandler(protectedBinder{application: app}, httpTimeout, diagnostics)
+	return httpapi.NewBoundSendHandler(protectedBinder{application: app}, httpTimeout, diagnostics, allowReply)
 }
 
 type protectedBinder struct{ application *protectedchat.Application }
@@ -49,6 +49,9 @@ func (s protectedRESTSender) SendMessage(ctx context.Context, req httpapi.SendCo
 	if req.Actor != s.actor {
 		return httpapi.SendReceipt{}, httpapi.ErrUnauthenticated
 	}
-	result, err := s.application.Send(ctx, s.session, send.Command{Route: req.Channel, IdempotencyKey: req.IdempotencyKey, Body: req.Body})
+	result, err := s.application.Send(ctx, s.session, send.Command{Route: req.Channel, IdempotencyKey: req.IdempotencyKey, Body: req.Body, ReplyTo: req.ReplyTo})
+	if req.ReplyTo.String() != "" && errors.Is(err, send.ErrDenied) {
+		return httpapi.SendReceipt{}, httpapi.ErrNotFound
+	}
 	return sendRESTReceipt(result, err)
 }

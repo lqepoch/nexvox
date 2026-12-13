@@ -88,6 +88,7 @@ type SendCommand struct {
 	Channel        channel.WorldChannelKey
 	IdempotencyKey string
 	Body           string
+	ReplyTo        message.ID
 }
 
 // SendReceipt carries for this caller a stable ID and only witnessed delivery milestones.
@@ -121,6 +122,7 @@ type sendHandler struct {
 	bind        bindSend
 	timeout     time.Duration
 	diagnostics SendDiagnostics
+	allowReply  bool
 }
 
 // NewSendHandler builds a POST handler. Dependencies must honor the bounded request context.
@@ -150,11 +152,11 @@ func NewSendHandlerWithDiagnostics(auth Authenticator, sender Sender, timeout ti
 
 // NewBoundSendHandler preserves the v1 POST contract with request-bound authority.
 // NewBoundSendHandler 用请求绑定的权威保留 v1 POST 契约。
-func NewBoundSendHandler(binder SendBinder, timeout time.Duration, recorder SendDiagnostics) (http.Handler, error) {
+func NewBoundSendHandler(binder SendBinder, timeout time.Duration, recorder SendDiagnostics, allowReply bool) (http.Handler, error) {
 	if binder == nil || timeout <= 0 {
 		return nil, ErrUnavailable
 	}
-	return &sendHandler{bind: binder.BindSend, timeout: timeout, diagnostics: recorder}, nil
+	return &sendHandler{bind: binder.BindSend, timeout: timeout, diagnostics: recorder, allowReply: allowReply}, nil
 }
 
 func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +206,7 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeFailure(w, ErrInvalidRequest)
 		return
 	}
-	body, err := readBody(w, r)
+	body, reply, err := readSendBody(w, r, h.allowReply)
 	if err != nil {
 		h.writeFailure(w, err)
 		return
@@ -213,7 +215,7 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeFailure(w, ErrUnavailable)
 		return
 	}
-	receipt, err := sender.SendMessage(ctx, SendCommand{Actor: actor, Channel: key, IdempotencyKey: id, Body: body})
+	receipt, err := sender.SendMessage(ctx, SendCommand{Actor: actor, Channel: key, IdempotencyKey: id, Body: body, ReplyTo: reply})
 	// Suppress the late response, not a possible commit. Only a later caller
 	// retry with the same logical request and key can recover that receipt.
 	// 隐藏迟到的响应，不撤销可能已提交的接收；调用方随后使用相同逻辑请求和键才可恢复回执。
@@ -338,6 +340,36 @@ func readBody(w http.ResponseWriter, r *http.Request) (string, error) {
 		return "", ErrInvalidRequest
 	}
 	return *payload.Body, nil
+}
+
+func readSendBody(w http.ResponseWriter, r *http.Request, allowReply bool) (string, message.ID, error) {
+	if !allowReply {
+		body, err := readBody(w, r)
+		return body, message.ID{}, err
+	}
+	var payload struct {
+		Body    *string            `json:"body"`
+		ReplyTo stdjson.RawMessage `json:"replyTo"`
+	}
+	if err := readJSONBody(w, r, MaxSendRequestBytes, &payload); err != nil || payload.Body == nil {
+		return "", message.ID{}, ErrInvalidRequest
+	}
+	encoded, err := stdjson.Marshal(*payload.Body)
+	if err != nil || len(encoded) > MaxEncodedBodyBytes {
+		return "", message.ID{}, ErrInvalidRequest
+	}
+	if len(payload.ReplyTo) == 0 {
+		return *payload.Body, message.ID{}, nil
+	}
+	var target string
+	if err := stdjson.Unmarshal(payload.ReplyTo, &target); err != nil {
+		return "", message.ID{}, ErrInvalidRequest
+	}
+	reply, err := message.ParseID(target)
+	if err != nil {
+		return "", message.ID{}, ErrInvalidRequest
+	}
+	return *payload.Body, reply, nil
 }
 
 func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, target any) error {

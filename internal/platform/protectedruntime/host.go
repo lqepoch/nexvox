@@ -33,6 +33,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/platform/transporthost"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
+	"github.com/lqepoch/nexvox/internal/service/history"
 )
 
 const websocketPath = "/connection/websocket"
@@ -100,6 +101,7 @@ type WorldBootstrapConfig struct {
 	Load               centrifuge.LoadOwnedWorldSnapshot
 	Timeout            time.Duration
 	SharedPositionSync bool
+	Replies            func(context.Context, identity.SessionReference, channel.WorldChannelKey, message.ID) (message.Envelope, error)
 }
 
 // PrivateTestConfig opts a directly owned IPv4 loopback test host into anchored private operations.
@@ -289,7 +291,8 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 	var sendIngress http.Handler
 	if cfg.WorldSend != nil {
 		w := cfg.WorldSend
-		sendIngress, err = worldruntime.NewProtectedIngress(application, w.Timeout, cfg.Diagnostics)
+		replies := cfg.WorldBootstrap != nil && cfg.WorldBootstrap.Replies != nil
+		sendIngress, err = worldruntime.NewProtectedIngress(application, w.Timeout, cfg.Diagnostics, replies)
 		if err != nil {
 			return nil, ErrConfig
 		}
@@ -430,6 +433,29 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 			return nil, ErrConfig
 		}
 		mux.Handle(httpapi.ProtectedWorldBootstrapPath, ownedRequest(handler))
+		if bootstrap.Replies != nil {
+			contextHandler, err := httpapi.NewProtectedWorldReplyContextHandler(2*time.Second, func(call context.Context, bearer string, reply message.ID) (message.Envelope, error) {
+				ref, err := application.Bind(call, bearer)
+				if errors.Is(err, identity.ErrUnauthenticated) {
+					return message.Envelope{}, httpapi.ErrUnauthenticated
+				}
+				if err != nil {
+					return message.Envelope{}, httpapi.ErrUnavailable
+				}
+				item, err := bootstrap.Replies(call, ref, cfg.WorldAudience.Route, reply)
+				if errors.Is(err, history.ErrNotFound) {
+					return message.Envelope{}, httpapi.ErrNotFound
+				}
+				if err != nil || call.Err() != nil || authority.Err() != nil {
+					return message.Envelope{}, httpapi.ErrUnavailable
+				}
+				return item, nil
+			}, cfg.Diagnostics)
+			if err != nil {
+				return nil, ErrConfig
+			}
+			mux.Handle(httpapi.ProtectedWorldReplyContextPath, ownedRequest(contextHandler))
+		}
 	}
 	if g := cfg.GroupTest; g != nil {
 		ingress, err := httpapi.NewProtectedGroupTestHandler(g.Route, g.Timeout, rt.SendOwnedGroup)
@@ -707,7 +733,8 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 func validConfig(c Config) bool {
 	if b := c.WorldBootstrap; b != nil && (c.WorldAudience == nil || c.WorldAudience.Broker == nil ||
 		c.WorldAudience.DueRepair == nil || c.WorldSend == nil || c.GroupTest != nil || c.PrivateTest != nil || c.PrivateInbox != nil || c.TimedEvents != nil ||
-		b.Load == nil || b.Timeout <= 0 || b.Timeout > 5*time.Second || b.Timeout > c.Write) {
+		b.Load == nil || b.Timeout <= 0 || b.Timeout > 5*time.Second || b.Timeout > c.Write ||
+		(b.Replies != nil && (c.DirectTLSName != "" || c.Write <= 2*time.Second))) {
 		return false
 	}
 	if c.IdleRecheck != nil && (c.LocalRegistry == nil || !c.IdleRecheck.valid(c.Drain)) {

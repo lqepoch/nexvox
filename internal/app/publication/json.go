@@ -23,6 +23,7 @@ type frame struct {
 	MessageID  string    `json:"message_id"`
 	Body       string    `json:"body"`
 	AcceptedAt time.Time `json:"accepted_at"`
+	Reply      bool      `json:"reply,omitempty"`
 }
 
 // Encode validates and encodes the exact application JSON envelope.
@@ -36,7 +37,7 @@ func Encode(envelope message.Envelope) ([]byte, error) {
 		return nil, ErrPayload
 	}
 	data, err := json.Marshal(frame{
-		MessageID: envelope.ID().String(), Body: body, AcceptedAt: envelope.AcceptedAt().UTC(),
+		MessageID: envelope.ID().String(), Body: body, AcceptedAt: envelope.AcceptedAt().UTC(), Reply: envelope.IsReply(),
 	})
 	if err != nil || len(data) > MaxBytes {
 		return nil, ErrPayload

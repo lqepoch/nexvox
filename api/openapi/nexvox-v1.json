@@ -136,6 +136,53 @@
         }
       }
     },
+    "/v1/chat/world/replies/context": {
+      "post": {
+        "operationId": "GetWorldReplyContext",
+        "summary": "Resolve the original of one currently visible reply\n解析一条当前可见回复的原消息",
+        "description": "Available only in the explicitly enabled owned World snapshot profile. Takes the reply's own ID, not an arbitrary original, account or channel. The protected session and current history permission apply to both messages. Missing, invisible, retained-out or foreign context is not found.\n仅在显式启用的自有世界快照配置中开放。只接受回复自身标识，不接受任意原消息、账号或频道选择器。受保护会话及当前历史权限须覆盖两条消息。不存在、不可见、超出保留范围或外部上下文均返回未找到。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["replyId"],
+                "properties": {
+                  "replyId": {"$ref": "#/components/schemas/MessageId"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One currently authorized original; no account or nested reply relationship.\n一条当前获准的原消息，不返回账号或嵌套回复关系。",
+            "headers": {"Cache-Control": {"$ref": "#/components/headers/PrivateNoStore"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["messageId", "body", "acceptedAt"],
+                  "properties": {
+                    "messageId": {"$ref": "#/components/schemas/MessageId"},
+                    "body": {"type": "string"},
+                    "acceptedAt": {"type": "string", "format": "date-time"}
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/Invalid"},
+          "401": {"$ref": "#/components/responses/Unauthenticated"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"$ref": "#/components/responses/Exhausted"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
     "/v1/chat/me/connections": {
       "get": {
         "operationId": "ListSelfConnections",
@@ -1275,6 +1322,10 @@
           "body": {
             "type": "string",
             "description": "Message text, subject to server request and channel limits.\n消息正文，受服务端请求及频道限制。"
+          },
+          "replyTo": {
+            "$ref": "#/components/schemas/MessageId",
+            "description": "Exact visible original in the same current World audience. Supported only in the explicitly enabled owned World snapshot profile. Include this value unchanged on retries.\n同一当前世界受众中可见的确切原消息。仅在显式启用的自有世界快照配置中支持。重试时必须保留原值。"
           }
         }
       },

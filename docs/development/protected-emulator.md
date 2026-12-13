@@ -132,3 +132,16 @@ The signed integration test starts one combined command and one gateway, checks
 that the gateway refuses the send route and that both original sockets receive
 the same publication. This demonstrates role separation, not shard election,
 managed AWS behavior, or production capacity.
+
+## Optional World replies
+
+Only the owned `world_role: "owned-snapshot-writer-v1"` profile permits
+`world_reply_enabled: true`. Keep its explicit UTC `snapshot_from` and
+the independently provisioned World history grant. The normal protected
+World send accepts `replyTo` with the existing idempotency key, and
+`POST /v1/chat/world/replies/context` accepts the reply's own `replyId`
+with a protected player session. Disabled profiles reject the rich send
+field and do not mount the context operation. Native World data and
+bootstrap snapshots expose only a `reply: true` marker, not a quote or
+target identifier. See [ADR-0025](../adr/ADR-0025-protected-world-reply-context.md)
+and the signed integration lane. This setting does not enable production.

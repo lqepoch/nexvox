@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
+	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
@@ -116,6 +117,9 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 		envelope.ID().String() == "" || envelope.AcceptedAt().IsZero() || len(body) > maxBodyBytes || !utf8.ValidString(body) {
 		return Receipt{}, ErrInvalid
 	}
+	if envelope.IsReply() && (protected == nil || protected.reply.history == 0 || protected.reply.original != envelope.ReplyTarget()) {
+		return Receipt{}, ErrInvalid
+	}
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
 	}
@@ -128,6 +132,9 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	if protected != nil {
 		receiptNS = "#PROTECTED-SEND#"
 		intent = hash(intent, protected.issued.Actor.Character.String())
+	}
+	if envelope.IsReply() {
+		intent = hash(intent, "protected-world-reply-v1", envelope.ReplyTarget().String())
 	}
 	receiptPK := "TENANT#" + tenant + receiptNS + hash(actor, idempotencyKey)
 	messagePK := messagePartitionKey(route.Tenant(), envelope.ID())
@@ -160,6 +167,10 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	receipt := item(receiptPK, receiptSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
 	receipt["intent"] = str(intent)
 	receipt["body_hash"] = str(hash(body))
+	if envelope.IsReply() {
+		msg[protectedReplyAttribute] = str(envelope.ReplyTarget().String())
+		receipt["reply"] = &types.AttributeValueMemberBOOL{Value: true}
+	}
 	if protected != nil && protected.grant.revision != 0 {
 		revision := protectedUint(protected.grant.revision)
 		receipt["send_grant_revision"] = revision
@@ -198,7 +209,7 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 		}
 	}
 	if protected != nil {
-		items = append(protected.conditions(), items...)
+		items = append(protected.conditions(r.table), items...)
 		token = protected.token(token)
 		if protected.audience.revision != 0 {
 			// This index is exact for new audience-fenced writes; it cannot cover an older unindexed window.
@@ -277,6 +288,35 @@ func item(pk, sk, tenant, world, topic, id, accepted string) map[string]types.At
 
 func replay(row map[string]types.AttributeValue, route channel.WorldChannelKey, pk, intent, body string) (Receipt, error) {
 	return replayWithSchema(row, route, pk, intent, body, schemaVersion)
+}
+
+func replayProtectedAudience(row map[string]types.AttributeValue, route channel.WorldChannelKey, pk, intent, body string, original message.ID) (Receipt, error) {
+	flag, has := row["reply"]
+	typed, ok := flag.(*types.AttributeValueMemberBOOL)
+	if has && (!ok || typed == nil || !typed.Value) {
+		return Receipt{}, ErrCorrupt
+	}
+	if has && original == (message.ID{}) {
+		// A plain retry did not authorize inspection of the original context.
+		// 普通消息重试没有授权检查原文。
+		return Receipt{}, identity.ErrUnauthenticated
+	}
+	receipt, err := replayWithSchema(row, route, pk, intent, body, protectedAudienceReceiptSchema)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if !has {
+		if original != (message.ID{}) {
+			return Receipt{}, ErrCorrupt
+		}
+		return receipt, nil
+	}
+	withReply, err := message.NewReplyEnvelope(receipt.Envelope.ID(), body, receipt.Envelope.AcceptedAt(), original)
+	if err != nil {
+		return Receipt{}, ErrCorrupt
+	}
+	receipt.Envelope = withReply
+	return receipt, nil
 }
 
 func replayWithSchema(row map[string]types.AttributeValue, route channel.WorldChannelKey, pk, intent, body, schema string) (Receipt, error) {

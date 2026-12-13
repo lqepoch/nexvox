@@ -36,6 +36,7 @@ type ProtectedWorldAppender struct {
 	authority            string
 	requireRouteGrant    bool
 	requireAudienceGrant bool
+	replyFrom            time.Time
 }
 
 // NewProtectedWorldAppender reuses one client for both caller-approved tables.
@@ -75,6 +76,21 @@ func NewAudienceFencedProtectedWorldAppender(messages *Repository, authorityTabl
 	return w, nil
 }
 
+// NewReplyEnabledProtectedWorldAppender confines replies to retained history in the owned audience profile.
+// NewReplyEnabledProtectedWorldAppender 将回复限制在自有受众配置的保留历史中。
+func NewReplyEnabledProtectedWorldAppender(messages *Repository, authorityTable string, from time.Time) (*ProtectedWorldAppender, error) {
+	now := time.Now()
+	if from.IsZero() || !from.Before(now) || now.Sub(from) > time.Hour {
+		return nil, ErrInvalid
+	}
+	w, err := NewAudienceFencedProtectedWorldAppender(messages, authorityTable)
+	if err != nil {
+		return nil, err
+	}
+	w.replyFrom = from.UTC()
+	return w, nil
+}
+
 // Append requires a sealed World session, not caller-selected identity or account.
 // Append 要求密封的世界会话，不接收调用方选定的身份或账户。
 func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.WorldSendSession, route channel.WorldChannelKey, key string, envelope message.Envelope) (Receipt, error) {
@@ -88,6 +104,9 @@ func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.Worl
 		!protectedTimesValid(deadline, issued.ExpiresAt) || !time.Now().Before(deadline) {
 		return Receipt{}, identity.ErrUnauthenticated
 	}
+	if envelope.IsReply() && (!a.requireAudienceGrant || a.replyFrom.IsZero()) {
+		return Receipt{}, identity.ErrUnauthenticated
+	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	write := &protectedWorldWrite{
@@ -98,11 +117,16 @@ func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.Worl
 		defer stop()
 		ctx = bounded
 		routeKey := protectedWorldSubscriptionKey(route)
-		observed, err := a.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: []types.TransactGetItem{
+		reads := []types.TransactGetItem{
 			{Get: &types.Get{TableName: &a.authority, Key: protectedWorldSendGrantKey(route)}},
 			{Get: &types.Get{TableName: &a.authority, Key: routeKey}},
-		}}, singleAttempt)
-		if err != nil || observed == nil || len(observed.Responses) != 2 || ctx.Err() != nil || !time.Now().Before(deadline) {
+		}
+		if envelope.IsReply() {
+			reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &a.authority, Key: protectedWorldHistoryGrantKey(route)}},
+				protectedReplyOriginalGet(a.messages.table, route, envelope.ReplyTarget()))
+		}
+		observed, err := a.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: reads}, singleAttempt)
+		if err != nil || observed == nil || len(observed.Responses) != len(reads) || ctx.Err() != nil || !time.Now().Before(deadline) {
 			return Receipt{}, ErrUnknown
 		}
 		write.grant, err = readProtectedWorldSendGrant(observed.Responses[0].Item, route)
@@ -117,6 +141,19 @@ func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.Worl
 			return Receipt{}, identity.ErrUnauthenticated
 		}
 		write.audience = protectedWorldAudienceFence{route: route, revision: audience.Revision}
+		if envelope.IsReply() {
+			now := time.Now()
+			write.replyFrom = a.replyFrom
+			if floor := now.Add(-time.Hour); write.replyFrom.Before(floor) {
+				write.replyFrom = floor
+			}
+			fence, ok := readProtectedReplyFence(write.audience, envelope.ReplyTarget(), write.replyFrom, envelope.AcceptedAt(),
+				observed.Responses[2].Item, observed.Responses[3].Item)
+			if !ok {
+				return Receipt{}, identity.ErrUnauthenticated
+			}
+			write.reply = fence
+		}
 	} else if a.requireRouteGrant {
 		bounded, stop := context.WithTimeout(ctx, requestBudget)
 		defer stop()
@@ -143,15 +180,20 @@ type protectedWorldWrite struct {
 	deadline  time.Time
 	grant     protectedWorldSendGrant
 	audience  protectedWorldAudienceFence
+	reply     protectedWorldReplyFence
+	replyFrom time.Time
 }
 
-func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
+func (p *protectedWorldWrite) conditions(messages string) []types.TransactWriteItem {
 	conditions := protectedSessionConditions(p.authority, p.digest, p.issued, p.deadline)
 	if p.grant.revision != 0 {
 		conditions = append(conditions, p.grant.condition(p.authority))
 	}
 	if p.audience.revision != 0 {
 		conditions = append(conditions, p.audience.condition(p.authority))
+	}
+	if p.reply.history != 0 {
+		conditions = append(conditions, p.reply.conditions(p.authority, messages)...)
 	}
 	return conditions
 }
@@ -203,6 +245,9 @@ func (p *protectedWorldWrite) token(prior string) string {
 	if p.audience.revision != 0 {
 		prior = hash(prior, "protected-world-audience-intent-v1", strconv.FormatUint(p.audience.revision, 10))
 	}
+	if p.reply.history != 0 {
+		prior = hash(prior, "protected-world-reply-fence-v1", p.reply.accepted, strconv.FormatUint(p.reply.history, 10))
+	}
 	return hash("protected-world-sender-snapshot-v1", prior, p.authority, hex.EncodeToString(p.digest[:]), a.Character.String(),
 		strconv.FormatUint(uint64(a.Generation), 10), strconv.FormatUint(a.Revision, 10), p.issued.Issuer.String(),
 		p.issued.Audience.String(), strconv.FormatInt(p.issued.ExpiresAt.UnixNano(), 10),
@@ -216,6 +261,9 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 	}
 	if p.audience.revision != 0 {
 		grantChecks++
+	}
+	if p.reply.history != 0 {
+		grantChecks += 2
 	}
 	var canceled *types.TransactionCanceledException
 	if errors.As(writeErr, &canceled) {
@@ -239,6 +287,10 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 	}
 	if p.audience.revision != 0 {
 		reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &p.authority, Key: protectedWorldSubscriptionKey(route)}})
+	}
+	if p.reply.history != 0 {
+		reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &p.authority, Key: protectedWorldHistoryGrantKey(route)}},
+			protectedReplyOriginalGet(table, route, p.reply.original))
 	}
 	out, err := p.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: reads}, singleAttempt)
 	if err != nil || ctx.Err() != nil || out == nil || len(out.Responses) != len(reads) || !time.Now().Before(p.deadline) {
@@ -277,6 +329,17 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 			return Receipt{}, identity.ErrUnauthenticated
 		}
 	}
+	if p.reply.history != 0 {
+		now := time.Now()
+		from := p.replyFrom
+		if floor := now.Add(-time.Hour); from.Before(floor) {
+			from = floor
+		}
+		fence, ok := readProtectedReplyFence(p.audience, p.reply.original, from, now, out.Responses[5].Item, out.Responses[6].Item)
+		if !ok || fence != p.reply {
+			return Receipt{}, identity.ErrUnauthenticated
+		}
+	}
 	prior := out.Responses[2].Item
 	if len(prior) == 0 {
 		return Receipt{}, classify(writeErr)
@@ -291,7 +354,7 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 		return Receipt{}, identity.ErrUnauthenticated
 	}
 	if p.audience.revision != 0 {
-		return replayWithSchema(prior, route, pk, intent, body, protectedAudienceReceiptSchema)
+		return replayProtectedAudience(prior, route, pk, intent, body, p.reply.original)
 	}
 	return replay(prior, route, pk, intent, body)
 }

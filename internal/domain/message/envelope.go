@@ -15,6 +15,10 @@ var (
 	// ErrInvalidAcceptanceTime indicates missing acceptance time.
 	// ErrInvalidAcceptanceTime 表示缺少接收时刻。
 	ErrInvalidAcceptanceTime = errors.New("message acceptance time is required")
+
+	// ErrInvalidReply indicates a missing or self-referential original message ID.
+	// ErrInvalidReply 表示原消息标识缺失或引用了消息本身。
+	ErrInvalidReply = errors.New("invalid reply target")
 )
 
 // MaxIDBytes is the maximum encoded message ID length.
@@ -52,6 +56,7 @@ type Envelope struct {
 	id         ID
 	body       string
 	acceptedAt time.Time
+	replyTo    ID
 }
 
 // NewEnvelope records an accepted message without implying persistence, publication, or receipt.
@@ -67,6 +72,20 @@ func NewEnvelope(id ID, body string, acceptedAt time.Time) (Envelope, error) {
 	}
 }
 
+// NewReplyEnvelope records the exact original reference without copying its content or asserting access.
+// NewReplyEnvelope 记录确切的原消息引用，不复制正文或声明访问权限。
+func NewReplyEnvelope(id ID, body string, acceptedAt time.Time, original ID) (Envelope, error) {
+	if original == (ID{}) || original == id {
+		return Envelope{}, ErrInvalidReply
+	}
+	e, err := NewEnvelope(id, body, acceptedAt)
+	if err != nil {
+		return Envelope{}, err
+	}
+	e.replyTo = original
+	return e, nil
+}
+
 // ID returns the stable domain message identifier.
 // ID 返回稳定的领域消息标识。
 func (e Envelope) ID() ID { return e.id }
@@ -78,3 +97,11 @@ func (e Envelope) Body() string { return e.body }
 // AcceptedAt returns the acceptance time in UTC.
 // AcceptedAt 返回 UTC 接收时刻。
 func (e Envelope) AcceptedAt() time.Time { return e.acceptedAt }
+
+// ReplyTarget is private acceptance metadata; shared projections must emit only IsReply.
+// ReplyTarget 是私有接收元数据；共享投影只能输出 IsReply。
+func (e Envelope) ReplyTarget() ID { return e.replyTo }
+
+// IsReply identifies a reply without disclosing anything about its original.
+// IsReply 标记回复，不披露原消息信息。
+func (e Envelope) IsReply() bool { return e.replyTo != (ID{}) }

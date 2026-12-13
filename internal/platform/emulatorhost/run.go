@@ -60,6 +60,14 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	if te != nil || we != nil || ce != nil || re != nil || err != nil {
 		return errConfig
 	}
+	var snapshotFrom time.Time
+	if c.WorldRole == servingSnapshotWriter {
+		snapshotFrom, err = time.Parse(time.RFC3339Nano, c.SnapshotFrom)
+		now := time.Now()
+		if err != nil || !snapshotFrom.Before(now) || now.Sub(snapshotFrom) > time.Hour {
+			return errConfig
+		}
+	}
 	trust := x509.NewCertPool()
 	if !trust.AppendCertsFromPEM([]byte(c.BrokerCA)) {
 		return errConfig
@@ -101,7 +109,9 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 			return errConfig
 		}
 		authority = tables.Authority
-		if dueOnly {
+		if c.WorldReplyEnabled {
+			writer, err = dynamo.NewReplyEnabledProtectedWorldAppender(tables.Messages, c.AuthorityTable, snapshotFrom)
+		} else if dueOnly {
 			writer, err = dynamo.NewAudienceFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
 		} else {
 			writer, err = dynamo.NewRouteFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
@@ -226,12 +236,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	}
 	var worldBootstrap *protectedruntime.WorldBootstrapConfig
 	if c.WorldRole == servingSnapshotWriter {
-		from, err := time.Parse(time.RFC3339Nano, c.SnapshotFrom)
-		now := time.Now()
-		if err != nil || !from.Before(now) || now.Sub(from) > time.Hour {
-			_ = listener.Close()
-			return errConfig
-		}
+		from := snapshotFrom
 		worldBootstrap = &protectedruntime.WorldBootstrapConfig{
 			Timeout: 4 * time.Second, SharedPositionSync: c.SnapshotPositionSync == ownedSharedPosition,
 			Load: func(call context.Context, ref identity.SessionReference, exact channel.WorldChannelKey, revision uint64, through time.Time) (durablehistory.Page, error) {
@@ -249,6 +254,9 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 				return reader.Read(call, durablehistory.Request{Actor: history.Actor{Tenant: active.Actor.Tenant, Subject: active.Actor.Character.String()},
 					Route: exact, Window: history.Filter(window), PageSize: 24})
 			},
+		}
+		if c.WorldReplyEnabled {
+			worldBootstrap.Replies = writer.ReadWorldReplyContext
 		}
 	}
 	host, err := protectedruntime.Start(owner, listener, protectedruntime.Config{
