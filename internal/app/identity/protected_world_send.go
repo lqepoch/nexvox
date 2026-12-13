@@ -11,7 +11,9 @@ import (
 // It does not confer channel permission or indicate successful message acceptance.
 // WorldSendSession 封存世界频道写入时必须仍然成立的会话事实。
 // 它不授予频道权限，也不表示消息已接收。
-type WorldSendSession struct {
+type WorldSendSession struct{ sealed sealedSendSession }
+
+type sealedSendSession struct {
 	lookup   SealedSessionLookup
 	issued   IssuedSession
 	deadline time.Time
@@ -29,11 +31,19 @@ func (r SessionReference) WorldSendFence(ctx context.Context, route channel.Worl
 	if r.owner == nil || route.Tenant() != r.issued.Actor.Tenant || route.World() != r.issued.Actor.World {
 		return WorldSendSession{}, ErrUnauthenticated
 	}
-	active, err := r.Revalidate(ctx)
+	sealed, err := r.sealCurrentSend(ctx)
 	if err != nil {
 		return WorldSendSession{}, err
 	}
-	return WorldSendSession{
+	return WorldSendSession{sealed: sealed}, nil
+}
+
+func (r SessionReference) sealCurrentSend(ctx context.Context) (sealedSendSession, error) {
+	active, err := r.Revalidate(ctx)
+	if err != nil {
+		return sealedSendSession{}, err
+	}
+	return sealedSendSession{
 		lookup:   SealedSessionLookup{digest: r.digest, tenant: active.Actor.Tenant, account: active.Actor.Account},
 		issued:   r.issued,
 		deadline: active.ExpiresAt,
@@ -44,7 +54,7 @@ func (r SessionReference) WorldSendFence(ctx context.Context, route channel.Worl
 // StorageSnapshot projects the immutable exact row and effective deadline for a conditional write.
 // StorageSnapshot 为条件写入提供不可变的确切签发行与实际时限。
 func (s WorldSendSession) StorageSnapshot() (SealedSessionLookup, IssuedSession, time.Time, bool) {
-	return s.lookup, s.issued, s.deadline, s.valid
+	return s.sealed.lookup, s.sealed.issued, s.sealed.deadline, s.sealed.valid
 }
 
 // String redacts the session proof from ordinary logs.

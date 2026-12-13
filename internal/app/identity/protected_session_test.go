@@ -108,7 +108,47 @@ func TestProtectedSessionUsesOpaqueBearerAndExactAuthority(t *testing.T) {
 	if active, err := service.Validate(t.Context(), secret); err != nil || active.Actor != actor || !active.ExpiresAt.Equal(expiry) {
 		t.Fatal("exact authority did not validate")
 	}
+	ref, err := service.Bind(t.Context(), secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, _ := channel.NewPrivateParticipant(tenant, account.String())
+	peer, _ := channel.NewPrivateParticipant(tenant, "peer")
+	otherPeer, _ := channel.NewPrivateParticipant(tenant, "other-peer")
+	pair, _ := channel.NewPrivatePair(sender, peer)
+	differentPair, _ := channel.NewPrivatePair(sender, otherPeer)
+	unrelated, _ := channel.NewPrivatePair(peer, otherPeer)
+	readsBefore := store.reads
+	if _, err := ref.PrivateSendFence(t.Context(), unrelated); err != ErrUnauthenticated || store.reads != readsBefore {
+		t.Fatal("foreign private pair reached the authority")
+	}
+	proof, err := ref.PrivateSendFence(t.Context(), pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup, record, deadline, ok := proof.StorageSnapshot(pair, sender)
+	digest, proofTenant, proofAccount := lookup.Keys()
+	if !ok || digest != store.digest || proofTenant != tenant || proofAccount != account ||
+		record.Actor != actor || !deadline.Equal(expiry) {
+		t.Fatal("the private proof did not retain exact session authority")
+	}
+	for _, direction := range []struct {
+		pair   channel.PrivatePair
+		sender channel.PrivateParticipant
+	}{{pair, peer}, {differentPair, sender}} {
+		if _, _, _, ok := proof.StorageSnapshot(direction.pair, direction.sender); ok {
+			t.Fatal("the private proof could be reused outside its original direction")
+		}
+	}
+	if strings.Contains(fmt.Sprintf("%#v", proof), fmt.Sprintf("%x", store.digest)) {
+		t.Fatal("the private proof leaked through diagnostics")
+	}
 	before := store.binding
+	store.binding.Actor.Generation++
+	if stale, err := ref.PrivateSendFence(t.Context(), pair); err != ErrUnauthenticated || stale != (PrivateSendSession{}) {
+		t.Fatal("a stale generation acquired a fresh private send proof")
+	}
+	store.binding = before
 	for _, edit := range []func(*SessionBinding){
 		func(b *SessionBinding) { b.Active = false },
 		func(b *SessionBinding) { b.Actor.Generation++ },
@@ -208,7 +248,7 @@ func TestSealedSessionReferencePinsExactRowAndDeadline(t *testing.T) {
 	foreignWorld, _ := channel.ParseWorldID("world-b")
 	foreignRoute, _ := channel.NewWorldChannelKey(tenant, foreignWorld, room)
 	beforeFence := store.reads
-	if denied, err := ref.WorldSendFence(t.Context(), foreignRoute); err != ErrUnauthenticated || denied.valid || store.reads != beforeFence {
+	if denied, err := ref.WorldSendFence(t.Context(), foreignRoute); err != ErrUnauthenticated || denied != (WorldSendSession{}) || store.reads != beforeFence {
 		t.Fatal("a foreign-world send must not consult authority or produce a write fence")
 	}
 	fence, err := ref.WorldSendFence(t.Context(), route)
@@ -219,7 +259,7 @@ func TestSealedSessionReferencePinsExactRowAndDeadline(t *testing.T) {
 		t.Fatal("a world send must carry the freshly validated original session and its exclusive deadline")
 	}
 	store.binding.Actor.Generation++
-	if denied, err := ref.WorldSendFence(t.Context(), route); err != ErrUnauthenticated || denied.valid {
+	if denied, err := ref.WorldSendFence(t.Context(), route); err != ErrUnauthenticated || denied != (WorldSendSession{}) {
 		t.Fatal("a revoked session must not generate a World write fence")
 	}
 	store.binding.Actor = actor

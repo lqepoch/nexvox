@@ -109,6 +109,14 @@ type protectedWorldWrite struct {
 }
 
 func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
+	conditions := protectedSessionConditions(p.authority, p.digest, p.issued, p.deadline)
+	if p.grant.revision != 0 {
+		conditions = append(conditions, p.grant.condition(p.authority))
+	}
+	return conditions
+}
+
+func protectedSessionConditions(table string, digest identity.SessionDigest, record identity.IssuedSession, deadline time.Time) []types.TransactWriteItem {
 	issuedNames := map[string]string{
 		"#s": "schema", "#t": "tenant", "#a": "account", "#c": "character", "#w": "world",
 		"#g": "generation", "#r": "binding_revision", "#i": "issuer", "#u": "audience", "#e": "expires_ns", "#ttl": "ttl",
@@ -117,7 +125,7 @@ func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
 		"#s": "schema", "#t": "tenant", "#a": "account", "#c": "character", "#w": "world",
 		"#g": "generation", "#r": "binding_revision", "#v": "valid_ns", "#b": "active",
 	}
-	actor := p.issued.Actor
+	actor := record.Actor
 	facts := func(schema string) map[string]types.AttributeValue {
 		item := protectedActorItem(actor)
 		return map[string]types.AttributeValue{
@@ -126,29 +134,25 @@ func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
 		}
 	}
 	issued := facts(issuedSchema)
-	issued[":i"] = protectedS(p.issued.Issuer.String())
-	issued[":u"] = protectedS(p.issued.Audience.String())
-	issued[":e"] = protectedInt(p.issued.ExpiresAt.UnixNano())
-	issued[":ttl"] = protectedUint(protectedCleanupSecond(p.issued.ExpiresAt))
+	issued[":i"] = protectedS(record.Issuer.String())
+	issued[":u"] = protectedS(record.Audience.String())
+	issued[":e"] = protectedInt(record.ExpiresAt.UnixNano())
+	issued[":ttl"] = protectedUint(protectedCleanupSecond(record.ExpiresAt))
 	binding := facts(bindingSchema)
-	binding[":v"] = protectedInt(p.deadline.UnixNano())
+	binding[":v"] = protectedInt(deadline.UnixNano())
 	binding[":b"] = &types.AttributeValueMemberBOOL{Value: true}
-	conditions := []types.TransactWriteItem{
+	return []types.TransactWriteItem{
 		{ConditionCheck: &types.ConditionCheck{
-			TableName: &p.authority, Key: protectedSessionKey(p.digest),
+			TableName: &table, Key: protectedSessionKey(digest),
 			ConditionExpression:      aws.String("#s = :s AND #t = :t AND #a = :a AND #c = :c AND #w = :w AND #g = :g AND #r = :r AND #i = :i AND #u = :u AND #e = :e AND #ttl = :ttl"),
 			ExpressionAttributeNames: issuedNames, ExpressionAttributeValues: issued,
 		}},
 		{ConditionCheck: &types.ConditionCheck{
-			TableName: &p.authority, Key: protectedBindingKey(actor.Tenant, actor.Account),
+			TableName: &table, Key: protectedBindingKey(actor.Tenant, actor.Account),
 			ConditionExpression:      aws.String("#s = :s AND #t = :t AND #a = :a AND #c = :c AND #w = :w AND #g = :g AND #r = :r AND #v >= :v AND #b = :b"),
 			ExpressionAttributeNames: bindingNames, ExpressionAttributeValues: binding,
 		}},
 	}
-	if p.grant.revision != 0 {
-		conditions = append(conditions, p.grant.condition(p.authority))
-	}
-	return conditions
 }
 
 func (p *protectedWorldWrite) token(prior string) string {
