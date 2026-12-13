@@ -25,6 +25,10 @@ func testOwnedAuthoritativePrivatePairs(t *testing.T, ctx context.Context, sende
 	if err != nil {
 		t.Fatal(err)
 	}
+	references, err := NewOwnedPrivateMarkerReferences(route)
+	if err != nil {
+		t.Fatal(err)
+	}
 	table := sender.authority.authorityTable
 	tenant := actor.Tenant()
 	retry, _ := message.ParseID("dynamic-shared-retry")
@@ -95,6 +99,18 @@ func testOwnedAuthoritativePrivatePairs(t *testing.T, ctx context.Context, sende
 			t.Fatal("current private history did not return only the selected conversation", err)
 		}
 		if name == "carol" {
+			_, oldReference, err := references.ReadRecent(ctx, current, ref, 1)
+			if err != nil || oldReference == "" {
+				t.Fatal("the signed directory owner did not issue a protected read reference", err)
+			}
+			setAlias(ctx, 4)
+			if err := references.Acknowledge(ctx, current, ref, oldReference); !errors.Is(err, privatemessage.ErrDenied) {
+				t.Fatal("an old read reference matched a newer alias revision", err)
+			}
+			_, freshReference, err := references.ReadRecent(ctx, current, ref, 1)
+			if err != nil || freshReference == "" || references.Acknowledge(ctx, current, ref, freshReference) != nil {
+				t.Fatal("fresh same-conversation reference could not acknowledge under current authority", err)
+			}
 			checkOwnedSelfReadMarker(t, ctx, route, current, ref, accepted.ID, probe,
 				func(call context.Context) { setBlock(call, participant, actor, 2, true) },
 				func(call context.Context) { setBlock(call, participant, actor, 3, false) })

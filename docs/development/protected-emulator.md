@@ -52,3 +52,14 @@ WebSockets each for four independently authenticated Cognito test users. It
 reconciles eight paced World publications and one final marker on each
 connection. The recorded duration is HTTP acceptance, not client delivery
 latency. This opt-in does not qualify 1,000 connections, production or GameLift.
+
+
+In the owned directory mode only, the newest verified item contains
+`readReference`. POST it with the same `peer` to
+`/internal/test/private/acknowledge`. It is opaque, bound to the original
+private session and authorized conversation visibility, valid for at most
+10 seconds and not transferable to another recipient/session or across
+process restart. Acknowledging is explicit: reading history does not
+write a marker. The response only acknowledges the caller's own position;
+it is not a sender read receipt or an unread count. Fixed-pair mode does
+not expose the path or reference.

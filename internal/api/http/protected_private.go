@@ -21,6 +21,9 @@ const (
 	// PrivateTestRecentPath is the explicitly owned private test history path.
 	// PrivateTestRecentPath 是显式托管的私信测试历史路径。
 	PrivateTestRecentPath = "/internal/test/private/recent"
+	// PrivateTestAcknowledgePath advances only the current viewer's owned self marker.
+	// PrivateTestAcknowledgePath 只推进当前查看者的自有阅读位置。
+	PrivateTestAcknowledgePath = "/internal/test/private/acknowledge"
 	// PrivateTestExchangePath issues a distinct anchored session for the owned test profile.
 	// PrivateTestExchangePath 为自有测试配置签发独立的带锚点会话。
 	PrivateTestExchangePath = "/internal/test/private/exchange"
@@ -35,15 +38,17 @@ type PrivateTestRequest struct {
 // PrivateTestMessage carries a verified history item without authority keys.
 // PrivateTestMessage 携带已验证的历史记录，不含权威键。
 type PrivateTestMessage struct {
-	ID   message.ID
-	Body string
+	ID            message.ID
+	Body          string
+	ReadReference string
 }
 
 // PrivateTestOperations are independent send and history use cases for the owned test host.
 // PrivateTestOperations 是该自有测试主机独立的发送和历史用例。
 type PrivateTestOperations struct {
-	Send func(context.Context, identity.SessionReference, PrivateTestRequest, message.ID, string) (message.ID, error)
-	Read func(context.Context, identity.SessionReference, PrivateTestRequest, int) ([]PrivateTestMessage, error)
+	Send        func(context.Context, identity.SessionReference, PrivateTestRequest, message.ID, string) (message.ID, error)
+	Read        func(context.Context, identity.SessionReference, PrivateTestRequest, int) ([]PrivateTestMessage, error)
+	Acknowledge func(context.Context, identity.SessionReference, PrivateTestRequest, string) error
 }
 
 // NewProtectedPrivateTestHandler does not mount routes or choose a storage authority.
@@ -66,7 +71,8 @@ func NewProtectedPrivateTestHandler(sessions *identity.ProtectedSessions, ops Pr
 			diagnostic.TryLog(logging.Event{Module: logging.Message, Code: logging.RequestRejected, Reason: reason})
 		}
 		path := r.URL.Path
-		if (path != PrivateTestSendPath && path != PrivateTestRecentPath) || r.URL.EscapedPath() != path {
+		marker := path == PrivateTestAcknowledgePath && ops.Acknowledge != nil
+		if (path != PrivateTestSendPath && path != PrivateTestRecentPath && !marker) || r.URL.EscapedPath() != path {
 			fail(ErrNotFound)
 			return
 		}
@@ -141,6 +147,35 @@ func NewProtectedPrivateTestHandler(sessions *identity.ProtectedSessions, ops Pr
 			}
 			return
 		}
+		if marker {
+			var in struct {
+				Peer          string `json:"peer"`
+				ReadReference string `json:"readReference"`
+			}
+			if readJSONBody(w, r, 512, &in) != nil || in.ReadReference == "" || len(in.ReadReference) > 128 {
+				fail(ErrInvalidRequest)
+				return
+			}
+			peer, err := privatepolicy.ParsePeerReference(in.Peer)
+			if err != nil {
+				fail(ErrInvalidRequest)
+				return
+			}
+			err = ops.Acknowledge(op, ref, PrivateTestRequest{Peer: peer}, in.ReadReference)
+			switch {
+			case !locationDeadline(op):
+				fail(ErrUnavailable)
+			case errors.Is(err, privatemessage.ErrDenied):
+				fail(ErrNotFound)
+			case err != nil:
+				fail(ErrUnavailable)
+			default:
+				finish(struct {
+					Marked bool `json:"marked"`
+				}{Marked: true})
+			}
+			return
+		}
 		var in struct {
 			Peer  string `json:"peer"`
 			Limit int    `json:"limit"`
@@ -172,16 +207,22 @@ func NewProtectedPrivateTestHandler(sessions *identity.ProtectedSessions, ops Pr
 			return
 		}
 		type item struct {
-			ID   string `json:"messageId"`
-			Body string `json:"body"`
+			ID            string `json:"messageId"`
+			Body          string `json:"body"`
+			ReadReference string `json:"readReference,omitempty"`
 		}
 		out := make([]item, 0, len(results))
-		for _, result := range results {
+		for i, result := range results {
 			if result.ID.String() == "" || result.Body == "" || len(result.Body) > privatemessage.MaxBodyBytes || !utf8.ValidString(result.Body) {
 				fail(ErrUnavailable)
 				return
 			}
-			out = append(out, item{ID: result.ID.String(), Body: result.Body})
+			if len(result.ReadReference) > 128 || result.ReadReference != "" && (ops.Acknowledge == nil || i != 0) ||
+				ops.Acknowledge != nil && i == 0 && result.ReadReference == "" {
+				fail(ErrUnavailable)
+				return
+			}
+			out = append(out, item{ID: result.ID.String(), Body: result.Body, ReadReference: result.ReadReference})
 		}
 		finish(struct {
 			Messages []item `json:"messages"`

@@ -99,6 +99,7 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 		return nil, nil, errConfig
 	}
 	var route privateOperations
+	var markers *dynamo.OwnedPrivateMarkerReferences
 	var audienceName string
 	switch p.Mode {
 	case privateFixedPairs:
@@ -110,7 +111,12 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 		route, err = dynamo.NewFixedPrivateRoute(sender, history, first, second)
 		audienceName = "nexvox-local-private-v1"
 	case privateDirectoryPairs:
-		route, err = dynamo.NewAuthoritativePrivateRoute(sender, history)
+		dynamic, selectionErr := dynamo.NewAuthoritativePrivateRoute(sender, history)
+		if selectionErr != nil {
+			return nil, nil, errConfig
+		}
+		markers, err = dynamo.NewOwnedPrivateMarkerReferences(dynamic)
+		route = dynamic
 		audienceName = "nexvox-local-private-directory-v1"
 	}
 	if err != nil || route == nil {
@@ -142,21 +148,38 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 		release()
 		return nil, nil, errConfig
 	}
-	return &protectedruntime.PrivateTestConfig{Sessions: sessions, Timeout: 3 * time.Second, Operations: httpapi.PrivateTestOperations{
+	operations := httpapi.PrivateTestOperations{
 		Send: func(call context.Context, ref identity.SessionReference, p httpapi.PrivateTestRequest, key message.ID, body string) (message.ID, error) {
 			receipt, err := route.Send(call, ref, p.Peer, key, body)
 			return receipt.ID, err
 		},
 		Read: func(call context.Context, ref identity.SessionReference, p httpapi.PrivateTestRequest, limit int) ([]httpapi.PrivateTestMessage, error) {
-			items, err := route.ReadRecent(call, ref, p.Peer, limit)
+			var items []dynamo.PrivateHistoryResult
+			var reference string
+			var err error
+			if markers == nil {
+				items, err = route.ReadRecent(call, ref, p.Peer, limit)
+			} else {
+				items, reference, err = markers.ReadRecent(call, ref, p.Peer, limit)
+			}
 			if err != nil {
 				return nil, err
 			}
 			result := make([]httpapi.PrivateTestMessage, 0, len(items))
-			for _, item := range items {
-				result = append(result, httpapi.PrivateTestMessage{ID: item.ID, Body: item.Body})
+			for i, item := range items {
+				value := httpapi.PrivateTestMessage{ID: item.ID, Body: item.Body}
+				if i == 0 {
+					value.ReadReference = reference
+				}
+				result = append(result, value)
 			}
 			return result, nil
 		},
-	}}, release, nil
+	}
+	if markers != nil {
+		operations.Acknowledge = func(ctx context.Context, ref identity.SessionReference, p httpapi.PrivateTestRequest, token string) error {
+			return markers.Acknowledge(ctx, ref, p.Peer, token)
+		}
+	}
+	return &protectedruntime.PrivateTestConfig{Sessions: sessions, Timeout: 3 * time.Second, Operations: operations}, release, nil
 }
