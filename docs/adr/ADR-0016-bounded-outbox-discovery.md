@@ -196,3 +196,13 @@ first lane after takeover without reopening an ambiguous publish. The
 initial local rate is one candidate per turn and is not a production
 capacity result. This profile does not cut over, migrate, or replace the
 existing Stream writer.
+
+Owned repair scheduling interleaves the 16 lanes without exceeding one
+candidate per turn. Each lane keeps one independently authenticated
+continuation and fixed cutoff until its sweep completes, with at most one
+64-row page buffered per lane. Takeover discards these local cursors; it
+starts from durable marker keys under the new fenced owner epoch. A
+deterministic backlog test keeps 1,000 held hints in one lane and requires
+another lane's eligible hint to receive its first turn without draining the
+backlog. This is a scheduler property, not a measured wall-clock SLO,
+provider throughput proof, or same-lane oldest-eligible bound.
