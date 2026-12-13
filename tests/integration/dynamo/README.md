@@ -92,7 +92,11 @@ The launcher derives the literal loopback port from the directory and requires
 verified TLS and the emulator's simulated STS account before it runs tests.
 It uses only the generated temporary credential pair, waits for synthetic test
 tables to become ACTIVE, and runs the existing protected-session, REST acceptance
-and JSON/Protobuf WSS tests. It does not start or install the emulator, read
+and JSON/Protobuf WSS tests. In the protected WSS suite, the same emulator also
+issues a real Cognito access token from a temporary test user pool. The unmodified
+token and the pool's loopback-served JWKS drive the existing DynamoDB identity
+binding and protected subscription tests. The test-only admin flow does not cover
+the game login flow, custom OAuth scopes or production JWKS networking. It does not start or install the emulator, read
 ambient AWS profiles, use a Valkey archive, or replace the DynamoDB Local
 comparison. The [AWS Emulator workflow](../../../.github/workflows/aws-emulator.yml) runs
 this same command on supported changes and on demand. It pins the signed

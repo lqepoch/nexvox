@@ -6,9 +6,11 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -104,30 +106,94 @@ func emulatorCredentials(raw string) (aws.Credentials, error) {
 	return aws.Credentials{AccessKeyID: key, SecretAccessKey: secret, Source: "owned-emulator"}, nil
 }
 
-// VerifyAWSEmulator proves local identity before running any DynamoDB tests.
-// VerifyAWSEmulator 在运行任何 DynamoDB 测试前确认本地身份。
-func VerifyAWSEmulator(ctx context.Context, dir string) (string, error) {
+// AWSEmulator owns one authenticated, loopback-only provider connection.
+// AWSEmulator 持有单条经过认证、仅使用回环地址的提供方连接。
+type AWSEmulator struct {
+	access    emulatorAccess
+	host      string
+	transport *http.Transport
+}
+
+// OpenAWSEmulator verifies the simulated STS identity before making the test connection available.
+// OpenAWSEmulator 先核验模拟 STS 身份，再提供测试连接。
+func OpenAWSEmulator(ctx context.Context, dir string) (*AWSEmulator, error) {
 	access, err := localAccess(dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	host, err := fixtureHost(access.port)
 	if err != nil {
+		return nil, err
+	}
+	emulator := &AWSEmulator{access: access, host: host, transport: directTransport(host, access.tls)}
+	identity, err := sts.NewFromConfig(emulator.SDK()).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil || identity == nil || aws.ToString(identity.Account) != "000000000000" || aws.ToString(identity.Arn) != "arn:aws:iam::000000000000:user/emulator" {
+		emulator.Close()
+		return nil, errors.New("AWS Emulator identity verification failed")
+	}
+	return emulator, nil
+}
+
+// SDK constructs a test SDK configuration with no endpoint or credential discovery.
+// SDK 构建不执行端点发现或凭证发现的测试 SDK 配置。
+func (a *AWSEmulator) SDK() aws.Config {
+	return aws.Config{
+		Region: fixtureRegion, Retryer: func() aws.Retryer { return aws.NopRetryer{} },
+		BaseEndpoint: aws.String("https://" + a.host),
+		Credentials:  aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return a.access.credentials, nil }),
+		HTTPClient:   newEmulatorHTTP(guardedTransport{host: a.host, scheme: "https", transport: a.transport}),
+	}
+}
+
+func newEmulatorHTTP(transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       emulatorHTTPTimeout,
+	}
+}
+
+var poolSuffix = regexp.MustCompile(`^[A-Za-z0-9]{1,100}$`)
+
+// UserPoolJWKS fetches only the selected fixture pool's discovery key document from the owned emulator.
+// UserPoolJWKS 仅从自有模拟器获取所选测试用户池的公钥发现文档。
+func (a *AWSEmulator) UserPoolJWKS(ctx context.Context, pool string) ([]byte, error) {
+	suffix, ok := strings.CutPrefix(pool, fixtureRegion+"_")
+	if !ok || !poolSuffix.MatchString(suffix) {
+		return nil, errors.New("invalid AWS Emulator user pool")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+a.host+"/"+pool+"/.well-known/jwks.json", nil)
+	if err != nil {
+		return nil, errors.New("invalid AWS Emulator key request")
+	}
+	resp, err := newEmulatorHTTP(a.transport).Do(req)
+	if err != nil {
+		return nil, errors.New("AWS Emulator key request failed")
+	}
+	defer resp.Body.Close()
+	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || resp.StatusCode != http.StatusOK || (kind != "application/json" && kind != "application/jwk-set+json") {
+		return nil, errors.New("invalid AWS Emulator key response")
+	}
+	const limit = 64 * 1024
+	keys, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(keys) == 0 || len(keys) > limit {
+		return nil, errors.New("invalid AWS Emulator key size")
+	}
+	return keys, nil
+}
+
+// Close releases idle connections to the local emulator.
+// Close 释放到本地模拟器的空闲连接。
+func (a *AWSEmulator) Close() { a.transport.CloseIdleConnections() }
+
+// VerifyAWSEmulator proves local identity before running any DynamoDB tests.
+// VerifyAWSEmulator 在运行任何 DynamoDB 测试前确认本地身份。
+func VerifyAWSEmulator(ctx context.Context, dir string) (string, error) {
+	emulator, err := OpenAWSEmulator(ctx, dir)
+	if err != nil {
 		return "", err
 	}
-	transport := directTransport(host, access.tls)
-	defer transport.CloseIdleConnections()
-	identity, err := sts.New(sts.Options{
-		Region: fixtureRegion, Retryer: aws.NopRetryer{}, BaseEndpoint: aws.String("https://" + host),
-		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return access.credentials, nil }),
-		HTTPClient: &http.Client{
-			Transport:     guardedTransport{host: host, scheme: "https", transport: transport},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Timeout:       emulatorHTTPTimeout,
-		},
-	}).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-	if err != nil || identity == nil || aws.ToString(identity.Account) != "000000000000" || aws.ToString(identity.Arn) != "arn:aws:iam::000000000000:user/emulator" {
-		return "", errors.New("AWS Emulator identity verification failed")
-	}
-	return access.port, nil
+	defer emulator.Close()
+	return emulator.access.port, nil
 }

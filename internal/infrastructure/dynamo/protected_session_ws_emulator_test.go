@@ -161,27 +161,28 @@ func TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions(t *testing.T) {
 	if os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires dedicated pinned DynamoDB Local fixture")
 	}
+	emulated := ownedEmulatorAccessToken(t)
 	codecs := []protectedCodec{
 		{"centrifuge-json", websocket.TextMessage, protocol.NewJSONCommandEncoder(), func(b []byte) protocol.ReplyDecoder { return protocol.NewJSONReplyDecoder(b) }},
 		{"centrifuge-protobuf", websocket.BinaryMessage, protocol.NewProtobufCommandEncoder(), func(b []byte) protocol.ReplyDecoder { return protocol.NewProtobufReplyDecoder(b) }},
 	}
 	for _, codec := range codecs {
 		t.Run(codec.name, func(t *testing.T) {
-			testProtectedWorldWire(t, codec, false, "", 0)
+			testProtectedWorldWire(t, codec, emulated, false, "", 0)
 		})
 	}
 	t.Run("centrifuge-json-drain-timeout", func(t *testing.T) {
-		testProtectedWorldWire(t, codecs[0], true, "", 0)
+		testProtectedWorldWire(t, codecs[0], emulated, true, "", 0)
 	})
 	t.Run("named-tls-protobuf", func(t *testing.T) {
-		testProtectedWorldWire(t, codecs[1], false, "nexvox-wss.test", 0)
+		testProtectedWorldWire(t, codecs[1], emulated, false, "nexvox-wss.test", 0)
 	})
 	t.Run("named-tls-protobuf-advertised-443", func(t *testing.T) {
-		testProtectedWorldWire(t, codecs[1], false, "nexvox-wss.test", 443)
+		testProtectedWorldWire(t, codecs[1], emulated, false, "nexvox-wss.test", 443)
 	})
 }
 
-func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeout bool, directName string, advertisedPort uint16) {
+func testProtectedWorldWire(t *testing.T, codec protectedCodec, emulated *emulatorAccessToken, expectDrainTimeout bool, directName string, advertisedPort uint16) {
 	t.Helper()
 	holdSealed := codec.kind == websocket.TextMessage
 	drain, testBudget := 2*time.Second, 8*time.Second
@@ -259,12 +260,19 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifier, credential := signedProtectedCredential(t)
-	_, wrongSignature := signedProtectedCredential(t)
+	fixtureIssuer, fixtureSubject := protectedFixtureIssuer, protectedFixtureSubject
+	verifier, wrongSignature := signedProtectedCredential(t)
+	var credential string
+	if emulated != nil {
+		fixtureIssuer, fixtureSubject = emulated.identity.Issuer, emulated.identity.Subject
+		verifier, credential = emulated.verifier, emulated.token
+	} else {
+		verifier, credential = signedProtectedCredential(t)
+	}
 	directory := localfixture.Table(t, ctx, client)
 	directoryReads := &protectedWireDirectory{Client: client}
 	resolver, err := NewCognitoBindingResolver(CognitoBindingConfig{
-		Issuer: protectedFixtureIssuer, Tenant: tenant, Table: directory, Timeout: time.Second,
+		Issuer: fixtureIssuer, Tenant: tenant, Table: directory, Timeout: time.Second,
 	}, directoryReads)
 	if err != nil {
 		t.Fatal(err)
@@ -456,7 +464,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 	if directoryReads.reads.Load() != 1 || wireReads.point.Load() != 0 || wireReads.issued.Load() != 0 {
 		t.Fatal("missing directory proceeded to issuance")
 	}
-	external := identity.IssuerSubject{Issuer: protectedFixtureIssuer, Subject: protectedFixtureSubject}
+	external := identity.IssuerSubject{Issuer: fixtureIssuer, Subject: fixtureSubject}
 	directoryKey := cognitoBindingKey(external)
 	directoryItem := map[string]types.AttributeValue{
 		"pk": directoryKey["pk"], "sk": directoryKey["sk"], "schema": protectedS(cognitoBindingSchema),

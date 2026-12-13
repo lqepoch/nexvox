@@ -6,6 +6,7 @@ require (
 	github.com/amazon-gamelift/amazon-gamelift-servers-go-server-sdk/v5 v5.6.1
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.30
+	github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider v1.81.0
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.75.1
 	github.com/aws/aws-sdk-go-v2/service/sts v1.56.1
 	github.com/aws/smithy-go v1.29.0
