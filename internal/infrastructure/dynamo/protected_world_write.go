@@ -123,7 +123,7 @@ func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.Worl
 		}
 		if envelope.IsReply() {
 			reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &a.authority, Key: protectedWorldHistoryGrantKey(route)}},
-				protectedReplyOriginalGet(a.messages.table, route, envelope.ReplyTarget()))
+				protectedWorldEvidenceGet(a.messages.table, route, envelope.ReplyTarget()))
 		}
 		observed, err := a.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: reads}, singleAttempt)
 		if err != nil || observed == nil || len(observed.Responses) != len(reads) || ctx.Err() != nil || !time.Now().Before(deadline) {
@@ -147,7 +147,7 @@ func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.Worl
 			if floor := now.Add(-time.Hour); write.replyFrom.Before(floor) {
 				write.replyFrom = floor
 			}
-			fence, ok := readProtectedReplyFence(write.audience, envelope.ReplyTarget(), write.replyFrom, envelope.AcceptedAt(),
+			fence, ok := readProtectedWorldEvidenceFence(write.audience, envelope.ReplyTarget(), write.replyFrom, envelope.AcceptedAt(),
 				observed.Responses[2].Item, observed.Responses[3].Item)
 			if !ok {
 				return Receipt{}, identity.ErrUnauthenticated
@@ -180,7 +180,7 @@ type protectedWorldWrite struct {
 	deadline  time.Time
 	grant     protectedWorldSendGrant
 	audience  protectedWorldAudienceFence
-	reply     protectedWorldReplyFence
+	reply     protectedWorldEvidenceFence
 	replyFrom time.Time
 }
 
@@ -290,7 +290,7 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 	}
 	if p.reply.history != 0 {
 		reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &p.authority, Key: protectedWorldHistoryGrantKey(route)}},
-			protectedReplyOriginalGet(table, route, p.reply.original))
+			protectedWorldEvidenceGet(table, route, p.reply.original))
 	}
 	out, err := p.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: reads}, singleAttempt)
 	if err != nil || ctx.Err() != nil || out == nil || len(out.Responses) != len(reads) || !time.Now().Before(p.deadline) {
@@ -335,7 +335,7 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 		if floor := now.Add(-time.Hour); from.Before(floor) {
 			from = floor
 		}
-		fence, ok := readProtectedReplyFence(p.audience, p.reply.original, from, now, out.Responses[5].Item, out.Responses[6].Item)
+		fence, ok := readProtectedWorldEvidenceFence(p.audience, p.reply.original, from, now, out.Responses[5].Item, out.Responses[6].Item)
 		if !ok || fence != p.reply {
 			return Receipt{}, identity.ErrUnauthenticated
 		}

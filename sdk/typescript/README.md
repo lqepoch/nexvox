@@ -107,3 +107,14 @@ it indicates `reply` but does not expose the original. Then
 session to resolve the original. Do not put the original ID in that
 request, reuse a quote after revocation, or treat a concealed 404
 as proof the target did not exist.
+
+### Report review
+
+A player who explicitly consents to case review can call
+`submitWorldReport(messageId, reason, true, idempotencyKey)` with the
+protected player token. Only the owned report profile serves these routes.
+Supply a dedicated `operatorBearerToken` callback, separate from the player
+and private token callbacks, for `listWorldReports`,
+`getWorldReportEvidence` and `resolveWorldReport`. The SDK never falls
+back to player credentials for operator requests. A case disposition is
+not an applied gameplay sanction.

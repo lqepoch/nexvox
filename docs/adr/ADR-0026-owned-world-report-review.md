@@ -1,0 +1,24 @@
+# ADR-0026: Scoped World reporting, audited evidence, and case disposition
+
+Status: first owned-loopback slice of [#422](https://github.com/lqepoch/nexvox/issues/422). [Pre-code review](https://github.com/lqepoch/nexvox/issues/422#issuecomment-7675847421) on main `b854cb7`. No production deployment or authority to impose a sanction. Related: #203, #383, #385, #387, #9.
+
+## Product and authority
+
+A player reports one currently visible persisted World message and explicitly consents to scoped evidence review. A separately authenticated human operator lists scoped cases, opens the exact original, and records an insufficient-evidence or policy-violation disposition. A disposition never changes mute, ban, membership, or connection state. There is no conversation scrape, general player search, user-provided reason text, or evidence transcript copy.
+
+Reuse the existing report service and its exact idempotency owner, the protected World history/session/audience fences, and the Cognito verifier/key lifecycle. The operator uses a distinct app client, required scope, directory binding and exact route/action grant. A machine client is not a human reviewer; a player bearer cannot authorize operator operations. Cognito binding is verified at request admission. The operator grant revision and validity are the durable role fence, checked in each operation; revoke that grant before retiring the external identity binding for immediate denial at the ordering point. Submitted transactions can settle after a request timeout; a late response is not evidence of rollback.
+
+## Data and ordering
+
+| Operation | Bounded durable policy |
+| --- | --- |
+| Submit | Check exact issued session, binding, current audience and history, positive per-account Submit grant, and original immutable row within the last hour and configured coverage. Atomically fence those records with one case, receipt, audit, and HMAC-scoped reporter/target dedupe record. Same authorized retry resolves its own original receipt; changed reason or target conflicts only after current visibility. Body is not copied. |
+| List | One reverse base-key query, 8 rows, fixed route partition and time horizon. HMAC keyset cursor expires in 30 seconds, pins operator/action revision and frozen upper time. Recheck operator role and commit an attributed page audit before returning body-free case metadata. The audit contains no case IDs, order or cursor. No GSI as authority. |
+| View evidence | Read one case and current reviewer, then the pinned original key; validate exact scope, original version timestamp, audience and body digest. Atomically fence case, origin and reviewer before committing an attributed access audit and releasing the original. Every disclosed request is audited independently. If the original is changed, expired under the case horizon, or absent, conceal the result; never fall back to a quoted copy. A granted operator can inspect the original audience pinned by the case even after it retires for players. |
+| Resolve | On current independent permission, CAS version from open 1 to terminal 2. Store one decision audit and one exact operator-scoped receipt in the same transaction. Conflicts and uncertain responses must not manufacture another decision. |
+
+The separate cases table is for evidence references, case metadata, bounded exact queue, audit, and receipts. Audit partition keys support exact per-case inspection without scanning cases; player audits do not store names or content. Actor attribution for privileged access remains restricted to the audit store. The operator console never receives audit secrets, player credentials, or actor identifiers through the queue. Case horizon is operator-configured from 60 seconds up to 24 hours. Application checks suppress expired data even if provider TTL cleanup is delayed; configure TTL independently on the owned table. No new archive or physical erasure guarantee. Disable the option to unmount operations and console; durable records remain governed by their stored horizon. Authoritative moderation, appeals, retention after edit/delete, and explicit production retention require separate review.
+
+## Runtime and validation
+
+Local listener only, separate authenticated routes, no CORS or cookie credential fallback, exact bounded request shapes, 4 concurrent submission and 4 concurrent operator requests, finite provider deadlines and no-store responses. Serve the console with local script, strict CSP, text-only evidence rendering and memory-only dedicated operator token. The fixture token is obtained through actual Cognito PKCE; production SSO/console edge and least-privilege IAM are not enabled. Tests should show an actual World WSS publication feeding a real player report, separate Cognito worker roles, scoped evidence/audit and loss of access on revocation, stable receipt/decision replay, and an isolated browser console action with untrusted evidence rendered only as text.

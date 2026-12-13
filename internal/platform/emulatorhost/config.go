@@ -37,6 +37,7 @@ type config struct {
 	Private                                       *privateConfig
 	Group                                         *groupTestConfig
 	Events                                        *timedEventsConfig
+	Reports                                       *worldReportConfig
 }
 
 func readConfig(input io.Reader) (config, error) {
@@ -118,6 +119,18 @@ func readConfig(input io.Reader) (config, error) {
 			c.Events = &events
 			continue
 		}
+		if err == nil && isString && key == "world_reports" {
+			if c.Reports != nil {
+				return empty, errConfig
+			}
+			var raw json.RawMessage
+			var reports worldReportConfig
+			if d.Decode(&raw) != nil || jsonv2.Unmarshal(raw, &reports, jsonv2.RejectUnknownMembers(true)) != nil || !reports.complete() {
+				return empty, errConfig
+			}
+			c.Reports = &reports
+			continue
+		}
 
 		dst := fields[key]
 		if err != nil || !isString || dst == nil {
@@ -173,6 +186,9 @@ func readConfig(input io.Reader) (config, error) {
 		return empty, errConfig
 	}
 	if e := c.Events; e != nil && (c.WorldRole != "" || c.Group != nil || e.AppClient == c.ClientID || e.Scope == c.Scope) {
+		return empty, errConfig
+	}
+	if r := c.Reports; r != nil && (c.WorldRole != servingSnapshotWriter || r.ClientID == c.ClientID || r.Scope == c.Scope) {
 		return empty, errConfig
 	}
 

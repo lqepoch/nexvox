@@ -307,6 +307,11 @@ func runFormalSelfConnectionSDK(t *testing.T, ctx context.Context, entry string,
 
 func runFormalSDK(t *testing.T, ctx context.Context, entry, node string, ownedCA []byte, inputs map[string]string, expected string) {
 	t.Helper()
+	runFormalSDKWithBudget(t, ctx, entry, node, ownedCA, inputs, expected, 4*time.Second)
+}
+
+func runFormalSDKWithBudget(t *testing.T, ctx context.Context, entry, node string, ownedCA []byte, inputs map[string]string, expected string, budget time.Duration) {
+	t.Helper()
 	if !filepath.IsAbs(entry) || !filepath.IsAbs(node) {
 		t.Fatal("expected absolute owned Node and compiled SDK paths")
 	}
@@ -319,7 +324,7 @@ func runFormalSDK(t *testing.T, ctx context.Context, entry, node string, ownedCA
 	if err != nil {
 		t.Fatal(err)
 	}
-	bounded, cancel := context.WithTimeout(ctx, 4*time.Second)
+	bounded, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	cmd := exec.CommandContext(bounded, node, entry)
 	cmd.Dir, cmd.Env, cmd.Stdin = root, []string{"HOME=" + root, "NODE_EXTRA_CA_CERTS=" + trust}, bytes.NewReader(cfg)

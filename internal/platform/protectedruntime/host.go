@@ -34,6 +34,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 	"github.com/lqepoch/nexvox/internal/service/history"
+	"github.com/lqepoch/nexvox/internal/service/report"
 )
 
 const websocketPath = "/connection/websocket"
@@ -68,6 +69,7 @@ type Config struct {
 	WorldSend           *WorldSendConfig
 	WorldAudience       *WorldAudienceConfig
 	WorldBootstrap      *WorldBootstrapConfig
+	WorldReports        *WorldReportConfig
 	PrivateTest         *PrivateTestConfig
 	PrivateInbox        *PrivateInboxConfig
 	TimedEvents         *TimedEventsConfig
@@ -102,6 +104,16 @@ type WorldBootstrapConfig struct {
 	Timeout            time.Duration
 	SharedPositionSync bool
 	Replies            func(context.Context, identity.SessionReference, channel.WorldChannelKey, message.ID) (message.Envelope, error)
+}
+
+// WorldReportConfig mounts separate protected player and operator workflows for one owned World.
+// WorldReportConfig 为一个自有世界挂载分离的受保护玩家及审核流程。
+type WorldReportConfig struct {
+	AuthenticateOperator func(context.Context, string) (identity.Authenticated, error)
+	Submit               func(context.Context, identity.SessionReference, report.Command) (message.ID, error)
+	List                 func(context.Context, identity.Authenticated, string) (report.CasePage, error)
+	Evidence             func(context.Context, identity.Authenticated, message.ID) (message.Envelope, error)
+	Resolve              func(context.Context, identity.Authenticated, message.ID, uint64, report.Disposition, message.ID) (report.Case, error)
 }
 
 // PrivateTestConfig opts a directly owned IPv4 loopback test host into anchored private operations.
@@ -457,6 +469,17 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 			mux.Handle(httpapi.ProtectedWorldReplyContextPath, ownedRequest(contextHandler))
 		}
 	}
+	if cfg.WorldReports != nil {
+		reports, err := mountWorldReports(cfg.WorldReports, cfg.WorldAudience.Route, application, cfg.Diagnostics)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		mux.Handle(httpapi.WorldReportPath, ownedRequest(reports))
+		mux.Handle(httpapi.WorldReportControlPath+"/", ownedRequest(reports))
+		console := ownedRequest(httpapi.WorldReportConsole())
+		mux.Handle(httpapi.WorldReportControlPath+"/console", console)
+		mux.Handle(httpapi.WorldReportControlPath+"/console.js", console)
+	}
 	if g := cfg.GroupTest; g != nil {
 		ingress, err := httpapi.NewProtectedGroupTestHandler(g.Route, g.Timeout, rt.SendOwnedGroup)
 		if err != nil {
@@ -731,6 +754,10 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 }
 
 func validConfig(c Config) bool {
+	if r := c.WorldReports; r != nil && (c.WorldBootstrap == nil || c.WorldAudience == nil || c.DirectTLSName != "" ||
+		c.Write <= 3*time.Second || r.AuthenticateOperator == nil || r.Submit == nil || r.List == nil || r.Evidence == nil || r.Resolve == nil) {
+		return false
+	}
 	if b := c.WorldBootstrap; b != nil && (c.WorldAudience == nil || c.WorldAudience.Broker == nil ||
 		c.WorldAudience.DueRepair == nil || c.WorldSend == nil || c.GroupTest != nil || c.PrivateTest != nil || c.PrivateInbox != nil || c.TimedEvents != nil ||
 		b.Load == nil || b.Timeout <= 0 || b.Timeout > 5*time.Second || b.Timeout > c.Write ||
