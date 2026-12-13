@@ -167,6 +167,15 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 		outbox["send_grant_revision"] = revision
 	}
 
+	if protected != nil && protected.audience.revision != 0 {
+		msg["schema"], outbox["schema"], receipt["schema"] =
+			str(protectedAudienceMessageSchema), str(protectedAudienceOutboxSchema), str(protectedAudienceReceiptSchema)
+		revision := protectedUint(protected.audience.revision)
+		receipt["audience_revision"] = revision
+		msg["audience_revision"] = revision
+		outbox["audience_revision"] = revision
+	}
+
 	items := []types.TransactWriteItem{r.put(msg), r.put(outbox), r.put(receipt)}
 	if r.writeFence != nil {
 		// Version the SDK request, not its logical receipt key or intent.
@@ -195,6 +204,9 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 			marker, err := protectedWorldDueMarker(route, envelope.ID(), envelope.AcceptedAt(), protected.grant.revision)
 			if err != nil {
 				return Receipt{}, err
+			}
+			if protected.audience.revision != 0 {
+				marker["audience_revision"] = protectedUint(protected.audience.revision)
 			}
 			items = append(items, r.put(marker))
 			// Keep the provider token bound to the exact transaction shape across rollout.
@@ -256,12 +268,16 @@ func item(pk, sk, tenant, world, topic, id, accepted string) map[string]types.At
 }
 
 func replay(row map[string]types.AttributeValue, route channel.WorldChannelKey, pk, intent, body string) (Receipt, error) {
+	return replayWithSchema(row, route, pk, intent, body, schemaVersion)
+}
+
+func replayWithSchema(row map[string]types.AttributeValue, route channel.WorldChannelKey, pk, intent, body, schema string) (Receipt, error) {
 	id, idErr := message.ParseID(getString(row, "message_id"))
 	at, atErr := time.Parse(time.RFC3339Nano, getString(row, "accepted_at"))
 	storedIntent := getString(row, "intent")
 	bodyHash := getString(row, "body_hash")
 	if idErr != nil || atErr != nil || at.IsZero() || !validDigest(storedIntent) || !validDigest(bodyHash) ||
-		getString(row, "pk") != pk || getString(row, "sk") != receiptSK || getString(row, "schema") != schemaVersion ||
+		getString(row, "pk") != pk || getString(row, "sk") != receiptSK || getString(row, "schema") != schema ||
 		getString(row, "tenant") != route.Tenant().String() {
 		return Receipt{}, ErrCorrupt
 	}

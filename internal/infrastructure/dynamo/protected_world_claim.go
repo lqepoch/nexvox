@@ -99,7 +99,11 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 			":id": str(id.String()), ":at": str(string(accepted)), ":r": protectedUint(intent.Revision),
 		}
 	}
-	msgValues, outboxValues := facts(protectedWorldMessageSchema), facts(protectedWorldOutboxSchema)
+	messageSchema, outboxSchema := protectedWorldMessageSchema, protectedWorldOutboxSchema
+	if intent.AudienceRevision != 0 {
+		messageSchema, outboxSchema = protectedAudienceMessageSchema, protectedAudienceOutboxSchema
+	}
+	msgValues, outboxValues := facts(messageSchema), facts(outboxSchema)
 	msgNames["#body"], msgValues[":body"] = "body", str(intent.Envelope.Body())
 	msgNames["#actor"], msgValues[":actor"] = "account", str(intent.Sender.Account.String())
 	msgNames["#char"], msgValues[":char"] = "character", str(intent.Sender.Character.String())
@@ -114,7 +118,12 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 		outboxValues[":oldowner"], outboxValues[":oldnonce"], outboxValues[":olduntil"], outboxValues[":observed"] =
 			str(prior.owner), str(prior.nonce), protectedInt(prior.until.UnixNano()), protectedInt(observed.UnixNano())
 	}
-	const exact = "#s = :s AND #t = :t AND #w = :w AND #c = :c AND #id = :id AND #at = :at AND #r = :r"
+	exact := "#s = :s AND #t = :t AND #w = :w AND #c = :c AND #id = :id AND #at = :at AND #r = :r"
+	if intent.AudienceRevision != 0 {
+		msgNames["#audience"], outboxNames["#audience"] = "audience_revision", "audience_revision"
+		msgValues[":audience"], outboxValues[":audience"] = protectedUint(intent.AudienceRevision), protectedUint(intent.AudienceRevision)
+		exact += " AND #audience = :audience"
+	}
 	grant := protectedWorldSendGrant{route: route, revision: intent.Revision}
 	table := a.messages.table
 	key := func(pk, sk string) map[string]types.AttributeValue {
@@ -133,6 +142,9 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 			ConditionExpression:      aws.String(exact + " AND " + condition),
 			ExpressionAttributeNames: outboxNames, ExpressionAttributeValues: outboxValues,
 		}},
+	}
+	if intent.AudienceRevision != 0 {
+		items = append(items, (protectedWorldAudienceFence{route: route, revision: intent.AudienceRevision}).condition(a.authority))
 	}
 	if shard != nil {
 		items = append(items, shard.condition())
@@ -192,9 +204,15 @@ func (a *ProtectedWorldAppender) PublishClaim(ctx context.Context, claim *Protec
 	if err != nil {
 		return err
 	}
+	if i.AudienceRevision != 0 {
+		marker["audience_revision"] = protectedUint(i.AudienceRevision)
+	}
 	grant := protectedWorldSendGrant{route: i.Route, revision: i.Revision}
 	mark := a.claimStateChange(s, "claimed", "publishing")
 	items := []types.TransactWriteItem{grant.condition(a.authority), protectedClaimSenderCheck(a.authority, i, s.deadline), mark}
+	if i.AudienceRevision != 0 {
+		items = append(items, (protectedWorldAudienceFence{route: i.Route, revision: i.AudienceRevision}).condition(a.authority))
+	}
 	if s.shard != nil {
 		items = append(items, s.shard.condition())
 	}
@@ -219,7 +237,7 @@ func (a *ProtectedWorldAppender) claimStateChange(s *protectedClaimState, old, n
 	i := s.intent
 	_, key := protectedWorldAddresses(i.Route.Tenant(), i.Envelope.ID())
 	accepted, _ := i.Envelope.AcceptedAt().MarshalText()
-	return types.TransactWriteItem{Update: &types.Update{
+	update := &types.Update{
 		TableName: &a.messages.table, Key: map[string]types.AttributeValue{"pk": str(key), "sk": str(outboxSK)},
 		UpdateExpression:    aws.String("SET #state = :next"),
 		ConditionExpression: aws.String("#schema = :s AND #state = :old AND #owner = :owner AND #nonce = :nonce AND #r = :r AND #id = :id AND #t = :t AND #w = :w AND #c = :c AND #at = :at AND #until = :until"),
@@ -232,13 +250,20 @@ func (a *ProtectedWorldAppender) claimStateChange(s *protectedClaimState, old, n
 			":r": protectedUint(i.Revision), ":id": str(i.Envelope.ID().String()),
 			":t": str(i.Route.Tenant().String()), ":w": str(i.Route.World().String()), ":c": str(i.Route.Channel().String()), ":at": str(string(accepted)), ":until": protectedInt(s.deadline.UnixNano()),
 		},
-	}}
+	}
+	if i.AudienceRevision != 0 {
+		update.ExpressionAttributeValues[":s"] = str(protectedAudienceOutboxSchema)
+		update.ConditionExpression = aws.String(aws.ToString(update.ConditionExpression) + " AND #audience = :audience")
+		update.ExpressionAttributeNames["#audience"] = "audience_revision"
+		update.ExpressionAttributeValues[":audience"] = protectedUint(i.AudienceRevision)
+	}
+	return types.TransactWriteItem{Update: update}
 }
 
 // DispatchExact serves one trusted known-key owner invocation; it has no scan or implicit retry.
 // DispatchExact 处理一次可信所有者的已知键调用，不扫描或隐式重试。
 func (a *ProtectedWorldAppender) DispatchExact(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string, publish worldruntime.ProtectedPublication) error {
-	if publish == nil {
+	if publish == nil || a == nil || a.requireAudienceGrant {
 		return ErrInvalid
 	}
 	claim, err := a.ClaimOnce(ctx, route, id, owner)
@@ -251,7 +276,7 @@ func (a *ProtectedWorldAppender) DispatchExact(ctx context.Context, route channe
 // RecoverExact is an explicit owner invocation for a known expired, never-started reservation.
 // RecoverExact 是所有者对已知的过期且从未开始发布的预留发起的显式调用。
 func (a *ProtectedWorldAppender) RecoverExact(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string, publish worldruntime.ProtectedPublication) error {
-	if publish == nil {
+	if publish == nil || a == nil || a.requireAudienceGrant {
 		return ErrInvalid
 	}
 	claim, err := a.RecoverExpiredClaim(ctx, route, id, owner)
@@ -262,6 +287,11 @@ func (a *ProtectedWorldAppender) RecoverExact(ctx context.Context, route channel
 }
 
 func (a *ProtectedWorldAppender) publishOwned(ctx context.Context, claim *ProtectedWorldClaim, publish worldruntime.ProtectedPublication) error {
+	if a.requireAudienceGrant {
+		// The old publication callback cannot carry the immutable audience revision.
+		// 旧发布回调无法传递不可变的接收方版本。
+		return ErrInvalid
+	}
 	return a.PublishClaim(ctx, claim, func(ctx context.Context, accepted ProtectedWorldIntent) error {
 		return publish(ctx, accepted.Route, accepted.Envelope)
 	})

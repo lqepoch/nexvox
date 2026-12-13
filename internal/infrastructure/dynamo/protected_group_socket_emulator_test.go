@@ -236,7 +236,10 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 		},
 		publishWorld: func(id, body string) {
 			t.Helper()
-			if err := adapter.PublishProtectedAudience(ctx, control, worldEnvelope(id, body)); err != nil {
+			if err := adapter.PublishProtectedAudienceAtRevision(ctx, control, 2, worldEnvelope(id, "wrong audience revision")); err == nil {
+				t.Fatal("a pinned noncurrent audience reached the protected TLS broker")
+			}
+			if err := adapter.PublishProtectedAudienceAtRevision(ctx, control, 1, worldEnvelope(id, body)); err != nil {
 				t.Fatal("could not publish World marker through protected TLS broker", err)
 			}
 		},

@@ -269,6 +269,7 @@ func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout, 
 	}
 	if leasedReader {
 		verifyOwnedLeasedWorldRoutes(t, ctx, client, repo, authorityTable, renewedRef, route)
+		verifyAcceptedAudienceFence(t, ctx, client, repo, authorityTable, renewedProof, route)
 	}
 
 }
@@ -507,4 +508,74 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 		t.Fatal("due repair did not retain but reject the revoked candidate", err)
 	}
 	t.Log("Protected due repair denied a durably revoked route while retaining its candidate")
+}
+
+func verifyAcceptedAudienceFence(t *testing.T, ctx context.Context, client *dynamodb.Client, repo *Repository, authorityTable string,
+	proof identity.WorldSendSession, route channel.WorldChannelKey,
+) {
+	t.Helper()
+	live, err := NewProtectedWorldGrantOwner(authorityTable, route, WorldGrantSubscribe, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(revision uint64, enabled bool) {
+		t.Helper()
+		got, err := live.Set(ctx, revision, enabled)
+		if err != nil || got != revision+1 {
+			t.Fatal("could not advance the owned reception scope", err)
+		}
+	}
+	set(0, true)
+	writer, err := NewAudienceFencedProtectedWorldAppender(repo, authorityTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := NewRouteFencedProtectedWorldAppender(repo, authorityTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeMessage := func(id string) message.Envelope {
+		mid, _ := message.ParseID(id)
+		env, _ := message.NewEnvelope(mid, "owned audience fenced", time.Now())
+		return env
+	}
+	first := makeMessage("audience-bound-first")
+	if out, err := writer.Append(ctx, proof, route, "audience-first", first); err != nil || out.Envelope.ID() != first.ID() {
+		t.Fatal("could not capture the trusted reception revision at acceptance", err)
+	}
+	if loaded, err := writer.Pending(ctx, route, first.ID()); err != nil || loaded.AudienceRevision != 1 || loaded.Revision != 1 {
+		t.Fatal("guarded write did not bind both independent revisions", err)
+	}
+	if _, err := legacy.ClaimOnce(ctx, route, first.ID(), "old-writer"); !errors.Is(err, ErrNotClaimable) {
+		t.Fatal("old publisher could claim an audience-bound message", err)
+	}
+	if prior, err := writer.Append(ctx, proof, route, "audience-first", makeMessage("audience-same-retry")); err != nil ||
+		prior.Envelope.ID() != first.ID() {
+		t.Fatal("unchanged audience could not reconcile the original acceptance", err)
+	}
+	set(1, false)
+	set(2, true)
+	if _, err := writer.ClaimOnce(ctx, route, first.ID(), "new-audience"); !errors.Is(err, ErrNotClaimable) {
+		t.Fatal("old audience intent was claimable in the new revision", err)
+	}
+	if prior, err := writer.Append(ctx, proof, route, "audience-first", makeMessage("audience-replay")); !errors.Is(err, identity.ErrUnauthenticated) ||
+		prior.Envelope.ID().String() != "" {
+		t.Fatal("new audience recovered an earlier acceptance receipt", err)
+	}
+	second := makeMessage("audience-bound-second")
+	if _, err := writer.Append(ctx, proof, route, "audience-second", second); err != nil {
+		t.Fatal("could not write the same owned route at its new revision", err)
+	}
+	claim, err := writer.ClaimOnce(ctx, route, second.ID(), "audience-owner")
+	if err != nil {
+		t.Fatal("could not claim the current audience intent", err)
+	}
+	set(3, true)
+	if err := writer.PublishClaim(ctx, claim, func(context.Context, ProtectedWorldIntent) error {
+		t.Fatal("a claim from an old audience reached the publisher after the scope changed")
+		return nil
+	}); !errors.Is(err, ErrUnknown) {
+		t.Fatal("publication phase did not fail closed when the durable revision changed", err)
+	}
+	t.Log("Protected World acceptance pinned the viewer audience and blocked previous revisions at claim and publication")
 }

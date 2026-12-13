@@ -52,14 +52,23 @@ func protectedWorldDueLane(route channel.WorldChannelKey, id message.ID) uint8 {
 // settleProtectedWorldDue 仅在中间件确认事务中删除确切的辅助索引行。
 // 缺失索引不阻止旧意图完成，但也不构成修复覆盖证据。
 func settleProtectedWorldDue(table string, marker map[string]types.AttributeValue) types.TransactWriteItem {
-	return types.TransactWriteItem{Delete: &types.Delete{
+	exact := "#schema = :schema AND #id = :id AND #rev = :rev"
+	remove := &types.Delete{
 		TableName: &table, Key: map[string]types.AttributeValue{"pk": marker["pk"], "sk": marker["sk"]},
-		ConditionExpression: aws.String("attribute_not_exists(#pk) OR (#schema = :schema AND #id = :id AND #rev = :rev)"),
 		ExpressionAttributeNames: map[string]string{
 			"#pk": "pk", "#schema": "schema", "#id": "message_id", "#rev": "send_grant_revision",
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":schema": marker["schema"], ":id": marker["message_id"], ":rev": marker["send_grant_revision"],
 		},
-	}}
+	}
+	remove.ExpressionAttributeNames["#audience"] = "audience_revision"
+	if audience := marker["audience_revision"]; audience != nil {
+		exact += " AND #audience = :audience"
+		remove.ExpressionAttributeValues[":audience"] = audience
+	} else {
+		exact += " AND attribute_not_exists(#audience)"
+	}
+	remove.ConditionExpression = aws.String("attribute_not_exists(#pk) OR (" + exact + ")")
+	return types.TransactWriteItem{Delete: remove}
 }
