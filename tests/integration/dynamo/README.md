@@ -121,8 +121,11 @@ send route. The same runtime reads a protected World grant and the current
 account binding together in one DynamoDB transaction for each new WebSocket
 subscription. An absent or disabled grant denies even a valid Cognito-backed
 session; an explicitly enabled, positive-revision grant allows its exact
-tenant/world/channel. Provisioning is operator-owned, not exposed by this
-reader. The separate protected send fixture requires an independent grant on
+tenant/world/channel. An explicitly scoped operator writer advances the
+subscription or send grant in a conditional write. It cannot create an
+already-provisioned row, roll the revision back, or update a sibling route.
+The tests prove concurrent writes at the same revision yield one winner. No
+public administration endpoint or IAM role is provisioned. The separate protected send fixture requires an independent grant on
 the same exact route. Its positive revision participates in the acceptance
 transaction and the coherent receipt replay check. A grant changed before
 commit or before an uncertain replay is confirmed cannot disclose an old
