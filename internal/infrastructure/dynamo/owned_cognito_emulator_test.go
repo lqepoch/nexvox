@@ -97,6 +97,11 @@ func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
 
 func ownedEmulatorPoolUser(t *testing.T, emulator *localfixture.AWSEmulator, pool, clientID, user string) *emulatorAccessToken {
 	t.Helper()
+	return ownedEmulatorScopedUser(t, emulator, pool, clientID, user, testCognitoScope)
+}
+
+func ownedEmulatorScopedUser(t *testing.T, emulator *localfixture.AWSEmulator, pool, clientID, user, scope string) *emulatorAccessToken {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	sdk := emulator.SDK()
@@ -118,7 +123,7 @@ func ownedEmulatorPoolUser(t *testing.T, emulator *localfixture.AWSEmulator, poo
 	}
 	issuer := "https://cognito-idp." + sdk.Region + ".amazonaws.com/" + aws.ToString(poolID)
 	discovery := aws.ToString(sdk.BaseEndpoint) + "/" + aws.ToString(poolID) + "/.well-known/openid-configuration"
-	grants, err := exchangeFixturePKCE(ctx, emulator, discovery, issuer, clientID, user, pass)
+	grants, err := exchangeFixturePKCE(ctx, emulator, discovery, issuer, clientID, user, pass, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +133,7 @@ func ownedEmulatorPoolUser(t *testing.T, emulator *localfixture.AWSEmulator, poo
 	}
 	const keyAge = 2 * time.Minute
 	verifier, err := cognito.New(cognito.Config{
-		Issuer: issuer, ClientID: clientID, RequiredScopes: []string{testCognitoScope}, MaxKeyAge: keyAge,
+		Issuer: issuer, ClientID: clientID, RequiredScopes: []string{scope}, MaxKeyAge: keyAge,
 	})
 	now := time.Now()
 	if err != nil || verifier.ReplaceJWKS(keys, now) != nil {
@@ -142,7 +147,7 @@ func ownedEmulatorPoolUser(t *testing.T, emulator *localfixture.AWSEmulator, poo
 	if _, err := verifier.Verify(ctx, grants.ID, now); !errors.Is(err, cognito.ErrInvalidToken) {
 		t.Fatal("Cognito verifier accepted an ID token for application admission")
 	}
-	t.Log("Verified the unchanged AWS Emulator Cognito PKCE access token and required chat scope")
+	t.Log("Verified the unchanged AWS Emulator Cognito PKCE access token and required application scope")
 	return &emulatorAccessToken{verifier: verifier, token: token, identity: external, clientID: clientID, poolID: pool, emulator: emulator}
 }
 
@@ -151,7 +156,7 @@ type fixturePKCETokens struct {
 	ID     string `json:"id_token"`
 }
 
-func exchangeFixturePKCE(ctx context.Context, emulator *localfixture.AWSEmulator, discovery, issuer, clientID, user, password string) (fixturePKCETokens, error) {
+func exchangeFixturePKCE(ctx context.Context, emulator *localfixture.AWSEmulator, discovery, issuer, clientID, user, password, scope string) (fixturePKCETokens, error) {
 	var zero fixturePKCETokens
 	discoveryURL, err := url.Parse(discovery)
 	if err != nil {
@@ -183,7 +188,7 @@ func exchangeFixturePKCE(ctx context.Context, emulator *localfixture.AWSEmulator
 	challenge := sha256.Sum256([]byte(verifier))
 	authorize.RawQuery = url.Values{
 		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {testCognitoCallback},
-		"scope": {"openid " + testCognitoScope}, "state": {state}, "code_challenge_method": {"S256"},
+		"scope": {"openid " + scope}, "state": {state}, "code_challenge_method": {"S256"},
 		"code_challenge": {base64.RawURLEncoding.EncodeToString(challenge[:])},
 	}.Encode()
 	resp, err = emulator.CognitoHostedRequest(ctx, http.MethodGet, authorize, nil)

@@ -183,6 +183,320 @@
         }
       }
     },
+    "/v1/chat/world/reports": {
+      "post": {
+        "operationId": "SubmitWorldReport",
+        "summary": "Report one visible World message\n举报一条可见世界消息",
+        "description": "Required explicit player consent and protected app session. This route only exists on the owned report profile. The opaque receipt proves acceptance, not that a sanction was taken.\n需要明确玩家同意及受保护应用会话；仅自有举报配置挂载。回执仅证明接收，不表示处罚。",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "messageId",
+                  "reason",
+                  "consent"
+                ],
+                "properties": {
+                  "messageId": {
+                    "$ref": "#/components/schemas/MessageId"
+                  },
+                  "reason": {
+                    "$ref": "#/components/schemas/WorldReportReason"
+                  },
+                  "consent": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Current scoped result only.\n仅提供当前限域结果。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reportId"
+                  ],
+                  "properties": {
+                    "reportId": {
+                      "$ref": "#/components/schemas/OpaqueId"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/Exhausted"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/control/world/reports/list": {
+      "post": {
+        "operationId": "ListWorldReportCases",
+        "summary": "List a bounded operator case page\n查询一页有界审核案件",
+        "description": "Separate Cognito operator application, directory and current scoped grant; no player token or evidence content.\n需要独立 Cognito 审核应用、目录和当前限域授权；不接受玩家凭据，不返回证据内容。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                  "after": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "pattern": "^[A-Za-z0-9_-]*$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current scoped result only.\n仅提供当前限域结果。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "cases"
+                  ],
+                  "properties": {
+                    "cases": {
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": {
+                        "$ref": "#/components/schemas/WorldReportCase"
+                      }
+                    },
+                    "next": {
+                      "type": "string",
+                      "maxLength": 300,
+                      "pattern": "^[A-Za-z0-9_-]*$"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/Exhausted"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/control/world/reports/evidence": {
+      "post": {
+        "operationId": "ViewWorldReportEvidence",
+        "summary": "View one audited case-pinned original\n查看一条已审计的案件原消息",
+        "description": "Requires the operator evidence action. Each request that discloses a result commits its access audit first. No caller-selected original ID.\n需要审核员查证权限。每次披露先提交访问审计。不接受调用方选择原消息标识。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "caseId"
+                ],
+                "properties": {
+                  "caseId": {
+                    "$ref": "#/components/schemas/OpaqueId"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current scoped result only.\n仅提供当前限域结果。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "messageId",
+                    "body",
+                    "acceptedAt"
+                  ],
+                  "properties": {
+                    "messageId": {
+                      "$ref": "#/components/schemas/MessageId"
+                    },
+                    "body": {
+                      "type": "string"
+                    },
+                    "acceptedAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/Exhausted"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/control/world/reports/resolve": {
+      "post": {
+        "operationId": "ResolveWorldReportCase",
+        "summary": "Record an exact case disposition\n记录确切的案件结论",
+        "description": "Current operator resolve authority, expected revision, and idempotency are required. A disposition does not apply a game sanction.\n需要当前结案授权、预期版本和幂等键；结论不会触发游戏处罚。",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "caseId",
+                  "expectedRevision",
+                  "disposition"
+                ],
+                "properties": {
+                  "caseId": {
+                    "$ref": "#/components/schemas/OpaqueId"
+                  },
+                  "expectedRevision": {
+                    "type": "integer",
+                    "enum": [
+                      1,
+                      2
+                    ]
+                  },
+                  "disposition": {
+                    "$ref": "#/components/schemas/WorldReportDisposition"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current scoped result only.\n仅提供当前限域结果。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldReportCase"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/Exhausted"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/v1/chat/me/connections": {
       "get": {
         "operationId": "ListSelfConnections",
@@ -1311,6 +1625,92 @@
       "MessageId": {
         "$ref": "#/components/schemas/OpaqueId",
         "description": "Immutable within the channel scope, not a broker offset.\n在频道作用域内不可变，不是消息代理偏移量。"
+      },
+      "WorldReportReason": {
+        "type": "string",
+        "enum": [
+          "spam",
+          "harassment",
+          "threat",
+          "other"
+        ]
+      },
+      "WorldReportDisposition": {
+        "type": "string",
+        "enum": [
+          "insufficient_evidence",
+          "policy_violation"
+        ]
+      },
+      "WorldReportCase": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "caseId",
+          "reason",
+          "revision",
+          "openedAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "caseId": {
+            "$ref": "#/components/schemas/OpaqueId"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/WorldReportReason"
+          },
+          "revision": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ]
+          },
+          "openedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "disposition": {
+            "$ref": "#/components/schemas/WorldReportDisposition"
+          },
+          "resolvedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "if": {
+          "properties": {
+            "revision": {
+              "const": 2
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "disposition",
+            "resolvedAt"
+          ]
+        },
+        "else": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "disposition"
+                ]
+              },
+              {
+                "required": [
+                  "resolvedAt"
+                ]
+              }
+            ]
+          }
+        }
       },
       "SendMessageRequest": {
         "type": "object",

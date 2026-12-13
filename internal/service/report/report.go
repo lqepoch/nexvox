@@ -1,5 +1,5 @@
-// Package report defines a dormant, evidence-reference-only report operation.
-// report 包定义未挂载、仅使用证据引用的举报操作。
+// Package report defines scoped case operations using exact evidence references.
+// report 包定义使用确切证据引用的限域案件操作。
 package report
 
 import (
@@ -53,11 +53,12 @@ type Reference struct {
 	ID    message.ID
 }
 
-// Command contains the immutable reference and an exact retry key only.
-// Command 仅包含不可变引用及确切重试键。
+// Command contains an immutable reference, a finite reason, and an exact retry key.
+// Command 包含不可变引用、有限原因和确切重试键。
 type Command struct {
 	Target   Reference
 	RetryKey message.ID
+	Reason   Reason
 }
 
 // AuditIntent is an internal minimal event seed, not operator attribution or
@@ -75,6 +76,7 @@ type AuditIntent struct {
 type Prepared struct {
 	actor  Actor
 	target Reference
+	reason Reason
 	audit  AuditIntent
 	digest [32]byte
 }
@@ -86,6 +88,10 @@ func (p Prepared) Actor() Actor { return p.actor }
 // Target returns the exact reference requiring authoritative metadata visibility.
 // Target 返回需要权威元数据可见性校验的确切引用。
 func (p Prepared) Target() Reference { return p.target }
+
+// Reason returns the finite case category, never player-supplied free text.
+// Reason 返回有限案件类别，不返回玩家自由文本。
+func (p Prepared) Reason() Reason { return p.reason }
 
 // Audit returns an internal fixed-field audit seed carrying the required action.
 // Audit 返回包含必需操作的固定字段内部审计输入。
@@ -119,9 +125,9 @@ type Committer interface {
 	CommitAuthorizedReport(context.Context, Prepared) (CommitReceipt, error)
 }
 
-// Service delegates one dormant authorized transaction. It owns no persistence
+// Service delegates one authorized transaction. It owns no persistence
 // or retry loop. On ambiguous failure only exact caller retry can reconcile.
-// Service 委托一个未挂载的授权事务，不拥有存储或重试循环。不确定失败只能由调用方原样重试处理。
+// Service 委托一个授权事务，不拥有存储或重试循环。不确定失败只能由调用方原样重试处理。
 type Service struct {
 	commit Committer
 	key    [32]byte
@@ -148,7 +154,7 @@ func (s *Service) Apply(ctx context.Context, actor Actor, cmd Command) (message.
 		(cmd.Target.Route.Valid() && actor.Tenant != cmd.Target.Route.Tenant()) {
 		return message.ID{}, ErrNotFound
 	}
-	if !cmd.Target.Route.Valid() || cmd.Target.ID.String() == "" || cmd.RetryKey.String() == "" {
+	if !cmd.Target.Route.Valid() || cmd.Target.ID.String() == "" || cmd.RetryKey.String() == "" || !cmd.Reason.Valid() {
 		return message.ID{}, ErrInvalid
 	}
 	op, cancel := context.WithTimeout(ctx, s.budget)
@@ -186,9 +192,9 @@ func (s *Service) prepare(actor Actor, cmd Command) Prepared {
 	// 目标不参与主体及操作作用域下的回执查询键。
 	operation := s.mac("nexvox-report-operation-v1", actor.Tenant.String(), actor.Subject, cmd.RetryKey.String())
 	r := cmd.Target.Route
-	target := s.mac("nexvox-report-command-v1", string(operation[:]), r.Tenant().String(), r.World().String(), r.Channel().String(),
-		cmd.Target.ID.String())
-	return Prepared{actor: actor, target: cmd.Target, audit: AuditIntent{Version: 1, Action: Submit, Operation: operation}, digest: target}
+	target := s.mac("nexvox-report-command-v2", string(operation[:]), r.Tenant().String(), r.World().String(), r.Channel().String(),
+		cmd.Target.ID.String(), string(cmd.Reason))
+	return Prepared{actor: actor, target: cmd.Target, reason: cmd.Reason, audit: AuditIntent{Version: 1, Action: Submit, Operation: operation}, digest: target}
 }
 
 func (s *Service) mac(domain string, fields ...string) [32]byte {

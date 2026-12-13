@@ -161,6 +161,11 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		return err
 	}
 	defer releaseEvents()
+	reports, releaseReports, err := c.worldReports(owner, client, identityConfig, source, route, snapshotFrom)
+	if err != nil {
+		return err
+	}
+	defer releaseReports()
 
 	listener, err := (&net.ListenConfig{}).Listen(owner, "tcp4", bind.String())
 	if err != nil {
@@ -266,7 +271,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
 		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
 		PrivateTest: private.test, PrivateInbox: private.inbox, GroupTest: group, TimedEvents: events,
-		WorldAudience: audience, WorldSend: worldSend, WorldBootstrap: worldBootstrap,
+		WorldAudience: audience, WorldSend: worldSend, WorldBootstrap: worldBootstrap, WorldReports: reports,
 	})
 	if err != nil {
 		return errRuntime

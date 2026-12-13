@@ -104,7 +104,7 @@ func setup(t *testing.T) (*Service, *reportFixture, Actor, Command) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return svc, f, actor, Command{ref, mustID(t, "fixture-replay")}
+	return svc, f, actor, Command{Target: ref, RetryKey: mustID(t, "fixture-replay"), Reason: Spam}
 }
 func expect(t *testing.T, s *Service, a Actor, c Command, id string, want error) {
 	t.Helper()
@@ -125,6 +125,15 @@ func TestReportRequiresIndependentGrantAndCurrentVisibleEvidenceBeforeAnyReplay(
 	f.allowed[key] = true
 	expect(t, svc, actor, c, "report-1", nil)
 	expect(t, svc, actor, c, "report-1", nil)
+	changedReason := c
+	changedReason.Reason = Harassment
+	expect(t, svc, actor, changedReason, "", ErrConflict)
+	before := f.calls
+	changedReason.Reason = Reason("caller commentary")
+	expect(t, svc, actor, changedReason, "", ErrInvalid)
+	if f.calls != before {
+		t.Fatal("unbounded report reason reached the owning transaction")
+	}
 	for _, bad := range []Action{0, 255} {
 		malformed := svc.prepare(actor, c)
 		malformed.audit.Action = bad

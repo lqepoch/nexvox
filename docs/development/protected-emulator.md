@@ -145,3 +145,22 @@ field and do not mount the context operation. Native World data and
 bootstrap snapshots expose only a `reply: true` marker, not a quote or
 target identifier. See [ADR-0025](../adr/ADR-0025-protected-world-reply-context.md)
 and the signed integration lane. This setting does not enable production.
+
+## Optional World report review
+
+In the owned snapshot-writer only, add a `world_reports` object with
+`cases_table`, `operator_directory_table`, `operator_client_id`,
+`operator_scope`, `case_key` (a stable nonzero 32-byte base64url key),
+and integer `retention_seconds` (60–86400). Keep the two tables
+different from the existing player directory, authority and message tables.
+Provision the distinct human operator Cognito app/scope, directory binding
+and exact route operator permissions, plus the player's separate Submit
+and history permissions. Startup never provisions or changes these grants.
+Set TTL on the case table separately if needed, and do not rotate the key
+while existing retries must reconcile.
+
+The owned operator page is `/v1/control/world/reports/console`.
+Use the dedicated operator application access token from an owned login;
+the page holds it only in memory. Evidence is shown as text and accessed
+only after the server commits a view audit. A case disposition is recorded
+without mute, ban, or redaction. See [ADR-0026](../adr/ADR-0026-owned-world-report-review.md).

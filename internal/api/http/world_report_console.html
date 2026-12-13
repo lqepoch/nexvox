@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NexVox World report review</title>
+  <script defer src="/v1/control/world/reports/console.js"></script>
+</head>
+<body>
+<main>
+  <h1>World report review</h1>
+  <p>Owned local environment. Use a short-lived access token from the separate operator login. The token is held in this page only.</p>
+  <form id="connect">
+    <label for="credential">Operator access token</label>
+    <input id="credential" type="password" maxlength="16384" autocomplete="off" required>
+    <button type="submit">Open reviewer session</button>
+  </form>
+  <p id="status" role="status" aria-live="polite">Not connected.</p>
+  <section id="work" hidden>
+    <button id="disconnect" type="button">Clear reviewer session</button>
+    <h2>Cases</h2>
+    <button id="refresh" type="button">Refresh cases</button>
+    <button id="next" type="button" disabled>Next page</button>
+    <ol id="cases"></ol>
+    <section id="case" hidden>
+      <h3 id="selected">Selected case</h3>
+      <p id="state"></p>
+      <button id="evidence" type="button">View audited evidence</button>
+      <pre id="source" aria-label="Case evidence" hidden></pre>
+      <form id="decision">
+        <label for="choice">Disposition</label>
+        <select id="choice">
+          <option value="insufficient_evidence">Insufficient evidence</option>
+          <option value="policy_violation">Policy violation</option>
+        </select>
+        <button id="resolve" type="submit">Resolve case</button>
+      </form>
+      <p>Resolution records a decision only; it does not mute or ban a player.</p>
+    </section>
+  </section>
+</main>
+</body>
+</html>

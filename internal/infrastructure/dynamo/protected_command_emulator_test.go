@@ -83,6 +83,10 @@ func TestAWSEmulatorProtectedNativeWorldReply(t *testing.T) {
 	testOwnedNativeCommand(t, "reply")
 }
 
+func TestAWSEmulatorProtectedNativeWorldReportReview(t *testing.T) {
+	testOwnedNativeCommand(t, "report")
+}
+
 func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
 	position := mode == "position"
@@ -90,7 +94,8 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	status := mode == "event-status"
 	timed := mode == "events" || status
 	replyMode := mode == "reply"
-	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position || replyMode
+	reportMode := mode == "report"
+	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position || replyMode || reportMode
 	due := mode == "due" || snapshot
 	if runtime.GOOS == "windows" {
 		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
@@ -113,6 +118,9 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	}
 	if snapshot || inbox || timed {
 		budget = 35 * time.Second
+	}
+	if reportMode {
+		budget = 60 * time.Second
 	}
 	switch calibration {
 	case "":
@@ -241,6 +249,7 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	}
 	var machineToken string
 	var outsider *emulatorAccessToken
+	var reportFixture ownedReportFixture
 
 	if leased {
 		settings["world_role"] = "leased-writer-v1"
@@ -253,6 +262,10 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 				settings["world_reply_enabled"] = true
 				outsider = ownedEmulatorPoolUser(t, external.emulator, external.poolID, external.clientID, "formal-world-reply-peer")
 				seedTimedOutsider(t, ctx, client, authority, directory, actor, outsider)
+			}
+			if reportMode {
+				reportFixture = seedOwnedReportReview(t, ctx, client, authority, route, actor.Account, external)
+				settings["world_reports"] = reportFixture.config
 			}
 			if position {
 				settings["snapshot_position_sync"] = "owned-native-v1"
@@ -501,6 +514,8 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		if replyMode {
 			verifyFormalWorldReply(t, ctx, client, authority, route, outsider.token, token, id, oldDue, topic, address,
 				cert.Certificate[0], post, dialer, read)
+		} else if reportMode {
+			verifyFormalWorldReport(t, ctx, client, authority, route, token, external.token, id, post, reportFixture, httpClient, address, cert.Certificate[0])
 		} else if snapshot {
 			verifyFormalOwnedSnapshotBootstrap(t, ctx, client, authority, route, token, external.token, topic, id, oldDue, post, dialer, address, read)
 			if position {

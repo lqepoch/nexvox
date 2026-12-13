@@ -15,6 +15,39 @@ const credential = "synthetic.access.token";
 const accepted = {messageId: "message-1", milestones: ["DELIVERY_MILESTONE_ACCEPTED"]};
 const json = (data, status) => new Response(JSON.stringify(data), {status, headers: {"content-type": "application/json"}});
 
+test("World report actions keep player and operator credentials separate", async () => {
+  const openedAt = "2026-12-13T13:00:00Z", expiresAt = "2026-12-13T14:00:00Z";
+  const original = {messageId: "case-source", body: "record", acceptedAt: openedAt};
+  const row = {caseId: "case-one", reason: "spam", revision: 1, openedAt, expiresAt};
+  const calls = [];
+  const fetch = async (url, req) => {
+    const action = new URL(url).pathname, token = req.headers.get("Authorization");
+    calls.push({action, token, key: req.headers.get("Idempotency-Key"), body: JSON.parse(req.body)});
+    if (action === "/v1/chat/world/reports") return json({reportId: "case-one"}, 202);
+    if (action.endsWith("/list")) return json({cases: [row]}, 200);
+    if (action.endsWith("/evidence")) return json(original, 200);
+    return json({...row, disposition: "insufficient_evidence", resolvedAt: openedAt, revision: 2}, 200);
+  };
+  const rest = new NexVoxRestClient({origin: "https://127.0.0.1", bearerToken: () => "player-token",
+    operatorBearerToken: () => "reviewer-token", fetch});
+  assert.equal(await rest.submitWorldReport("case-source", "spam", true, "submit-1"), row.caseId);
+  assert.deepEqual(await rest.listWorldReports(), {cases: [row]});
+  assert.deepEqual(await rest.getWorldReportEvidence(row.caseId), original);
+  assert.equal((await rest.resolveWorldReport(row.caseId, 1, "insufficient_evidence", "decision-1")).revision, 2);
+  assert.deepEqual(calls.map((x) => [x.token, x.key]), [
+    ["Bearer player-token", "submit-1"], ["Bearer reviewer-token", null], ["Bearer reviewer-token", null],
+    ["Bearer reviewer-token", "decision-1"],
+  ]);
+  assert.deepEqual(calls[0].body, {messageId: "case-source", consent: true, reason: "spam"});
+  const playerOnly = new NexVoxRestClient({origin: "https://127.0.0.1", bearerToken: () => "player-token", fetch});
+  await assert.rejects(() => playerOnly.getWorldReportEvidence(row.caseId), TypeError);
+  await assert.rejects(() => rest.submitWorldReport("case-source", "spam", false, "submit-2"), TypeError);
+  assert.equal(calls.length, 4);
+  const leaked = new NexVoxRestClient({origin: "https://127.0.0.1", bearerToken: () => "player-token",
+    operatorBearerToken: () => "reviewer-token", fetch: async () => json({cases: [{...row, body: "unexpected evidence"}]}, 200)});
+  await assert.rejects(() => leaked.listWorldReports(), ProtocolError);
+});
+
 test("World replies submit the original exactly, but native data carries only a reply hint", async () => {
   const requests = [];
   const at = "2026-12-13T15:00:00.123456789Z";

@@ -34,7 +34,7 @@ func decodeProtectedWorldEnvelope(row map[string]types.AttributeValue, id messag
 	return message.NewReplyEnvelope(id, body, at, original)
 }
 
-type protectedWorldReplyFence struct {
+type protectedWorldEvidenceFence struct {
 	audience protectedWorldAudienceFence
 	original message.ID
 	accepted string
@@ -46,7 +46,7 @@ func protectedWorldMessageKey(tenant channel.TenantID, id message.ID) map[string
 	return map[string]types.AttributeValue{"pk": str(pk), "sk": str(messageSK)}
 }
 
-func protectedReplyOriginalGet(table string, route channel.WorldChannelKey, id message.ID) types.TransactGetItem {
+func protectedWorldEvidenceGet(table string, route channel.WorldChannelKey, id message.ID) types.TransactGetItem {
 	return types.TransactGetItem{Get: &types.Get{
 		TableName: &table, Key: protectedWorldMessageKey(route.Tenant(), id),
 		ProjectionExpression: aws.String("#pk,#sk,#s,#t,#w,#c,#id,#at,#a"),
@@ -57,10 +57,10 @@ func protectedReplyOriginalGet(table string, route channel.WorldChannelKey, id m
 	}}
 }
 
-func readProtectedReplyFence(audience protectedWorldAudienceFence, original message.ID, from, until time.Time,
+func readProtectedWorldEvidenceFence(audience protectedWorldAudienceFence, original message.ID, from, until time.Time,
 	history, target map[string]types.AttributeValue,
-) (protectedWorldReplyFence, bool) {
-	var empty protectedWorldReplyFence
+) (protectedWorldEvidenceFence, bool) {
+	var empty protectedWorldEvidenceFence
 	route := audience.route
 	if !route.Valid() || audience.revision == 0 || original == (message.ID{}) || from.IsZero() || !from.Before(until) {
 		return empty, false
@@ -78,12 +78,12 @@ func readProtectedReplyFence(audience protectedWorldAudienceFence, original mess
 	if err != nil || at.IsZero() || at.Before(from) || at.After(until) || stamp != at.UTC().Format(time.RFC3339Nano) {
 		return empty, false
 	}
-	return protectedWorldReplyFence{audience: audience, original: original, accepted: stamp, history: revision}, true
+	return protectedWorldEvidenceFence{audience: audience, original: original, accepted: stamp, history: revision}, true
 }
 
 // conditions orders reply acceptance against the exact history grant and original, not a stored quote.
 // conditions 使回复接收与确切历史授权及原消息有序，不依赖已存引文。
-func (f protectedWorldReplyFence) conditions(authority, messages string) []types.TransactWriteItem {
+func (f protectedWorldEvidenceFence) conditions(authority, messages string) []types.TransactWriteItem {
 	route := f.audience.route
 	historyNames := map[string]string{"#s": "schema", "#t": "tenant", "#w": "world", "#c": "channel", "#r": "revision", "#allow": "allow_history"}
 	targetNames := map[string]string{"#s": "schema", "#t": "tenant", "#w": "world", "#c": "channel", "#a": "audience_revision", "#at": "accepted_at", "#id": "message_id"}
@@ -135,7 +135,7 @@ func (a *ProtectedWorldAppender) ReadWorldReplyContext(ctx context.Context, ref 
 	}
 	ctx, stop = context.WithDeadline(ctx, until)
 	defer stop()
-	replyGet := protectedReplyOriginalGet(a.messages.table, route, reply)
+	replyGet := protectedWorldEvidenceGet(a.messages.table, route, reply)
 	replyGet.Get.ExpressionAttributeNames["#reply"] = protectedReplyAttribute
 	replyGet.Get.ProjectionExpression = aws.String(aws.ToString(replyGet.Get.ProjectionExpression) + ",#reply")
 	find, err := a.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: replyGet.Get.TableName, Key: replyGet.Get.Key,
@@ -145,14 +145,14 @@ func (a *ProtectedWorldAppender) ReadWorldReplyContext(ctx context.Context, ref 
 		return empty, history.ErrUnavailable
 	}
 	original, err := message.ParseID(getString(find.Item, protectedReplyAttribute))
-	if err != nil || original == reply || !protectedReplyMessageMatches(find.Item, route, reply) {
+	if err != nil || original == reply || !protectedWorldEvidenceMatches(find.Item, route, reply) {
 		return empty, history.ErrNotFound
 	}
 	get := func(key map[string]types.AttributeValue) types.TransactGetItem {
 		return types.TransactGetItem{Get: &types.Get{TableName: &a.authority, Key: key}}
 	}
 	session, binding, audienceKey := protectedSessionKey(digest), protectedBindingKey(tenant, account), protectedWorldSubscriptionKey(route)
-	targetGet := protectedReplyOriginalGet(a.messages.table, route, original)
+	targetGet := protectedWorldEvidenceGet(a.messages.table, route, original)
 	targetGet.Get.ExpressionAttributeNames["#body"] = "body"
 	targetGet.Get.ProjectionExpression = aws.String(aws.ToString(targetGet.Get.ProjectionExpression) + ",#body")
 	reads := []types.TransactGetItem{get(session), get(binding), get(audienceKey), get(protectedWorldHistoryGrantKey(route)), replyGet, targetGet}
@@ -175,8 +175,8 @@ func (a *ProtectedWorldAppender) ReadWorldReplyContext(ctx context.Context, ref 
 	if floor := now.Add(-time.Hour); from.Before(floor) {
 		from = floor
 	}
-	related, relatedOK := readProtectedReplyFence(fence, reply, from, now, frame[3].Item, frame[4].Item)
-	target, targetOK := readProtectedReplyFence(fence, original, from, now, frame[3].Item, frame[5].Item)
+	related, relatedOK := readProtectedWorldEvidenceFence(fence, reply, from, now, frame[3].Item, frame[4].Item)
+	target, targetOK := readProtectedWorldEvidenceFence(fence, original, from, now, frame[3].Item, frame[5].Item)
 	body, bodyOK := frame[5].Item["body"].(*types.AttributeValueMemberS)
 	accepted, timestampErr := time.Parse(time.RFC3339Nano, target.accepted)
 	replied, repliedErr := time.Parse(time.RFC3339Nano, related.accepted)
@@ -188,7 +188,7 @@ func (a *ProtectedWorldAppender) ReadWorldReplyContext(ctx context.Context, ref 
 	return message.NewEnvelope(original, body.Value, accepted)
 }
 
-func protectedReplyMessageMatches(row map[string]types.AttributeValue, route channel.WorldChannelKey, id message.ID) bool {
+func protectedWorldEvidenceMatches(row map[string]types.AttributeValue, route channel.WorldChannelKey, id message.ID) bool {
 	return protectedExactKey(row, protectedWorldMessageKey(route.Tenant(), id)) &&
 		getString(row, "schema") == protectedAudienceMessageSchema &&
 		getString(row, "tenant") == route.Tenant().String() && getString(row, "world") == route.World().String() &&

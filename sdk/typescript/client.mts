@@ -50,6 +50,27 @@ export interface ClientOptions {
   readonly bearerToken: (signal?: AbortSignal) => string | Promise<string>;
   readonly fetch?: typeof globalThis.fetch;
   readonly privateBearerToken?: (signal?: AbortSignal) => string | Promise<string>;
+  readonly operatorBearerToken?: (signal?: AbortSignal) => string | Promise<string>;
+}
+
+export type ReportReason = "spam" | "harassment" | "threat" | "other";
+export type ReportDisposition = "insufficient_evidence" | "policy_violation";
+
+/** Body-free metadata available only from the operator queue or decision.
+ * 仅限审核队列或处置返回的不含正文元数据。 */
+export interface WorldReportCase {
+  readonly caseId: string;
+  readonly reason: ReportReason;
+  readonly revision: 1 | 2;
+  readonly openedAt: string;
+  readonly expiresAt: string;
+  readonly disposition?: ReportDisposition;
+  readonly resolvedAt?: string;
+}
+
+export interface WorldReportPage {
+  readonly cases: readonly WorldReportCase[];
+  readonly next?: string;
 }
 
 /** Per-call controls for reading a history page.
@@ -287,10 +308,39 @@ function history(value: unknown): HistoryPage {
 }
 
 function messageFields(id: unknown, body: unknown, time: unknown): HistoryMessage {
-  if (!isID(id) || typeof body !== "string" || typeof time !== "string" ||
-      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(time) ||
-      /[\r\n]/.test(time) || !Number.isFinite(Date.parse(time))) throw new ProtocolError();
+  if (!isID(id) || typeof body !== "string" || !isISOUTC(time)) throw new ProtocolError();
   return {messageId: id, body, acceptedAt: time};
+}
+
+function isISOUTC(time: unknown): time is string {
+  return typeof time === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(time) &&
+    !/[\r\n]/.test(time) && Number.isFinite(Date.parse(time));
+}
+
+function isReportReason(value: unknown): value is ReportReason {
+  return value === "spam" || value === "harassment" || value === "threat" || value === "other";
+}
+
+function isReportDisposition(value: unknown): value is ReportDisposition {
+  return value === "insufficient_evidence" || value === "policy_violation";
+}
+
+function reportCursor(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 300 && !/[^A-Za-z0-9_-]/.test(value);
+}
+
+function worldReportCase(value: unknown): WorldReportCase {
+  if (!isObject(value) || !exactShape(value, ["caseId", "reason", "revision", "openedAt", "expiresAt"], ["disposition", "resolvedAt"]) ||
+      !isID(value.caseId) || !isReportReason(value.reason) || !isISOUTC(value.openedAt) || !isISOUTC(value.expiresAt) ||
+      Date.parse(value.expiresAt) <= Date.parse(value.openedAt) || (value.revision !== 1 && value.revision !== 2)) throw new ProtocolError();
+  const base: WorldReportCase = {caseId: value.caseId, reason: value.reason, revision: value.revision, openedAt: value.openedAt, expiresAt: value.expiresAt};
+  if (value.revision === 1) {
+    if (Object.hasOwn(value, "disposition") || Object.hasOwn(value, "resolvedAt")) throw new ProtocolError();
+    return base;
+  }
+  if (!isReportDisposition(value.disposition) || !isISOUTC(value.resolvedAt) ||
+      Date.parse(value.resolvedAt) < Date.parse(value.openedAt) || Date.parse(value.resolvedAt) >= Date.parse(value.expiresAt)) throw new ProtocolError();
+  return {...base, disposition: value.disposition, resolvedAt: value.resolvedAt};
 }
 
 function historyMessage(value: unknown): HistoryMessage {
@@ -411,12 +461,14 @@ export class NexVoxRestClient {
   readonly #origin: string;
   readonly #token: ClientOptions["bearerToken"];
   readonly #privateToken: ClientOptions["privateBearerToken"];
+  readonly #operatorToken: ClientOptions["operatorBearerToken"];
   readonly #fetch: typeof globalThis.fetch;
 
   constructor(options: ClientOptions) {
     this.#origin = originURL(options.origin);
     this.#token = options.bearerToken;
     this.#privateToken = options.privateBearerToken;
+    this.#operatorToken = options.operatorBearerToken;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -455,6 +507,57 @@ export class NexVoxRestClient {
     const original = historyMessage(value);
     if (original.messageId === replyId) throw new ProtocolError();
     return original;
+  }
+
+  /** Submit one visible message only after the player consents to scoped review.
+   * 仅在玩家同意限域审核后，提交一条可见消息。 */
+  async submitWorldReport(messageId: string, reason: ReportReason, consent: true, key: string, signal?: AbortSignal): Promise<string> {
+    if (!isID(messageId) || !isReportReason(reason) || consent !== true || !isID(key)) throw new TypeError("Invalid World report.");
+    const value = await this.#request(this.#origin + "/v1/chat/world/reports", {
+      method: "POST", headers: {"Content-Type": "application/json", "Idempotency-Key": key}, body: JSON.stringify({messageId, reason, consent}),
+    }, 202, 512, signal);
+    if (!isObject(value) || !exactShape(value, ["reportId"]) || !isID(value.reportId)) throw new ProtocolError();
+    return value.reportId;
+  }
+
+  /** Read one operator-scoped case page. It never includes source evidence.
+   * 读取一页审核员限域案件，不包含原始证据。 */
+  async listWorldReports(after = "", signal?: AbortSignal): Promise<WorldReportPage> {
+    if (!reportCursor(after)) throw new TypeError("Invalid case continuation.");
+    const value = await this.#postReportOperator("/list", {after}, undefined, signal);
+    if (!isObject(value) || !exactShape(value, ["cases"], ["next"]) || !Array.isArray(value.cases) || value.cases.length > 8 ||
+        (Object.hasOwn(value, "next") && (!reportCursor(value.next) || !value.next || value.next === after))) throw new ProtocolError();
+    const cases = value.cases.map(worldReportCase);
+    if (new Set(cases.map((item) => item.caseId)).size !== cases.length) throw new ProtocolError();
+    return typeof value.next === "string" ? {cases, next: value.next} : {cases};
+  }
+
+  /** Open one original only after server-side evidence access is audited.
+   * 仅在服务端提交证据访问审计后打开一条原消息。 */
+  async getWorldReportEvidence(caseId: string, signal?: AbortSignal): Promise<HistoryMessage> {
+    if (!isID(caseId)) throw new TypeError("Invalid case ID.");
+    return historyMessage(await this.#postReportOperator("/evidence", {caseId}, undefined, signal));
+  }
+
+  /** Record one case decision, not an applied restriction. Retry only unchanged input.
+   * 记录一项案件结论，不代表已处罚。重试时须保持原输入。 */
+  async resolveWorldReport(caseId: string, expectedRevision: number, disposition: ReportDisposition,
+      key: string, signal?: AbortSignal): Promise<WorldReportCase> {
+    if (!isID(caseId) || !isID(key) || (expectedRevision !== 1 && expectedRevision !== 2) || !isReportDisposition(disposition)) {
+      throw new TypeError("Invalid case decision.");
+    }
+    const value = worldReportCase(await this.#postReportOperator("/resolve", {caseId, expectedRevision, disposition}, key, signal));
+    if (value.caseId !== caseId || value.revision !== 2 || value.disposition !== disposition) throw new ProtocolError();
+    return value;
+  }
+
+  #postReportOperator(path: string, body: object, key?: string, signal?: AbortSignal): Promise<unknown> {
+    if (!this.#operatorToken) throw new TypeError("A separate operator token callback is required.");
+    const headers = new Headers({"Content-Type": "application/json"});
+    if (key) headers.set("Idempotency-Key", key);
+    return this.#request(this.#origin + "/v1/control/world/reports" + path, {
+      method: "POST", headers, body: JSON.stringify(body),
+    }, 200, maxFailureBytes, signal, this.#operatorToken);
   }
 
   /** Fetch one page. This method does not follow cursors automatically.

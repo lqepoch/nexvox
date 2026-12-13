@@ -25,3 +25,4 @@
 - [Proposed: timed event channels with authoritative cutoff](ADR-0023-timed-event-channels.md)
 - [Proposed: bounded event roster activity and connection observations](ADR-0024-event-roster-status.md)
 - [Protected World replies with separately authorized original context](ADR-0025-protected-world-reply-context.md)
+- [Scoped World reporting, audited evidence and disposition](ADR-0026-owned-world-report-review.md)

@@ -74,7 +74,7 @@ func TestOperationBoundary(t *testing.T) {
 	verifyRefs(t, doc, doc)
 	paths := at(t, doc, "paths")
 	p := at(t, paths, route)
-	if len(paths) != 17 || len(p) != 3 {
+	if len(paths) != 21 || len(p) != 3 {
 		t.Fatal("unexpected path or operation")
 	}
 	if !reflect.DeepEqual(doc["security"], []any{object{"BearerAuth": []any{}}}) ||
@@ -321,5 +321,27 @@ func TestEventRosterStatusExposesOnlyBoundedPlayerObservations(t *testing.T) {
 	if !reflect.DeepEqual(at(t, status, "connection")["enum"], []any{"connected", "not_observed", "unknown"}) ||
 		!reflect.DeepEqual(at(t, status, "activity")["enum"], []any{"recent", "not_observed", "unknown"}) {
 		t.Fatal("observation states must not interpret missing coverage as offline")
+	}
+}
+
+func TestWorldReportSeparatesConsentEvidenceAndOperatorDecision(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	p := at(t, doc, "paths")
+	req := func(path string) object {
+		return at(t, p, path, "post", "requestBody", "content", "application/json", "schema")
+	}
+	submit := req("/v1/chat/world/reports")
+	if at(t, submit, "properties", "consent")["const"] != true ||
+		!reflect.DeepEqual(list(t, submit, "required"), []any{"messageId", "reason", "consent"}) ||
+		submit["additionalProperties"] != false {
+		t.Fatal("report must require consent and a finite exact target")
+	}
+	evidence := req("/v1/control/world/reports/evidence")
+	if !reflect.DeepEqual(list(t, evidence, "required"), []any{"caseId"}) || len(at(t, evidence, "properties")) != 1 {
+		t.Fatal("evidence must be anchored by a case, not a caller-selected original")
+	}
+	caseFields := at(t, doc, "components", "schemas", "WorldReportCase", "properties")
+	if len(caseFields) != 7 || caseFields["body"] != nil || caseFields["operator"] != nil || caseFields["target"] != nil {
+		t.Fatal("case metadata must not carry an evidence body, author or subject")
 	}
 }
