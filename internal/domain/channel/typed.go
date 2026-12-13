@@ -119,3 +119,14 @@ func NewChannelDefinition(key RoutingKey, revision uint64, state ChannelLifecycl
 func (d ChannelDefinition) Key() RoutingKey             { return d.key }
 func (d ChannelDefinition) Revision() uint64            { return d.revision }
 func (d ChannelDefinition) Lifecycle() ChannelLifecycle { return d.lifecycle }
+
+// GroupMembershipVersion identifies the exact definition and membership observed together.
+// GroupMembershipVersion 标识一同观测到的确切频道定义和成员版本。
+type GroupMembershipVersion struct {
+	Definition uint64
+	Member     uint64
+}
+
+// Valid rejects missing or uninitialized versions.
+// Valid 拒绝缺失或尚未初始化的版本。
+func (v GroupMembershipVersion) Valid() bool { return v.Definition != 0 && v.Member != 0 }

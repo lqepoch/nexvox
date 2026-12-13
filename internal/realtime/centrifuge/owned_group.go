@@ -20,7 +20,7 @@ const ownedGroupMaxActors = 16
 type OwnedGroup struct {
 	route        channel.RoutingKey
 	topic        string
-	authorize    func(context.Context, identity.ProtectedActor, channel.RoutingKey) error
+	observe      func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
 	lease        time.Duration
 	mu           sync.RWMutex
 	removed      map[identity.UserID]struct{}
@@ -34,7 +34,7 @@ type OwnedGroup struct {
 
 // NewOwnedGroup constructs a short-lived, non-renewing one-route fixture.
 // NewOwnedGroup 构建一个短时、不自动续租的单频道测试实例。
-func NewOwnedGroup(route channel.RoutingKey, authorize func(context.Context, identity.ProtectedActor, channel.RoutingKey) error, lease time.Duration) (*OwnedGroup, error) {
+func NewOwnedGroup(route channel.RoutingKey, observe func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error), lease time.Duration) (*OwnedGroup, error) {
 	switch route.Kind() {
 	case channel.KindGuild, channel.KindAlliance, channel.KindParty, channel.KindRaid:
 	default:
@@ -42,10 +42,10 @@ func NewOwnedGroup(route channel.RoutingKey, authorize func(context.Context, ide
 	}
 	wire, err := encodeTypedRoute(route)
 	topic := "owned-group:" + wire
-	if err != nil || len(topic) > maxChannelSize || authorize == nil || lease <= 0 || lease > 5*time.Second {
+	if err != nil || len(topic) > maxChannelSize || observe == nil || lease <= 0 || lease > 5*time.Second {
 		return nil, errors.New("centrifuge: invalid owned group")
 	}
-	return &OwnedGroup{route: route, topic: topic, authorize: authorize, lease: lease, removed: make(map[identity.UserID]struct{}), watched: make(map[identity.UserID]ownedGroupProof)}, nil
+	return &OwnedGroup{route: route, topic: topic, observe: observe, lease: lease, removed: make(map[identity.UserID]struct{}), watched: make(map[identity.UserID]ownedGroupProof)}, nil
 }
 
 // Topic returns the isolated test topic, not a capability.
@@ -79,8 +79,8 @@ func (g *OwnedGroup) fenceLocked(account identity.UserID) bool {
 	return true
 }
 
-// ObservedRemovals counts exact durable rechecks that closed an owned actor's gate.
-// ObservedRemovals 统计确切持久权威复核后关闭的自有主体栅栏。
+// ObservedRemovals counts exact rechecks that found denial or replacement of a tracked grant.
+// ObservedRemovals 统计确切复核后确认原授权被拒绝或替换的次数。
 func (g *OwnedGroup) ObservedRemovals() uint64 {
 	if g == nil {
 		return 0
@@ -98,8 +98,9 @@ func (g *OwnedGroup) FencedWrites() uint64 {
 }
 
 type ownedGroupProof struct {
-	actor identity.ProtectedActor
-	until time.Time
+	actor   identity.ProtectedActor
+	version channel.GroupMembershipVersion
+	until   time.Time
 }
 
 func (g *OwnedGroup) allows(proof *ownedGroupProof, now time.Time) bool {
@@ -120,11 +121,11 @@ func (g *OwnedGroup) deliver(proof *ownedGroupProof, now time.Time) bool {
 	defer g.mu.RUnlock()
 	current, ok := g.watched[proof.actor.Account]
 	_, removed := g.removed[proof.actor.Account]
-	return !g.stopped && !removed && ok && current.actor == proof.actor
+	return !g.stopped && !removed && ok && current.actor == proof.actor && current.version == proof.version
 }
 
 func (g *OwnedGroup) watch(owner context.Context, proof *ownedGroupProof) bool {
-	if g == nil || owner == nil || owner.Err() != nil || proof == nil {
+	if g == nil || owner == nil || owner.Err() != nil || proof == nil || !proof.version.Valid() {
 		return false
 	}
 	g.mu.Lock()
@@ -142,8 +143,14 @@ func (g *OwnedGroup) watch(owner context.Context, proof *ownedGroupProof) bool {
 	if !ok && len(g.watched) >= ownedGroupMaxActors {
 		return false
 	}
-	if ok && current.actor == proof.actor && current.until.After(proof.until) {
-		return true
+	if ok && current.actor == proof.actor {
+		if current.version != proof.version {
+			g.fenceLocked(proof.actor.Account)
+			return false
+		}
+		if current.until.After(proof.until) {
+			return true
+		}
 	}
 	g.watched[proof.actor.Account] = *proof
 	if g.watchDone == nil {
@@ -184,15 +191,16 @@ func (g *OwnedGroup) checkWatched(ctx context.Context, now time.Time) {
 			return
 		}
 		call, stop := context.WithTimeout(ctx, 200*time.Millisecond)
-		err := g.authorize(call, tracked.actor, g.route)
+		version, err := g.observe(call, tracked.actor, g.route)
 		current := call.Err() == nil && ctx.Err() == nil
 		stop()
-		if !current || !errors.Is(err, identity.ErrUnauthenticated) {
+		denied := errors.Is(err, identity.ErrUnauthenticated) || err == nil && version != tracked.version
+		if !current || !denied {
 			continue
 		}
 		g.mu.Lock()
 		live, present := g.watched[tracked.actor.Account]
-		if present && live.actor == tracked.actor && time.Now().Before(live.until) && g.fenceLocked(tracked.actor.Account) {
+		if present && live.actor == tracked.actor && live.version == tracked.version && time.Now().Before(live.until) && g.fenceLocked(tracked.actor.Account) {
 			g.observed.Add(1)
 		}
 		g.mu.Unlock()
@@ -237,10 +245,14 @@ func (g *OwnedGroup) admit(ctx, owner context.Context, ref identity.SessionRefer
 	if active.ExpiresAt.Before(proof.until) {
 		proof.until = active.ExpiresAt
 	}
-	if !g.allows(proof, time.Now()) || g.authorize(ctx, active.Actor, g.route) != nil ||
-		owner.Err() != nil || ctx.Err() != nil || !g.allows(proof, time.Now()) {
+	if !g.allows(proof, time.Now()) {
 		return nil, upstream.ErrorPermissionDenied
 	}
+	version, err := g.observe(ctx, active.Actor, g.route)
+	if err != nil || !version.Valid() || owner.Err() != nil || ctx.Err() != nil || !g.allows(proof, time.Now()) {
+		return nil, upstream.ErrorPermissionDenied
+	}
+	proof.version = version
 	return proof, nil
 }
 

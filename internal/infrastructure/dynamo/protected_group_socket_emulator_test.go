@@ -84,7 +84,7 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 		}
 		authorize = worldAuthority.Authorize
 	}
-	group, err := realtime.NewOwnedGroup(route, provider.Authorize, 5*time.Second)
+	group, err := realtime.NewOwnedGroup(route, provider.Observe, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 			t.Fatal(err)
 		}
 		mismatched := owned
-		mismatched.OwnedGroup, err = realtime.NewOwnedGroup(foreign, provider.Authorize, 5*time.Second)
+		mismatched.OwnedGroup, err = realtime.NewOwnedGroup(foreign, provider.Observe, 5*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -13,14 +13,17 @@ import (
 
 func TestOwnedGroupRemovalIsMonotonicAndBounded(t *testing.T) {
 	route, _ := channel.ParseWorldRoutingKey(channel.KindGuild, "owned-tenant", "world", "group")
-	authorize := func(context.Context, identity.ProtectedActor, channel.RoutingKey) error { return nil }
-	if _, err := NewOwnedGroup(route, authorize, 6*time.Second); err == nil {
+	version := channel.GroupMembershipVersion{Definition: 1, Member: 2}
+	observe := func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error) {
+		return version, nil
+	}
+	if _, err := NewOwnedGroup(route, observe, 6*time.Second); err == nil {
 		t.Fatal("unbounded owned group lease accepted")
 	}
 	if _, err := NewOwnedGroup(route, nil, time.Second); err == nil {
 		t.Fatal("implicit group authorization accepted")
 	}
-	group, err := NewOwnedGroup(route, authorize, time.Second)
+	group, err := NewOwnedGroup(route, observe, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,8 +33,8 @@ func TestOwnedGroupRemovalIsMonotonicAndBounded(t *testing.T) {
 	}
 	now := time.Now()
 	own, other := actor("one"), actor("other")
-	proof := &ownedGroupProof{actor: own, until: now.Add(time.Second)}
-	control := &ownedGroupProof{actor: other, until: now.Add(time.Second)}
+	proof := &ownedGroupProof{actor: own, version: version, until: now.Add(time.Second)}
+	control := &ownedGroupProof{actor: other, version: version, until: now.Add(time.Second)}
 	foreign := own
 	foreign.Tenant, _ = channel.ParseTenantID("other-tenant")
 	if group.allows(nil, now) || !group.allows(proof, now) || group.allows(proof, proof.until) || group.fenceRemoval(foreign) {
@@ -57,31 +60,32 @@ func TestOwnedGroupRecheckIgnoresReplacedActorAndNeverRenews(t *testing.T) {
 	oldAnswer := make(chan struct{})
 	release := make(chan struct{})
 	var unavailable atomic.Bool
-	group, err := NewOwnedGroup(route, func(ctx context.Context, got identity.ProtectedActor, _ channel.RoutingKey) error {
+	version := channel.GroupMembershipVersion{Definition: 2, Member: 4}
+	group, err := NewOwnedGroup(route, func(ctx context.Context, got identity.ProtectedActor, _ channel.RoutingKey) (channel.GroupMembershipVersion, error) {
 		if got.Generation == 1 {
 			close(oldAnswer)
 			select {
 			case <-release:
-				return identity.ErrUnauthenticated
+				return channel.GroupMembershipVersion{}, identity.ErrUnauthenticated
 			case <-ctx.Done():
-				return ctx.Err()
+				return channel.GroupMembershipVersion{}, ctx.Err()
 			}
 		}
 		if unavailable.Load() {
-			return identity.ErrUnavailable
+			return channel.GroupMembershipVersion{}, identity.ErrUnavailable
 		}
-		return nil
+		return version, nil
 	}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	group.watched[account] = ownedGroupProof{actor: actor, until: now.Add(time.Second)}
+	group.watched[account] = ownedGroupProof{actor: actor, version: version, until: now.Add(time.Second)}
 	done := make(chan struct{})
 	go func() { group.checkWatched(t.Context(), now); close(done) }()
 	<-oldAnswer
 	actor.Generation++
-	newProof := ownedGroupProof{actor: actor, until: now.Add(time.Second)}
+	newProof := ownedGroupProof{actor: actor, version: version, until: now.Add(time.Second)}
 	group.mu.Lock()
 	group.watched[account] = newProof
 	group.mu.Unlock()
@@ -96,5 +100,33 @@ func TestOwnedGroupRecheckIgnoresReplacedActorAndNeverRenews(t *testing.T) {
 	group.checkWatched(t.Context(), now)
 	if group.ObservedRemovals() != 0 || group.deliver(&newProof, newProof.until) || group.watched[account].until != newProof.until {
 		t.Fatal("an authority outage or successful recheck extended a proof")
+	}
+}
+
+func TestOwnedGroupFencesOnDifferentPositiveMembershipVersion(t *testing.T) {
+	route, _ := channel.ParseWorldRoutingKey(channel.KindGuild, "owned-tenant", "world", "group")
+	account, _ := identity.ParseUserID("current")
+	actor := identity.ProtectedActor{Tenant: route.Scope().Tenant(), World: route.Scope().World(), Account: account}
+	old := channel.GroupMembershipVersion{Definition: 2, Member: 4}
+	latest := channel.GroupMembershipVersion{Definition: 3, Member: 6}
+	g, err := NewOwnedGroup(route, func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error) {
+		return latest, nil
+	}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	p := ownedGroupProof{actor: actor, version: old, until: now.Add(time.Second)}
+	g.watched[account] = p
+	if !g.deliver(&p, now) {
+		t.Fatal("expected exact initial member")
+	}
+	g.checkWatched(t.Context(), now)
+	if g.deliver(&p, time.Now()) || g.ObservedRemovals() != 1 {
+		t.Fatal("a new positive membership retained the stale original subscription")
+	}
+	p.version = latest
+	if g.watch(t.Context(), &p) {
+		t.Fatal("the non-renewing fixture reopened an observed fence")
 	}
 }

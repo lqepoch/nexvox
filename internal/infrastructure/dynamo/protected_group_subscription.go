@@ -72,18 +72,26 @@ func groupFlag(row map[string]types.AttributeValue, name string) (bool, bool) {
 // Authorize permits only fresh group subscription; it gives no delivery or publication permission.
 // Authorize 只允许新的群组订阅，不提供投递或发布权限。
 func (g *ProtectedGroupSubscription) Authorize(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) error {
+	_, err := g.Observe(ctx, actor, route)
+	return err
+}
+
+// Observe returns the version of one coherent positive membership, never a wire grant.
+// Observe 返回一次一致且有效的成员版本，不颁发线上授权凭证。
+func (g *ProtectedGroupSubscription) Observe(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) (channel.GroupMembershipVersion, error) {
+	var zero channel.GroupMembershipVersion
 	if g == nil || ctx == nil {
-		return identity.ErrUnavailable
+		return zero, identity.ErrUnavailable
 	}
 	scope := route.Scope()
 	if !protectedActorValid(actor) || !route.Valid() || !groupAdmissionKind(route.Kind()) || scope.Tenant() != actor.Tenant || scope.World() != actor.World {
-		return identity.ErrUnauthenticated
+		return zero, identity.ErrUnauthenticated
 	}
 	ctx, stop := context.WithTimeout(ctx, requestBudget)
 	defer stop()
 	until, _ := ctx.Deadline()
 	if ctx.Err() != nil || !time.Now().Before(until) {
-		return identity.ErrUnavailable
+		return zero, identity.ErrUnavailable
 	}
 	keys := [3]map[string]types.AttributeValue{
 		protectedBindingKey(actor.Tenant, actor.Account), protectedGroupDefinitionKey(route), protectedGroupMemberKey(route, actor.Account),
@@ -95,42 +103,43 @@ func (g *ProtectedGroupSubscription) Authorize(ctx context.Context, actor identi
 	out, err := g.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: items}, singleAttempt)
 	now := time.Now()
 	if err != nil || out == nil || len(out.Responses) != len(keys) || ctx.Err() != nil || !now.Before(until) {
-		return identity.ErrUnavailable
+		return zero, identity.ErrUnavailable
 	}
 	binding, err := readProtectedBinding(out.Responses[0].Item, keys[0])
 	switch {
 	case errors.Is(err, identity.ErrNoBinding):
-		return identity.ErrUnauthenticated
+		return zero, identity.ErrUnauthenticated
 	case err != nil:
-		return identity.ErrUnavailable
+		return zero, identity.ErrUnavailable
 	case !binding.Active || binding.Actor != actor || !now.Before(binding.ValidUntil):
-		return identity.ErrUnauthenticated
+		return zero, identity.ErrUnauthenticated
 	}
 	definition, member := out.Responses[1].Item, out.Responses[2].Item
 	if len(definition) == 0 || len(member) == 0 {
-		return identity.ErrUnauthenticated
+		return zero, identity.ErrUnauthenticated
 	}
 	active, activeOK := groupFlag(definition, "active")
 	revision := protectedReadUint(definition["revision"])
 	if len(definition) != 9 || !protectedExactKey(definition, keys[1]) || getString(definition, "schema") != protectedGroupDefinitionSchema ||
 		!exactGroupScope(definition, route) || revision == 0 || !activeOK {
-		return identity.ErrUnavailable
+		return zero, identity.ErrUnavailable
 	}
 	present, presentOK := groupFlag(member, "present")
 	subscribe, subscribeOK := groupFlag(member, "subscribe")
 	defRevision := protectedReadUint(member["definition_revision"])
+	memberRevision := protectedReadUint(member["revision"])
 	if len(member) != 15 || !protectedExactKey(member, keys[2]) || getString(member, "schema") != protectedGroupMemberSchema ||
 		!exactGroupScope(member, route) || getString(member, "account") != actor.Account.String() || getString(member, "character") != actor.Character.String() ||
-		protectedReadUint(member["revision"]) == 0 || defRevision == 0 || !presentOK || !subscribeOK ||
+		memberRevision == 0 || defRevision == 0 || !presentOK || !subscribeOK ||
 		protectedReadUint(member["generation"]) == 0 || protectedReadUint(member["binding_revision"]) == 0 {
-		return identity.ErrUnavailable
+		return zero, identity.ErrUnavailable
 	}
 	if !active || !present || !subscribe || defRevision != revision ||
 		protectedReadUint(member["generation"]) != uint64(actor.Generation) || protectedReadUint(member["binding_revision"]) != actor.Revision {
-		return identity.ErrUnauthenticated
+		return zero, identity.ErrUnauthenticated
 	}
 	if ctx.Err() != nil || !time.Now().Before(until) {
-		return identity.ErrUnavailable
+		return zero, identity.ErrUnavailable
 	}
-	return nil
+	return channel.GroupMembershipVersion{Definition: revision, Member: memberRevision}, nil
 }

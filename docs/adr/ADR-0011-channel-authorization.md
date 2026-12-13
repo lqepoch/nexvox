@@ -155,3 +155,10 @@ Both routes must retain their separate queue checks and share only the
 current sealed session. A group-only denial cannot deny matching World
 publications. This option is not mounted in the executable or available
 as a client group-writer feature.
+
+A coherent signed membership observation also returns the exact definition
+and member revisions. An owned adapter requires that pair when dequeuing.
+A later positive with different versions closes the old grant just like a
+definite denial; a remove-and-rejoin between rechecks cannot make the older
+subscription fresh under the newer grant. This conservative fixture does
+not rebind its fenced account, renew a proof, or implement production rejoin.

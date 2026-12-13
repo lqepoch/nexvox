@@ -72,9 +72,14 @@ func testOwnedGamePlacement(t *testing.T, ctx context.Context, client *dynamodb.
 	if revision, err := placement.Place(ctx, actor, 1, 2, 0); revision != 1 || err != nil {
 		t.Fatal("exact independent game roster did not add a group member", err)
 	}
-	if err := provider.Authorize(ctx, actor, route); err != nil {
-		t.Fatal("current authority did not admit a committed game placement", err)
+	wantVersion := func(definition, member uint64) {
+		t.Helper()
+		want := channel.GroupMembershipVersion{Definition: definition, Member: member}
+		if got, err := provider.Observe(ctx, actor, route); err != nil || got != want {
+			t.Fatal("signed DynamoDB group observation did not return the exact committed versions", err)
+		}
 	}
+	wantVersion(1, 1)
 	rejectPlace(2, 0)
 	removal := base(protectedGroupWriterKey(route, remover), protectedGroupWriterSchema)
 	removal["owner"], removal["epoch"], removal["enabled"] = str(remover.String()), protectedUint(1), yes
@@ -83,14 +88,15 @@ func testOwnedGamePlacement(t *testing.T, ctx context.Context, client *dynamodb.
 		t.Fatal("independent owner did not revoke placed membership", err)
 	}
 	rejectPlace(2, 2)
+	if got, err := provider.Observe(ctx, actor, route); !errors.Is(err, identity.ErrUnauthenticated) || got.Valid() || got.Definition != 0 || got.Member != 0 {
+		t.Fatal("denial disclosed a partial or valid membership version", err)
+	}
 	denyRead()
 	setRoster(1, 3, true)
 	if revision, err := placement.Place(ctx, actor, 1, 3, 2); revision != 3 || err != nil {
 		t.Fatal("a new explicit game roster revision did not place the actor", err)
 	}
-	if err := provider.Authorize(ctx, actor, route); err != nil {
-		t.Fatal("independently authorized new roster did not restore fresh admission", err)
-	}
+	wantVersion(1, 3)
 	definition["revision"] = protectedUint(2)
 	put(table, definition)
 	denyRead()
@@ -106,8 +112,6 @@ func testOwnedGamePlacement(t *testing.T, ctx context.Context, client *dynamodb.
 	if rev, err := placement.Place(ctx, actor, 2, 4, 3); rev != 4 || err != nil {
 		t.Fatal("new definition and independent roster did not replace older membership", err)
 	}
-	if err := provider.Authorize(ctx, actor, route); err != nil {
-		t.Fatal("fresh admission did not use the new definition membership", err)
-	}
+	wantVersion(2, 4)
 	t.Log("Game roster placement accepted current independent authority and refused replay after removal")
 }
