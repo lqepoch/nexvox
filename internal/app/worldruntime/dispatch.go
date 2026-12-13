@@ -25,3 +25,11 @@ type ProtectedDispatchRun func(context.Context, ProtectedPublication) error
 // ProtectedDispatchScope admits the whole dispatch operation under one exact runtime route.
 // ProtectedDispatchScope 在确切运行路由的约束下准入整个投递操作。
 type ProtectedDispatchScope func(context.Context, channel.WorldChannelKey, message.ID, ProtectedDispatchRun) error
+
+// ProtectedAudiencePublication sends an accepted World message to its immutable viewer revision.
+// ProtectedAudiencePublication 将已接收的世界频道消息投递至其不可变的接收方版本。
+type ProtectedAudiencePublication func(context.Context, channel.WorldChannelKey, uint64, message.Envelope) error
+
+// ProtectedAudienceDispatchScope admits one exact, audience-bound repair attempt.
+// ProtectedAudienceDispatchScope 准入一次确切的接收方绑定修复尝试。
+type ProtectedAudienceDispatchScope func(context.Context, channel.WorldChannelKey, uint64, message.ID, func(context.Context, ProtectedAudiencePublication) error) error

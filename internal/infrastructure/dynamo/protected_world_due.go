@@ -12,35 +12,71 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/message"
 )
 
-const protectedWorldDueSchema = "nexvox-protected-world-due-v1"
+const (
+	protectedWorldDueSchema    = "nexvox-protected-world-due-v1"
+	protectedAudienceDueSchema = "nexvox-protected-world-due-audience-v1"
+)
 
 // protectedWorldDueMarker is an advisory index entry, never a claim or an authorization.
 // protectedWorldDueMarker 是辅助索引条目，不是认领或授权。
 func protectedWorldDueMarker(route channel.WorldChannelKey, id message.ID, accepted time.Time, revision uint64) (map[string]types.AttributeValue, error) {
+	return newProtectedWorldDueMarker(route, id, accepted, revision, 0)
+}
+
+func newProtectedWorldDueMarker(route channel.WorldChannelKey, id message.ID, accepted time.Time, revision, audience uint64) (map[string]types.AttributeValue, error) {
 	ns, err := dueNanos(accepted)
 	if err != nil || !route.Valid() || id.String() == "" || revision == 0 {
 		return nil, ErrInvalid
 	}
 	key := fmt.Sprintf("%019d#%s", ns, id.String())
-	return map[string]types.AttributeValue{
-		"pk": str(protectedWorldDuePartition(route, protectedWorldDueLane(route, id))),
-		"sk": str(key), "schema": str(protectedWorldDueSchema),
+	bound := audience != 0
+	schema := protectedWorldDueSchema
+	if bound {
+		schema = protectedAudienceDueSchema
+	}
+	row := map[string]types.AttributeValue{
+		"pk": str(protectedDuePartition(route, protectedDueLane(route, id, bound), bound)),
+		"sk": str(key), "schema": str(schema),
 		"message_id": str(id.String()), "send_grant_revision": protectedUint(revision),
-	}, nil
+	}
+	if bound {
+		row["audience_revision"] = protectedUint(audience)
+	}
+	return row, nil
 }
 
 // Use versioned, stable lanes; these partitions are distinct from ordinary due work.
 // 使用带版本的稳定分片；这些分区与普通到期任务完全隔离。
 func protectedWorldDuePartition(route channel.WorldChannelKey, lane uint8) string {
-	return "TENANT#" + route.Tenant().String() + "#PROTECTED-DUE#1#" + protectedWorldDueScope(route) + "#" + strconv.FormatUint(uint64(lane), 16)
+	return protectedDuePartition(route, lane, false)
 }
 
-func protectedWorldDueScope(route channel.WorldChannelKey) string {
-	return hash(protectedWorldDueSchema, route.Tenant().String(), route.World().String(), route.Channel().String())
+func protectedDuePartition(route channel.WorldChannelKey, lane uint8, bound bool) string {
+	namespace := "#PROTECTED-DUE#1#"
+	if bound {
+		namespace = "#PROTECTED-AUDIENCE-DUE#1#"
+	}
+	return "TENANT#" + route.Tenant().String() + namespace + protectedDueScope(route, bound) + "#" + strconv.FormatUint(uint64(lane), 16)
+}
+
+func protectedDueScope(route channel.WorldChannelKey, bound bool) string {
+	schema := protectedWorldDueSchema
+	if bound {
+		schema = protectedAudienceDueSchema
+	}
+	return hash(schema, route.Tenant().String(), route.World().String(), route.Channel().String())
 }
 
 func protectedWorldDueLane(route channel.WorldChannelKey, id message.ID) uint8 {
-	digit := hash(protectedWorldDueSchema, protectedWorldDueScope(route), id.String())[0]
+	return protectedDueLane(route, id, false)
+}
+
+func protectedDueLane(route channel.WorldChannelKey, id message.ID, bound bool) uint8 {
+	schema := protectedWorldDueSchema
+	if bound {
+		schema = protectedAudienceDueSchema
+	}
+	digit := hash(schema, protectedDueScope(route, bound), id.String())[0]
 	if digit <= '9' {
 		return digit - '0'
 	}

@@ -13,6 +13,7 @@ const (
 	maxConfigBytes      = 160 * 1024
 	servingGateway      = "gateway-v1"
 	servingLeasedWriter = "leased-writer-v1"
+	servingDueWriter    = "owned-due-writer-v1"
 )
 
 var errConfig = errors.New("invalid protected emulator configuration")
@@ -106,6 +107,12 @@ func readConfig(input io.Reader) (config, error) {
 		if c.StreamARN == "" || c.Shard == "" || c.MessagesTable == "" || c.Group != nil || c.Private != nil {
 			return empty, errConfig
 		}
+	case servingDueWriter:
+		if c.StreamARN != "" || c.Shard != "" || c.MessagesTable == "" || c.Group != nil || c.Private != nil {
+			return empty, errConfig
+		}
+		delete(fields, "stream_arn")
+		delete(fields, "shard")
 	case servingGateway:
 		if c.StreamARN != "" || c.Shard != "" || c.MessagesTable != "" || c.Group != nil || c.Private != nil {
 			return empty, errConfig

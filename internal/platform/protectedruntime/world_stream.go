@@ -27,6 +27,10 @@ type WorldStreamPrepare func(
 // LeasedWorldStreamPrepare 使用宿主提供的投递作用域准备带租约的本地数据源。
 type LeasedWorldStreamPrepare func(context.Context, channel.WorldChannelKey, worldruntime.ProtectedDispatchScope) (func(context.Context) error, error)
 
+// OwnedAudienceRepairPrepare prepares local due repair without owning a Streams cursor.
+// OwnedAudienceRepairPrepare 准备本地到期修复，不持有数据流游标。
+type OwnedAudienceRepairPrepare func(context.Context, channel.WorldChannelKey, worldruntime.ProtectedAudienceDispatchScope) (func(context.Context) error, error)
+
 func startWorldStream(owner context.Context, audience *worldruntime.AudienceOwner, route channel.WorldChannelKey, run func(context.Context) error) <-chan error {
 	result := make(chan error, 1)
 	go func() {

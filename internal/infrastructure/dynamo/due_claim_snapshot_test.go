@@ -116,7 +116,7 @@ func TestDueClaimSnapshotRejectsCorruptScopeAndStaleHints(t *testing.T) {
 	}
 	for _, name := range []string{"stale-marker", "misdated-marker", "wrong-shard", "float-rev", "scope", "old-schema", "new-owner", "extra-body", "wrong-due", "wrong-generation", "missing-retry-revision", "unreachable-retry-revision", "wrong-epoch", "wrong-address", "then-not-due", "bad-accept"} {
 		t.Run(name, func(t *testing.T) {
-			h, lane, now := dueHint{e.ID(), at, 1}, l, at
+			h, lane, now := dueHint{id: e.ID(), when: at, revision: 1}, l, at
 			row := maps.Clone(initial.TransactItems[1].Put.Item)
 			switch name {
 			case "stale-marker":

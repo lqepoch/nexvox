@@ -201,12 +201,9 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 		items = append(protected.conditions(), items...)
 		token = protected.token(token)
 		if protected.grant.revision != 0 {
-			marker, err := protectedWorldDueMarker(route, envelope.ID(), envelope.AcceptedAt(), protected.grant.revision)
+			marker, err := newProtectedWorldDueMarker(route, envelope.ID(), envelope.AcceptedAt(), protected.grant.revision, protected.audience.revision)
 			if err != nil {
 				return Receipt{}, err
-			}
-			if protected.audience.revision != 0 {
-				marker["audience_revision"] = protectedUint(protected.audience.revision)
 			}
 			items = append(items, r.put(marker))
 			// Keep the provider token bound to the exact transaction shape across rollout.

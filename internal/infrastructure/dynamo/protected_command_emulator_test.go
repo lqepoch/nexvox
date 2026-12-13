@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
@@ -40,19 +41,24 @@ import (
 )
 
 func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
-	testOwnedNativeCommand(t, false, false)
+	testOwnedNativeCommand(t, "stock")
 }
 
 func TestAWSEmulatorProtectedNativePrivateDirectoryCommand(t *testing.T) {
-	testOwnedNativeCommand(t, true, false)
+	testOwnedNativeCommand(t, "directory")
 }
 
 func TestAWSEmulatorProtectedNativeLeasedWriter(t *testing.T) {
-	testOwnedNativeCommand(t, false, true)
+	testOwnedNativeCommand(t, "leased")
 }
 
-func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
+func TestAWSEmulatorProtectedNativeDueWriter(t *testing.T) {
+	testOwnedNativeCommand(t, "due")
+}
+
+func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
+	dynamic, leased, due := mode == "directory", mode == "leased", mode == "due"
 	if runtime.GOOS == "windows" {
 		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
 	}
@@ -65,10 +71,13 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 		t.Fatal("formal executable is not an owned absolute path")
 	}
 	var calibration string
-	if !dynamic && !leased {
+	if !dynamic && !leased && !due {
 		calibration = os.Getenv("NEXVOX_PROTECTED_NATIVE_WORLD_CALIBRATION")
 	}
 	budget := 22 * time.Second
+	if due {
+		budget = 29 * time.Second
+	}
 	switch calibration {
 	case "":
 	case "wss32":
@@ -84,7 +93,13 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(closeDynamo)
-	authority, directory, messages := localfixture.Table(t, ctx, client), localfixture.Table(t, ctx, client), localfixture.TableWithGenerationStream(t, ctx, client)
+	authority, directory := localfixture.Table(t, ctx, client), localfixture.Table(t, ctx, client)
+	var messages string
+	if due {
+		messages = localfixture.Table(t, ctx, client)
+	} else {
+		messages = localfixture.TableWithGenerationStream(t, ctx, client)
+	}
 	tenant, _ := channel.ParseTenantID("command-tenant")
 	world, _ := channel.ParseWorldID("command-world")
 	room, _ := channel.ParseChannelID("command-room")
@@ -115,8 +130,17 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 			t.Fatal("owned grant was not provisioned", err)
 		}
 	}
-	_, arn, shard, closeStreams := openOwnedTableStream(t, ctx, messages)
-	defer closeStreams()
+	var arn, shard string
+	var oldDue message.ID
+	audienceRev := uint64(1)
+	if due {
+		oldDue = seedOlderOwnedDue(t, ctx, client, authority, messages, route, actor)
+		audienceRev = 2
+	} else {
+		var closeStreams func()
+		_, arn, shard, closeStreams = openOwnedTableStream(t, ctx, messages)
+		defer closeStreams()
+	}
 	valkey := launchOwnedProtectedClaimBroker(t, ctx, brokerBinary)
 	cert, trust := ownedProtectedTLS(t)
 	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
@@ -127,7 +151,7 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 	var privateAuthority, privateMessages string
 	var pairConfig map[string]any
 	var addReceiver, addSecond func() *emulatorAccessToken
-	if !leased {
+	if !leased && !due {
 		privateAuthority, privateMessages = localfixture.PrivateTestTable(t, ctx, client), localfixture.PrivateTestTable(t, ctx, client)
 		pairConfig, addReceiver = seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "receiver")
 	}
@@ -153,6 +177,10 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 	}
 	if leased {
 		settings["world_role"] = "leased-writer-v1"
+	} else if due {
+		settings["world_role"] = "owned-due-writer-v1"
+		delete(settings, "stream_arn")
+		delete(settings, "shard")
 	} else {
 		settings["private_test"] = pairConfig
 	}
@@ -208,7 +236,11 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 		t.Fatal(err)
 	}
 	defer socket.Close()
-	_ = socket.SetReadDeadline(time.Now().Add(6 * time.Second))
+	readBudget := 6 * time.Second
+	if due {
+		readBudget = 17 * time.Second
+	}
+	_ = socket.SetReadDeadline(time.Now().Add(readBudget))
 	read := func() *protocol.Reply {
 		t.Helper()
 		kind, data, err := socket.ReadMessage()
@@ -236,7 +268,7 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 	if c := command(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: token}}); c.Connect == nil || c.Error != nil {
 		t.Fatal("formal command rejected its protected session")
 	}
-	topic, _ := worldruntime.AudienceTopic(route, 1)
+	topic, _ := worldruntime.AudienceTopic(route, audienceRev)
 	deniedResume := command(&protocol.Command{Id: 90, Subscribe: &protocol.SubscribeRequest{
 		Channel: topic, Recover: true, Epoch: "owned-unapproved-position", Offset: 1,
 	}})
@@ -252,7 +284,7 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 	}
 	var gateway *websocket.Conn
 	var stopGateway func()
-	if !dynamic && calibration == "" {
+	if !dynamic && !due && calibration == "" {
 		gateway, stopGateway = startOwnedWorldGateway(t, ctx, binary, settings, trust, token, topic)
 		defer gateway.Close()
 	}
@@ -274,6 +306,15 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 		}
 		stopGateway()
 		t.Log("Separate receiver-only gateway received the exact writer frame without message table or stream inputs")
+	}
+	if due {
+		verifyOwnedDueNativeDelivery(t, ctx, client, authority, messages, route, oldDue, id, audienceRev)
+		if s := command(&protocol.Command{Id: 91, Subscribe: &protocol.SubscribeRequest{Channel: "foreign"}}); s.Error == nil {
+			t.Fatal("retained socket did not keep its original protected admission")
+		}
+		finishOwnedNativeCommand(t, cmd, socket, errOut)
+		t.Log("Formal owned due writer delivered to the retained native WSS without Streams and held the predecessor audience")
+		return
 	}
 	if leased {
 		verifyFormalLeaseCheckpoint(t, ctx, client, authority, messages, arn, shard, route, id)
@@ -694,4 +735,114 @@ func seedFormalGroup(t *testing.T, ctx context.Context, client *dynamodb.Client,
 				t.Fatal("could not commit owned exact group removal for the formal command", err)
 			}
 		}
+}
+
+func seedOlderOwnedDue(t *testing.T, ctx context.Context, client *dynamodb.Client, authority, messages string,
+	route channel.WorldChannelKey, actor identity.ProtectedActor,
+) message.ID {
+	t.Helper()
+	store, err := NewSessionAuthority(authority, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, signed := signedProtectedCredential(t)
+	issuer, _ := message.ParseID("owned-due-fixture-issuer")
+	audience, _ := message.ParseID("owned-due-fixture-audience")
+	identities, err := identity.NewProtectedSessions(protectedAccountFixture{verifier, actor.Tenant, actor.Account}, store,
+		identity.SessionConfig{Tenant: actor.Tenant, Issuer: issuer, Audience: audience, Lifetime: 25 * time.Second, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := identities.Exchange(ctx, signed, actor.Character)
+	if err != nil {
+		t.Fatal("could not establish the older owned audience witness", err)
+	}
+	ref, err := identities.Bind(ctx, token.Reveal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := ref.WorldSendFence(ctx, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := NewRepository(client, messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := NewAudienceFencedProtectedWorldAppender(repo, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old message.ID
+	for i := range 1024 {
+		id, _ := message.ParseID(fmt.Sprintf("older-owned-audience-%d", i))
+		if protectedDueLane(route, id, true) == 0 {
+			old = id
+			break
+		}
+	}
+	if old.String() == "" {
+		t.Fatal("could not select the first owned repair lane")
+	}
+	env, _ := message.NewEnvelope(old, "old audience must not appear", time.Now())
+	if _, err := writer.Append(ctx, proof, route, "older-owned-due", env); err != nil {
+		t.Fatal("could not commit the predecessor audience candidate", err)
+	}
+	owner, err := NewProtectedWorldGrantOwner(authority, route, WorldGrantSubscribe, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revision, err := owner.Set(ctx, 1, true); err != nil || revision != 2 {
+		t.Fatal("owned repair could not advance the independently authorized audience", err)
+	}
+	return old
+}
+
+func verifyOwnedDueNativeDelivery(t *testing.T, ctx context.Context, client *dynamodb.Client,
+	authority, messages string, route channel.WorldChannelKey, old message.ID, raw string, revision uint64,
+) {
+	t.Helper()
+	id, _ := message.ParseID(raw)
+	owners, err := newProtectedDueOwners(client, authority, messages, route, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &authority, Key: owners.key(), ConsistentRead: aws.Bool(true)})
+	if err != nil || owner == nil || getString(owner.Item, "schema") != protectedDueOwnerSchema || !strings.HasPrefix(getString(owner.Item, "owner"), "owned-audience-due-") {
+		t.Fatal("formal command did not own the independent repair lease", err)
+	}
+	read := func(id message.ID) map[string]types.AttributeValue {
+		t.Helper()
+		_, pk := protectedWorldAddresses(route.Tenant(), id)
+		out, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &messages, Key: map[string]types.AttributeValue{
+			"pk": str(pk), "sk": str(outboxSK),
+		}, ConsistentRead: aws.Bool(true)})
+		if err != nil || out == nil {
+			t.Fatal("could not read the audience-bound outbox state", err)
+		}
+		return out.Item
+	}
+	deadline, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		row := read(id)
+		if getString(row, "state") == "broker-confirmed" && protectedReadUint(row["audience_revision"]) == revision {
+			break
+		}
+		select {
+		case <-deadline.Done():
+			t.Fatal("formal due writer did not persist exact broker confirmation")
+		case <-tick.C:
+		}
+	}
+	prior := read(old)
+	if getString(prior, "state") != "pending" || protectedReadUint(prior["audience_revision"]) != revision-1 {
+		t.Fatal("automatic repair crossed the stored viewer audience boundary")
+	}
+	table, err := client.DescribeTable(ctx, &dynamodb.DescribeTableInput{TableName: &messages})
+	if err != nil || table == nil || table.Table == nil || aws.ToString(table.Table.LatestStreamArn) != "" {
+		t.Fatal("the owned due-only delivery unexpectedly depended on a message Stream", err)
+	}
 }
