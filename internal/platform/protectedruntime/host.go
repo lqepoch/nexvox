@@ -55,13 +55,18 @@ type Config struct {
 	// DirectTLSName opts the owned loopback listener into exact DNS Host and SNI.
 	// DirectTLSName 让自有回环监听器显式使用确切的 DNS Host 与 SNI。
 	DirectTLSName string
-	Diagnostics   httpapi.SendDiagnostics
-	Exchange      time.Duration
-	ReadHeader    time.Duration
-	ReadRequest   time.Duration
-	Write         time.Duration
-	Idle          time.Duration
-	Drain         time.Duration
+	// AdvertisedHTTPSPort overrides the named authority, not the physical listener.
+	// Zero keeps the bound port; an explicit 443 omits it from Host and Origin.
+	// AdvertisedHTTPSPort 覆盖命名访问地址的端口，不改变实际监听端口。
+	// 零值保留监听端口；显式 443 时 Host 和 Origin 不带端口。
+	AdvertisedHTTPSPort uint16
+	Diagnostics         httpapi.SendDiagnostics
+	Exchange            time.Duration
+	ReadHeader          time.Duration
+	ReadRequest         time.Duration
+	Write               time.Duration
+	Idle                time.Duration
+	Drain               time.Duration
 }
 
 // Host owns one local protected ingress listener; it never offers fanout or recovery.
@@ -149,7 +154,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		rt.ServeHTTP(w, r)
 	}))
 	server := &http.Server{
-		Handler: localHTTPS(addr, cfg.DirectTLSName, mux), ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
+		Handler: localHTTPS(addr, cfg.DirectTLSName, cfg.AdvertisedHTTPSPort, mux), ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
 		WriteTimeout: cfg.Write, IdleTimeout: cfg.Idle, MaxHeaderBytes: 16 * 1024,
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
@@ -250,7 +255,7 @@ func validConfig(c Config) bool {
 	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
 		absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
 		c.Exchange > 5*time.Second || c.Exchange > c.Write || c.ReadHeader > c.ReadRequest ||
-		c.DirectTLSName != "" && !validDirectTLSName(c.DirectTLSName) {
+		c.DirectTLSName != "" && !validDirectTLSName(c.DirectTLSName) || c.AdvertisedHTTPSPort != 0 && c.DirectTLSName == "" {
 		return false
 	}
 	for _, budget := range []time.Duration{c.Exchange, c.ReadHeader, c.ReadRequest, c.Write, c.Idle, c.Drain} {
@@ -332,11 +337,21 @@ func validCertificate(name string, cfg tls.Certificate, now time.Time) bool {
 	return err == nil && certErr == nil && bytes.Equal(actual, wanted)
 }
 
-func localHTTPS(addr netip.AddrPort, name string, next http.Handler) http.Handler {
-	host := addr.String()
-	if name != "" {
-		host = net.JoinHostPort(name, strconv.Itoa(int(addr.Port())))
+func directHTTPSAuthority(addr netip.AddrPort, name string, advertisedPort uint16) string {
+	if name == "" {
+		return addr.String()
 	}
+	switch advertisedPort {
+	case 443:
+		return name
+	case 0:
+		advertisedPort = addr.Port()
+	}
+	return net.JoinHostPort(name, strconv.Itoa(int(advertisedPort)))
+}
+
+func localHTTPS(addr netip.AddrPort, name string, advertisedPort uint16, next http.Handler) http.Handler {
+	host := directHTTPSAuthority(addr, name, advertisedPort)
 	origin := "https://" + host
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer, err := netip.ParseAddrPort(r.RemoteAddr)

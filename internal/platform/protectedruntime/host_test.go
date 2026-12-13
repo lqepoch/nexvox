@@ -65,6 +65,18 @@ func TestProtectedRuntimeRefusesIncompleteStartupAndClosesOwnedListener(t *testi
 			return nil
 		},
 	}
+	if !validConfig(config) {
+		t.Fatal("test requires a complete pre-certificate config")
+	}
+	withAdvertised := config
+	withAdvertised.AdvertisedHTTPSPort = 443
+	if validConfig(withAdvertised) {
+		t.Fatal("an advertised port without named TLS must be refused")
+	}
+	withAdvertised.DirectTLSName = "wss.test"
+	if !validConfig(withAdvertised) {
+		t.Fatal("named TLS cannot configure its advertised port")
+	}
 	for _, tc := range []struct {
 		name string
 		addr *net.TCPAddr
@@ -100,7 +112,7 @@ func TestProtectedRuntimeRefusesIncompleteStartupAndClosesOwnedListener(t *testi
 
 func TestProtectedHTTPSRejectsForwardedPlainOrForeignIngress(t *testing.T) {
 	addr := netip.MustParseAddrPort("127.0.0.1:4550")
-	handler := localHTTPS(addr, "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := localHTTPS(addr, "", 0, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	for _, tc := range []struct {
@@ -141,7 +153,7 @@ func TestProtectedHTTPSRejectsForwardingHeaderNamesRegardlessOfValue(t *testing.
 	addr := netip.MustParseAddrPort("127.0.0.1:4550")
 	for _, header := range []string{"fOrWaRdEd", "x-fOrWaRdEd-fixture"} {
 		t.Run(header, func(t *testing.T) {
-			handler := localHTTPS(addr, "", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			handler := localHTTPS(addr, "", 0, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				t.Fatal("forwarded request reached protected routing")
 			}))
 			w := httptest.NewRecorder()
@@ -182,6 +194,26 @@ func TestDirectTLSNameRequiresCanonicalDNS(t *testing.T) {
 	for _, value := range []string{"", "localhost", "127.0.0.1", "wss.TEST", "wss.test.", "*.test", "wss.test:443", "a..test", "-a.test", "é.test"} {
 		if validDirectTLSName(value) {
 			t.Fatalf("noncanonical name accepted: %s", value)
+		}
+	}
+}
+
+func TestDirectHTTPSAuthoritySeparatesAdvertisedAndBoundPort(t *testing.T) {
+	for _, tc := range []struct {
+		bound      string
+		name       string
+		advertised uint16
+		want       string
+	}{
+		{"127.0.0.1:9443", "", 0, "127.0.0.1:9443"},
+		{"[::1]:9443", "", 0, "[::1]:9443"},
+		{"127.0.0.1:9443", "wss.test", 0, "wss.test:9443"},
+		{"127.0.0.1:443", "wss.test", 0, "wss.test:443"},
+		{"127.0.0.1:9443", "wss.test", 443, "wss.test"},
+		{"127.0.0.1:9443", "wss.test", 8443, "wss.test:8443"},
+	} {
+		if got := directHTTPSAuthority(netip.MustParseAddrPort(tc.bound), tc.name, tc.advertised); got != tc.want {
+			t.Fatalf("advertised authority = %s, want %s", got, tc.want)
 		}
 	}
 }
