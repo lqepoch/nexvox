@@ -47,7 +47,16 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 	if !filepath.IsAbs(binary) {
 		t.Fatal("formal executable is not an owned absolute path")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 22*time.Second)
+	calibration := os.Getenv("NEXVOX_PROTECTED_NATIVE_WORLD_CALIBRATION")
+	budget := 22 * time.Second
+	switch calibration {
+	case "":
+	case "wss32":
+		budget = 55 * time.Second
+	default:
+		t.Fatal("unrecognized protected command calibration")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
 	external := ownedEmulatorAccessToken(t)
 	client, closeDynamo, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
@@ -234,6 +243,9 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 	item, ok := items[0].(map[string]any)
 	if !ok || item["messageId"] != receiptID || item["body"] != "exact offline command body" {
 		t.Fatal("fresh recipient did not read the exact message through the formal command")
+	}
+	if calibration == "wss32" {
+		qualifyProtectedCommandWorld32(t, ctx, client, authority, directory, external, actor, address, topic, dialer, socket, token, post)
 	}
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
