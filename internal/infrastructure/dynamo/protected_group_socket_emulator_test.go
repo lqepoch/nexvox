@@ -1,6 +1,7 @@
 package dynamo
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"net/http"
@@ -13,8 +14,11 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
 	realtime "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
@@ -24,10 +28,12 @@ type ownedGroupSocket struct {
 	expectBefore   func(string)
 	waitForRemoval func()
 	assertFenced   func()
+	publishWorld   func(string, string)
+	expectWorld    func(string, string)
 }
 
 func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionAuthority, sessions *identity.ProtectedSessions, credential string,
-	actor identity.ProtectedActor, route channel.RoutingKey, provider *ProtectedGroupSubscription, broker *valkey.ProtectedLoopback) ownedGroupSocket {
+	actor identity.ProtectedActor, route channel.RoutingKey, provider *ProtectedGroupSubscription, worldAuthority *ProtectedWorldSubscription, broker *valkey.ProtectedLoopback) ownedGroupSocket {
 	t.Helper()
 	registry, err := authority.NewReadOnlyLocalRegistry(actor.Tenant, sessionregistry.Config{
 		GlobalLimit: 4, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second,
@@ -38,20 +44,75 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 	}
 	control, _ := channel.NewWorldChannelKey(actor.Tenant, actor.World, route.ID())
 	controlTopic, _ := realtime.WorldTopic(control)
+	var audience *worldruntime.AudienceOwner
+	authorize := func(_ context.Context, who identity.ProtectedActor, key channel.WorldChannelKey) error {
+		if who != actor || key != control {
+			return identity.ErrUnauthenticated
+		}
+		return nil
+	}
+	if worldAuthority != nil {
+		life, stop := context.WithCancel(ctx)
+		audience, err = worldruntime.StartAudience(life, control, worldAuthority.Observe,
+			worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 800 * time.Millisecond})
+		if err != nil {
+			stop()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			stop()
+			select {
+			case <-audience.Done():
+			case <-time.After(time.Second):
+				t.Error("World audience reader did not stop")
+			}
+		})
+		ready, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for audience.Revision(control) != 1 {
+			select {
+			case <-ready.Done():
+				t.Fatal("independent signed World audience did not become current")
+			case <-tick.C:
+			}
+		}
+		controlTopic, err = worldruntime.AudienceTopic(control, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authorize = worldAuthority.Authorize
+	}
 	group, err := realtime.NewOwnedGroup(route, provider.Authorize, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter, err := realtime.New(realtime.Config{ProtectedWorld: &realtime.ProtectedWorldConfig{
+	owned := realtime.ProtectedWorldConfig{
 		Admit: func() (context.Context, func(), bool) { return ctx, func() {}, ctx.Err() == nil },
 		Bind:  sessions.Bind, LocalRegistry: registry, OwnedGroup: group, LocalBroker: broker,
-		Authorize: func(_ context.Context, who identity.ProtectedActor, key channel.WorldChannelKey) error {
-			if who != actor || key != control {
-				return identity.ErrUnauthenticated
-			}
-			return nil
-		},
-	}})
+		Audience: audience, Authorize: authorize,
+	}
+	if audience != nil {
+		missing := owned
+		missing.LocalBroker = nil
+		if unexpected, err := realtime.New(realtime.Config{ProtectedWorld: &missing}); unexpected != nil || err == nil {
+			t.Fatal("combined routes accepted an implicit broker")
+		}
+		foreign, err := channel.ParseWorldRoutingKey(channel.KindGuild, actor.Tenant.String(), "other-world", route.ID().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mismatched := owned
+		mismatched.OwnedGroup, err = realtime.NewOwnedGroup(foreign, provider.Authorize, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unexpected, err := realtime.New(realtime.Config{ProtectedWorld: &mismatched}); unexpected != nil || err == nil {
+			t.Fatal("combined routes accepted a different authority scope")
+		}
+	}
+	adapter, err := realtime.New(realtime.Config{ProtectedWorld: &owned})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,8 +173,45 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 	if reply := command(&protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: group.Topic() + "-foreign"}}); reply.Error == nil {
 		t.Fatal("the owned fixture admitted an unrelated topic")
 	}
+	subscribeWorld := func() {
+		t.Helper()
+		if reply := command(&protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: controlTopic}}); reply.Error != nil || reply.Subscribe == nil {
+			t.Fatal("existing connection could not subscribe to the exact World topic")
+		}
+	}
+	if audience != nil {
+		subscribeWorld()
+	}
+	worldEnvelope := func(raw, body string) message.Envelope {
+		t.Helper()
+		id, err := message.ParseID(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep the test publication deterministic so the receiver can verify the exact envelope.
+		// 保持测试发布可复现，便于接收方核对完整信封。
+		item, err := message.NewEnvelope(id, body, time.Unix(1900000000, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
 	var baseline uint64
 	return ownedGroupSocket{
+		publishWorld: func(id, body string) {
+			t.Helper()
+			if err := adapter.PublishProtectedAudience(ctx, control, worldEnvelope(id, body)); err != nil {
+				t.Fatal("could not publish World marker through protected TLS broker", err)
+			}
+		},
+		expectWorld: func(id, body string) {
+			t.Helper()
+			want, err := publication.Encode(worldEnvelope(id, body))
+			reply := read()
+			if err != nil || reply.Push == nil || reply.Push.Channel != controlTopic || reply.Push.Pub == nil || !bytes.Equal(reply.Push.Pub.Data, want) {
+				t.Fatal("original socket did not receive the exact World publication")
+			}
+		},
 		publish: func(body string) {
 			t.Helper()
 			if err := adapter.PublishOwnedGroup(ctx, group, []byte(body)); err != nil {
@@ -155,8 +253,8 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 				case <-tick.C:
 				}
 			}
-			if reply := command(&protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: controlTopic}}); reply.Error != nil || reply.Subscribe == nil {
-				t.Fatal("group removal must preserve the original World socket")
+			if audience == nil {
+				subscribeWorld()
 			}
 		},
 	}

@@ -56,6 +56,12 @@ func StartAudience(ctx context.Context, route channel.WorldChannelKey, read Audi
 	return owner, nil
 }
 
+// MatchesScope reports the owner's fixed route scope, not its current grant.
+// MatchesScope 报告所有者的固定路由范围，不表示当前授权。
+func (o *AudienceOwner) MatchesScope(scope channel.ChannelScope) bool {
+	return o != nil && scope.Valid() && scope.Tenant() == o.route.Tenant() && scope.World() == o.route.World()
+}
+
 // Revision returns zero without current authority and never calls the provider.
 // Revision 在没有当前授权时返回零，且不会调用提供方。
 func (o *AudienceOwner) Revision(route channel.WorldChannelKey) uint64 {
