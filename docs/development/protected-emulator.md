@@ -29,3 +29,9 @@ go run ./tools/local-test dynamodb --emulator-dir PATH --valkey-archive PINNED_A
 ```
 
 This builds the formal command and exercises real Cognito login, HTTPS, DynamoDB Streams, TLS Valkey, native WebSocket delivery and process shutdown on supported test hosts. The child interrupt assertion is not wired on Windows. One pinned shard and a loopback listener do not qualify multi-shard scaling, managed AWS deployment, or broker failover.
+
+## Optional isolated private fixture
+
+The default command does not mount the internal private paths. On an owned emulator only, add one `private_test` object with `mode: "fixed-pair-v1"`, `authority_table`, `messages_table`, `writer_id`, `writer_epoch` (canonical positive decimal string), and `first` and `second` objects each containing `account`, `reference` and `incarnation`. Both private tables must be different from all three World tables and use the `nexvox-private-test-` prefix. Use disposable tables on the authenticated local emulator. Startup neither seeds nor clears authority or data. The operator must supply an exact private sender directory, canonical account incarnations, typed references, current writer control, read/write grants and both block rows.
+
+The explicit profile enables POST paths under `/internal/test/private/`: `exchange`, `send` and `recent`. Use the private exchange, which issues a distinct audience from World, even when both use the same local Cognito app. Sender input is only the fixed peer reference, retry key and body; history accepts the fixed peer reference and limit 1–8. This is a fixed-pair integration fixture only. It has no recipient notification, public contract, auto-provisioning, production data retention or AWS deployment support.

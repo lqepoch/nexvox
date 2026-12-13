@@ -64,3 +64,15 @@ func NewPrivateAnchorSessions(accounts *Authenticator, store PrivateAnchorSessio
 	s.private = &privateSessionIssuer{accounts: accounts, store: store}
 	return s, nil
 }
+
+// HasPrivateAnchor reports whether this owner requires atomic private anchor issuance.
+// HasPrivateAnchor 返回该所有者是否要求原子签发私信锚点。
+func (s *ProtectedSessions) HasPrivateAnchor() bool {
+	return s != nil && s.private != nil
+}
+
+// PrivateAudienceIsolatedFrom reports whether an anchored session remains distinct from the ordinary host audience.
+// PrivateAudienceIsolatedFrom 检查带锚点的会话是否与同租户普通主机的受众隔离。
+func (s *ProtectedSessions) PrivateAudienceIsolatedFrom(world SessionConfig) bool {
+	return s.HasPrivateAnchor() && s.config.Tenant == world.Tenant && s.config.Audience != world.Audience
+}

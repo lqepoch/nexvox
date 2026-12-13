@@ -67,6 +67,7 @@ type Config struct {
 	Diagnostics         httpapi.SendDiagnostics
 	WorldSend           *WorldSendConfig
 	WorldAudience       *WorldAudienceConfig
+	PrivateTest         *PrivateTestConfig
 	// LocalRegistry must read the same authority as Sessions, without needing write capability.
 	// LocalRegistry 须读取与 Sessions 相同的权威来源，无需写入权限。
 	LocalRegistry *sessionregistry.Registry
@@ -88,6 +89,14 @@ type WorldSendConfig struct {
 	Append    send.ProtectedAppender
 	Settings  send.Config
 	Timeout   time.Duration
+}
+
+// PrivateTestConfig opts a directly owned IPv4 loopback test host into anchored private operations.
+// PrivateTestConfig 让直接控制的 IPv4 回环测试主机显式启用带锚点的私信操作。
+type PrivateTestConfig struct {
+	Sessions   *identity.ProtectedSessions
+	Operations httpapi.PrivateTestOperations
+	Timeout    time.Duration
 }
 
 // WorldAudienceConfig opts the local protected host into one revisioned subscribed route.
@@ -133,6 +142,12 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	addr, ok := exactLoopback(listener.Addr())
 	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(certificateName(addr, cfg.DirectTLSName), cfg.Certificate, time.Now()) {
 		return nil, ErrConfig
+	}
+	if p := cfg.PrivateTest; p != nil {
+		if cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
+			!p.Sessions.PrivateAudienceIsolatedFrom(cfg.Session) || p.Timeout <= 0 || p.Timeout >= cfg.Write {
+			return nil, ErrConfig
+		}
 	}
 	if cfg.LocalRegistry != nil {
 		registry := cfg.LocalRegistry
@@ -184,6 +199,17 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			return nil, ErrConfig
 		}
 	}
+	var privateExchange, privateOperations http.Handler
+	if p := cfg.PrivateTest; p != nil {
+		privateExchange, err = httpapi.NewProtectedPrivateTestExchangeHandler(p.Sessions, cfg.Exchange, cfg.Diagnostics)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		privateOperations, err = httpapi.NewProtectedPrivateTestHandler(p.Sessions, p.Operations, p.Timeout, cfg.Diagnostics)
+		if err != nil {
+			return nil, ErrConfig
+		}
+	}
 	var phase lifecycle.Lifecycle
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
@@ -221,8 +247,8 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		defer done()
 		exchange.ServeHTTP(w, r)
 	}))
-	if sendIngress != nil {
-		mux.Handle(httpapi.SendMessagePath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ownedRequest := func(handler http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "private, no-store")
 			if authority.Err() != nil {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -241,8 +267,16 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			if authority.Err() != nil {
 				cancel()
 			}
-			sendIngress.ServeHTTP(w, r.WithContext(request))
-		}))
+			handler.ServeHTTP(w, r.WithContext(request))
+		})
+	}
+	if sendIngress != nil {
+		mux.Handle(httpapi.SendMessagePath, ownedRequest(sendIngress))
+	}
+	if privateExchange != nil {
+		mux.Handle(httpapi.PrivateTestExchangePath, ownedRequest(privateExchange))
+		mux.Handle(httpapi.PrivateTestSendPath, ownedRequest(privateOperations))
+		mux.Handle(httpapi.PrivateTestRecentPath, ownedRequest(privateOperations))
 	}
 	mux.Handle("GET "+websocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil || phase.State() != lifecycle.Ready {

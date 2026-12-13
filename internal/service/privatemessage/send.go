@@ -34,8 +34,11 @@ const (
 	// MaxBodyBytes caps plain-text content before checking policy or hashing.
 	// MaxBodyBytes 在核验策略或计算哈希前限制纯文本大小。
 	MaxBodyBytes = 4096
-	maxTimeout   = 3 * time.Second
-	maxGrantAge  = time.Minute
+	// MaxRecent limits one coherent private history response.
+	// MaxRecent 限制一次一致性私信历史响应的最大条数。
+	MaxRecent   = 8
+	maxTimeout  = 3 * time.Second
+	maxGrantAge = time.Minute
 )
 
 // Scope binds an authenticated actor to an authoritative counterpart and canonical pair.

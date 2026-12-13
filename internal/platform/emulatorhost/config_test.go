@@ -36,3 +36,33 @@ func TestProtectedEmulatorRejectsAmbiguousInput(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedEmulatorPrivateConfigIsExplicit(t *testing.T) {
+	fields := map[string]string{}
+	for _, k := range strings.Fields("emulator_directory listen tenant world channel authority_table directory_table messages_table pool client_id scope stream_arn shard certificate_pem private_key_pem broker_endpoint broker_ca_pem broker_namespace broker_username broker_password") {
+		fields[k] = "owned"
+	}
+	base, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := readConfig(bytes.NewReader(base)); err != nil || cfg.Private != nil {
+		t.Fatal("omitting the private profile must keep it disabled", err)
+	}
+	const fixture = `{"mode":"fixed-pair-v1","authority_table":"nexvox-private-test-abc","messages_table":"nexvox-private-test-def","writer_id":"fixture-owner","writer_epoch":"1","first":{"account":"a","reference":"alice-ref","incarnation":"a-1"},"second":{"account":"b","reference":"bob-ref","incarnation":"b-1"}}`
+	wrap := func(section string) string { return string(base[:len(base)-1]) + `,"private_test":` + section + "}" }
+	if cfg, err := readConfig(strings.NewReader(wrap(fixture))); err != nil || cfg.Private == nil || cfg.Private.First.Reference != "alice-ref" {
+		t.Fatal("explicit owned profile was not decoded", err)
+	}
+	for _, bad := range []string{
+		wrap("null"), wrap("{}"), wrap(fixture + `,"private_test":` + fixture),
+		wrap(strings.Replace(fixture, `"account":"a"`, `"account":"a","account":"spoof"`, 1)),
+		wrap(strings.Replace(fixture, `"mode":"fixed-pair-v1"`, `"mode":"fixed-pair-v1","unknown":"x"`, 1)),
+		wrap(strings.Replace(fixture, "nexvox-private-test-abc", "nexvox-private-test-def", 1)),
+		wrap(strings.Replace(fixture, "nexvox-private-test-abc", "production", 1)),
+	} {
+		if cfg, err := readConfig(strings.NewReader(bad)); !errors.Is(err, errConfig) || cfg != (config{}) {
+			t.Fatal("ambiguous, incomplete or non-test private namespace was not rejected")
+		}
+	}
+}
