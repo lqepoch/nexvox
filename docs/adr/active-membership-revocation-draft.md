@@ -65,3 +65,27 @@ for authorization and no server subscription is recovered during CONNECT.
 Once bytes have passed the dequeue check, this contract cannot recall them.
 Both native encodings, older offsets, alternate sessions, changed viewer
 revisions and the default disabled profile require direct socket evidence.
+
+The World fallback snapshot may use a separate, bounded
+`PROTECTED-HISTORY` pointer index. For audience-fenced acceptance only,
+the pointer is committed with the existing message, receipt and due intent.
+It uses the shared history planner's exact UTC bounds and deterministic
+sharding, with its own schema and audience revision in both key and item.
+Its body adapter checks the protected audience-bound record at the exact
+message key; the ordinary reader cannot hydrate this namespace. It does
+not read due markers as history because confirmation retires those markers.
+This is storage, not visibility authorization, historical coverage, or
+a public snapshot endpoint. Composition must independently recheck the
+sealed caller, historical eligibility, coverage window and viewer revision
+before releasing data, and must not infer coverage from old unindexed rows.
+
+The owned snapshot composition samples the native broker floor before its
+independently authorized, coherent durable page. It does not apply state
+inside the SDK's GetState callback. An eligible client stages that state
+for the exact attempt, applies it only on the matching successful
+subscription, and deduplicates any live/recovered publication already in
+the snapshot by immutable message ID. Incomplete pages fail closed until
+a qualified, bounded multi-page contract exists. A fresh subscription
+attempt after a gap needs a credential bound to the new floor and scope;
+the pinned Go client's automatic retry of error 112 does not, by itself,
+guarantee replacement of a cached subscription token.

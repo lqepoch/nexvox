@@ -40,6 +40,10 @@ func PlanHistoryPointerPut(table string, layout HistoryLayout, scope channel.Wor
 		"message_id": str(accepted.ID().String()), "accepted_at": str(accepted.AcceptedAt().UTC().Format(historyUTCTime)),
 		"layout_epoch": &types.AttributeValueMemberN{Value: strconv.FormatUint(uint64(epoch), 10)},
 	}
+	if layout.AudienceRevision != 0 {
+		fields["schema"] = str(protectedHistoryPointerSchema)
+		fields["audience_revision"] = protectedUint(layout.AudienceRevision)
+	}
 	// Conservative attribute-name and scalar representation budget; this is
 	// not a billing-size estimate and does not include the message body.
 	// 保守预算包含字段名和标量表示；不用于计费估算，不包含消息正文。

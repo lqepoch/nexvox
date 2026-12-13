@@ -76,7 +76,7 @@ func (r *HistoryReader) Candidates(ctx context.Context, l HistoryLayout, w Histo
 				return nil, ErrHistoryUnavailable
 			}
 			calls++
-			result, err := r.client.Query(ctx, historyQuery(r.table, p), func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{}; o.RetryMaxAttempts = 1 })
+			result, err := r.client.Query(ctx, historyQuery(r.table, p, l.AudienceRevision != 0), func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{}; o.RetryMaxAttempts = 1 })
 			if err != nil || ctx.Err() != nil || result == nil || len(result.Items) > p.Limit ||
 				(len(result.LastEvaluatedKey) > 0 && len(result.Items) < p.Limit) {
 				return nil, ErrHistoryUnavailable
@@ -128,9 +128,10 @@ func (r *HistoryReader) Candidates(ctx context.Context, l HistoryLayout, w Histo
 }
 
 const historyPointerSchema = "nexvox-history-v1"
+const protectedHistoryPointerSchema = "nexvox-protected-world-history-v1"
 
-func historyQuery(table string, p HistoryPartitionPlan) *dynamodb.QueryInput {
-	return &dynamodb.QueryInput{
+func historyQuery(table string, p HistoryPartitionPlan, protected bool) *dynamodb.QueryInput {
+	query := &dynamodb.QueryInput{
 		TableName: &table, ConsistentRead: aws.Bool(true), ScanIndexForward: aws.Bool(false), Limit: aws.Int32(int32(p.Limit)),
 		KeyConditionExpression: aws.String("#pk = :pk AND #sk BETWEEN :lower AND :upper"),
 		ProjectionExpression:   aws.String("#pk, #sk, #schema, #tenant, #world, #channel, #epoch, #id, #at"),
@@ -140,10 +141,22 @@ func historyQuery(table string, p HistoryPartitionPlan) *dynamodb.QueryInput {
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": str(p.PartitionKey), ":lower": str(p.LowerSortKey), ":upper": str(p.UpperSortKey)},
 	}
+	if protected {
+		query.ExpressionAttributeNames["#audience"] = "audience_revision"
+		query.ProjectionExpression = aws.String(aws.ToString(query.ProjectionExpression) + ", #audience")
+	}
+	return query
 }
 
 func readHistoryPointer(l HistoryLayout, p HistoryPartitionPlan, row map[string]types.AttributeValue) (HistoryCandidate, string, bool) {
-	if len(row) != 9 || getString(row, "schema") != historyPointerSchema ||
+	size, schema := 9, historyPointerSchema
+	if l.AudienceRevision != 0 {
+		size, schema = 10, protectedHistoryPointerSchema
+		if protectedReadUint(row["audience_revision"]) != l.AudienceRevision {
+			return HistoryCandidate{}, "", false
+		}
+	}
+	if len(row) != size || getString(row, "schema") != schema ||
 		getString(row, "tenant") != l.Route.Tenant().String() || getString(row, "world") != l.Route.World().String() ||
 		getString(row, "channel") != l.Route.Channel().String() || getString(row, "pk") != p.PartitionKey {
 		return HistoryCandidate{}, "", false

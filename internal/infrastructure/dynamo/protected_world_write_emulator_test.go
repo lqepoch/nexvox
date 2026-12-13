@@ -11,10 +11,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
+	"github.com/lqepoch/nexvox/internal/app/durablehistory"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/service/history"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
@@ -269,7 +271,7 @@ func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout, 
 	}
 	if leasedReader {
 		verifyOwnedLeasedWorldRoutes(t, ctx, client, repo, authorityTable, renewedRef, route)
-		verifyAcceptedAudienceFence(t, ctx, client, repo, authorityTable, renewedProof, route)
+		verifyAcceptedAudienceFence(t, ctx, client, repo, authorityTable, renewedRef, renewedProof, route)
 	}
 
 }
@@ -511,7 +513,7 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 }
 
 func verifyAcceptedAudienceFence(t *testing.T, ctx context.Context, client *dynamodb.Client, repo *Repository, authorityTable string,
-	proof identity.WorldSendSession, route channel.WorldChannelKey,
+	ref identity.SessionReference, proof identity.WorldSendSession, route channel.WorldChannelKey,
 ) {
 	t.Helper()
 	live, err := NewProtectedWorldGrantOwner(authorityTable, route, WorldGrantSubscribe, client)
@@ -639,4 +641,84 @@ func verifyAcceptedAudienceFence(t *testing.T, ctx context.Context, client *dyna
 		t.Fatal("audience-bound dispatch was not once-only through the pinned callback")
 	}
 	t.Log("Protected due repair retained the exact viewer revision across query, claim, callback and confirmation")
+	pointers, err := NewHistoryReader(client, repo.table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies, err := NewHistoryHydrator(client, repo.table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window := HistoryWindow{From: first.AcceptedAt().Add(-time.Second), Through: time.Now()}
+	layout := HistoryLayout{Route: route, Epoch: 1, Shards: 4, AudienceRevision: 4}
+	candidates, err := pointers.Candidates(ctx, layout, window, HistoryAnchor{}, 8)
+	if err != nil || len(candidates) != 1 || candidates[0].ID != third.ID() || !candidates[0].AcceptedAt.Equal(third.AcceptedAt()) {
+		t.Fatal("protected history did not find exactly the accepted message for its viewer epoch", err)
+	}
+	found, err := bodies.HydrateProtectedAudience(ctx, layout, candidates)
+	if err != nil || len(found) != 1 || found[0] != third {
+		t.Fatal("protected history pointer did not hydrate its exact immutable record", err)
+	}
+	older := layout
+	older.AudienceRevision = 1
+	if rows, err := bodies.HydrateProtectedAudience(ctx, older, candidates); err == nil || rows != nil {
+		t.Fatal("the protected body reader crossed the authorized layout's audience revision")
+	}
+	ordinary := layout
+	ordinary.AudienceRevision = 0
+	if candidates, err := pointers.Candidates(ctx, ordinary, window, HistoryAnchor{}, 8); err != nil || len(candidates) != 0 {
+		t.Fatal("ordinary history scanned or hydrated a protected pointer namespace", err)
+	}
+	t.Log("Owned protected snapshot storage indexed exact accepted World bodies without crossing viewer revision or the ordinary namespace")
+	historyGrant, err := NewProtectedWorldGrantOwner(authorityTable, route, WorldGrantHistory, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &ownedSnapshotRevocationFixture{Client: client}
+	snapshot, err := NewOwnedWorldSnapshotReader(fixture, authorityTable, repo.table, ref, layout, window)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, _ := ref.Initial()
+	query := durablehistory.Request{Actor: history.Actor{Tenant: route.Tenant(), Subject: active.Actor.Character.String()},
+		Route: route, Window: history.Filter(window), PageSize: 8}
+	if page, err := snapshot.Read(ctx, query); !errors.Is(err, history.ErrNotFound) || len(page.Messages) != 0 {
+		t.Fatal("a live viewer grant alone allowed the protected snapshot", err)
+	}
+	if _, err := historyGrant.Set(ctx, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	foreign := query
+	foreign.Actor.Subject = "another-character"
+	if page, err := snapshot.Read(ctx, foreign); !errors.Is(err, history.ErrNotFound) || len(page.Messages) != 0 {
+		t.Fatal("a different actor reused the sealed snapshot session", err)
+	}
+	if page, err := snapshot.Read(ctx, query); err != nil || len(page.Messages) != 1 || page.Messages[0] != third {
+		t.Fatal("a fully authorized protected snapshot did not return the exact viewer's record", err)
+	}
+	fixture.afterHydrate = func(call context.Context) {
+		t.Helper()
+		if _, err := historyGrant.Set(call, 1, false); err != nil {
+			t.Fatal("could not revoke the standalone history grant during hydration", err)
+		}
+	}
+	if page, err := snapshot.Read(ctx, query); !errors.Is(err, history.ErrNotFound) || len(page.Messages) != 0 {
+		t.Fatal("revoked historical authority released a batch after hydration", err)
+	}
+	t.Log("Owned protected snapshot required an independent history grant and withheld a whole batch after grant revocation")
+}
+
+type ownedSnapshotRevocationFixture struct {
+	*dynamodb.Client
+	afterHydrate func(context.Context)
+}
+
+func (f *ownedSnapshotRevocationFixture) BatchGetItem(ctx context.Context, in *dynamodb.BatchGetItemInput,
+	opts ...func(*dynamodb.Options),
+) (*dynamodb.BatchGetItemOutput, error) {
+	result, err := f.Client.BatchGetItem(ctx, in, opts...)
+	if err == nil && f.afterHydrate != nil {
+		f.afterHydrate(ctx)
+	}
+	return result, err
 }

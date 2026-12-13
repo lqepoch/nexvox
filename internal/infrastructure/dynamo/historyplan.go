@@ -34,6 +34,9 @@ type HistoryLayout struct {
 	Route  channel.WorldChannelKey
 	Epoch  uint32
 	Shards uint8
+	// AudienceRevision isolates protected pointer rows from the ordinary history namespace.
+	// AudienceRevision 将受保护指针记录与普通历史命名空间隔离。
+	AudienceRevision uint64
 }
 
 // HistoryWindow is a frozen inclusive UTC time range, supplied by the trusted caller.
@@ -166,6 +169,10 @@ func (l HistoryLayout) valid() bool {
 }
 
 func (l HistoryLayout) partition(day string, shard uint8) string {
+	if l.AudienceRevision != 0 {
+		return fmt.Sprintf("TENANT#%s#PROTECTED-HISTORY#V%010d#AUDIENCE#%020d#WORLD#%s#CHANNEL#%s#DAY#%s#SHARD#%02d",
+			l.Route.Tenant().String(), l.Epoch, l.AudienceRevision, l.Route.World().String(), l.Route.Channel().String(), day, shard)
+	}
 	return fmt.Sprintf("TENANT#%s#HISTORY#V%010d#WORLD#%s#CHANNEL#%s#DAY#%s#SHARD#%02d",
 		l.Route.Tenant().String(), l.Epoch, l.Route.World().String(), l.Route.Channel().String(), day, shard)
 }

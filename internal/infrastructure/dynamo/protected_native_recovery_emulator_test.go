@@ -4,28 +4,36 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	upstream "github.com/centrifugal/centrifuge"
+	sdk "github.com/centrifugal/centrifuge-go"
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
 
+	"github.com/lqepoch/nexvox/internal/app/durablehistory"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	realtime "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
+	"github.com/lqepoch/nexvox/internal/service/history"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
@@ -270,6 +278,7 @@ func TestAWSEmulatorProtectedNativeWorldRecoveryFloor(t *testing.T) {
 		try(bearer, ticket, res.Subscribe.Epoch, res.Subscribe.Offset, true)
 		oldTicket, oldEpoch = ticket, res.Subscribe.Epoch
 	}
+	verifyOwnedWorldSnapshotSDK(t, ctx, client, table, route, actor, adapter, config, server.URL, bearer, ref)
 	if _, err := grant.Set(ctx, 1, true); err != nil {
 		t.Fatal(err)
 	}
@@ -286,4 +295,214 @@ func TestAWSEmulatorProtectedNativeWorldRecoveryFloor(t *testing.T) {
 	}
 	t.Log("Owned native JSON and Protobuf recovered one exact protected World frame without crossing session, epoch, offset or audience scope")
 	t.Log("Owned native JSON and Protobuf History returned one contiguous authorized page and denied an older cursor")
+}
+
+func verifyOwnedWorldSnapshotSDK(t *testing.T, ctx context.Context, provider *dynamodb.Client, authority string,
+	route channel.WorldChannelKey, actor identity.ProtectedActor, adapter *realtime.Adapter, tlsConfig *tls.Config,
+	httpURL, bearer string, ref identity.SessionReference,
+) {
+	t.Helper()
+	messages := localfixture.Table(t, ctx, provider)
+	historyGrant, err := NewProtectedWorldGrantOwner(authority, route, WorldGrantHistory, provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := historyGrant.Set(ctx, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	sendGrant, err := NewProtectedWorldGrantOwner(authority, route, WorldGrantSend, provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sendGrant.Set(ctx, 0, true); err != nil {
+		t.Fatal("could not provision the SDK fixture's independent writer grant", err)
+	}
+	repo, err := NewRepository(provider, messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := NewAudienceFencedProtectedWorldAppender(repo, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := time.Now()
+	base, _ := message.ParseID("sdk-resync-base")
+	overlap, _ := message.ParseID("sdk-resync-overlap")
+	warm, _ := message.ParseID("sdk-resync-warm")
+	accept := func(call context.Context, ref identity.SessionReference, id message.ID, at time.Time) error {
+		proof, err := ref.WorldSendFence(call, route)
+		if err != nil {
+			return err
+		}
+		envelope, err := message.NewEnvelope(id, "owned SDK snapshot", at)
+		if err != nil {
+			return err
+		}
+		_, err = writer.Append(call, proof, route, id.String(), envelope)
+		return err
+	}
+	if err := accept(ctx, ref, base, opened); err != nil {
+		t.Fatal(err)
+	}
+	baseEnvelope, _ := message.NewEnvelope(base, "owned SDK snapshot", opened)
+	if err := adapter.PublishProtectedAudienceAtRevision(ctx, route, 1, baseEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	topic, _ := worldruntime.AudienceTopic(route, 1)
+	address := strings.TrimPrefix(httpURL, "https://")
+	client := sdk.NewJsonClient("wss"+strings.TrimPrefix(httpURL, "https")+"/connection/websocket", sdk.Config{
+		Token: bearer, TLSConfig: tlsConfig, ReadTimeout: 2 * time.Second,
+		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
+		NetDialContext: func(call context.Context, network, destination string) (net.Conn, error) {
+			if network != "tcp" || destination != address {
+				return nil, errors.New("unexpected recovery fixture destination")
+			}
+			return (&net.Dialer{}).DialContext(call, "tcp4", address)
+		},
+	})
+	defer client.Close()
+	var attempts atomic.Uint64
+	var stateReads atomic.Uint64
+	var mu sync.Mutex
+	var staged realtime.OwnedWorldSnapshot
+	var stagedAttempt uint64
+	seen := make(map[string]int)
+	var duplicate int
+	overlapSeen := make(chan struct{}, 1)
+	warmSeen := make(chan struct{}, 1)
+	failures := make(chan error, 8)
+	fail := func(err error) {
+		select {
+		case failures <- err:
+		default:
+		}
+	}
+	attempts.Store(1)
+	sub, err := client.NewSubscription(topic, sdk.SubscriptionConfig{
+		GetState: func(sdk.SubscriptionGetStateEvent) (sdk.StreamPosition, error) {
+			stateReads.Add(1)
+			attempt := attempts.Load()
+			value, err := adapter.PrepareOwnedWorldSnapshot(ctx, ref,
+				func(call context.Context, exact identity.SessionReference, wanted channel.WorldChannelKey, revision uint64, through time.Time) (durablehistory.Page, error) {
+					if wanted != route || revision != 1 {
+						return durablehistory.Page{}, history.ErrNotFound
+					}
+					if err := accept(call, exact, overlap, through); err != nil {
+						return durablehistory.Page{}, err
+					}
+					frame, _ := message.NewEnvelope(overlap, "owned SDK snapshot", through)
+					if err := adapter.PublishProtectedAudienceAtRevision(call, route, revision, frame); err != nil {
+						return durablehistory.Page{}, err
+					}
+					window := HistoryWindow{From: opened, Through: through}
+					layout := HistoryLayout{Route: route, Epoch: 1, Shards: 4, AudienceRevision: revision}
+					reader, err := NewOwnedWorldSnapshotReader(provider, authority, messages, exact, layout, window)
+					if err != nil {
+						return durablehistory.Page{}, err
+					}
+					return reader.Read(call, durablehistory.Request{Actor: history.Actor{Tenant: actor.Tenant, Subject: actor.Character.String()},
+						Route: route, Window: history.Filter(window), PageSize: 8})
+				})
+			if err != nil {
+				return sdk.StreamPosition{}, err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if attempts.Load() != attempt {
+				return sdk.StreamPosition{}, sdk.ErrUnauthorized
+			}
+			staged, stagedAttempt = value, attempt
+			return sdk.StreamPosition{Epoch: value.Position.Epoch, Offset: value.Position.Offset}, nil
+		},
+		GetToken: func(sdk.SubscriptionTokenEvent) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if stagedAttempt != attempts.Load() || staged.Ticket() == "" {
+				return "", sdk.ErrUnauthorized
+			}
+			return staged.Ticket(), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.OnError(func(e sdk.SubscriptionErrorEvent) { fail(e.Error) })
+	sub.OnSubscribed(func(e sdk.SubscribedEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !e.WasRecovering || !e.Recovered || e.StreamPosition == nil || staged.Position.Epoch != e.StreamPosition.Epoch ||
+			stagedAttempt != attempts.Load() {
+			fail(errors.New("stale or unqualified SDK resynchronization"))
+			return
+		}
+		for _, message := range staged.Messages {
+			seen[message.ID().String()]++
+		}
+		staged.Messages = nil
+	})
+	sub.OnPublication(func(e sdk.PublicationEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if stagedAttempt != attempts.Load() {
+			return
+		}
+		var record struct {
+			ID string `json:"message_id"`
+		}
+		if err := json.Unmarshal(e.Data, &record); err != nil || record.ID == "" {
+			fail(errors.New("invalid owned SDK publication"))
+			return
+		}
+		if seen[record.ID] == 0 {
+			seen[record.ID]++
+		} else {
+			duplicate++
+		}
+		switch record.ID {
+		case overlap.String():
+			select {
+			case overlapSeen <- struct{}{}:
+			default:
+			}
+		case warm.String():
+			select {
+			case warmSeen <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err := sub.Subscribe(); err != nil {
+		t.Fatal(err)
+	}
+	await := func(done <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-done:
+		case err := <-failures:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	await(overlapSeen)
+	if err := client.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	frame, _ := message.NewEnvelope(warm, "owned warm reconnect", time.Now())
+	if err := adapter.PublishProtectedAudienceAtRevision(ctx, route, 1, frame); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	await(warmSeen)
+	mu.Lock()
+	defer mu.Unlock()
+	if stateReads.Load() != 1 || seen[base.String()] != 1 || seen[overlap.String()] != 1 || seen[warm.String()] != 1 || duplicate != 1 {
+		t.Fatal("SDK snapshot/replay overlap duplicated state or a warm reconnect fetched another snapshot")
+	}
+	t.Log("Pinned Go SDK applied the authorized snapshot after subscribe, deduplicated the overlap and reconnected without a reload")
 }

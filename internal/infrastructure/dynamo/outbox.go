@@ -200,6 +200,17 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	if protected != nil {
 		items = append(protected.conditions(), items...)
 		token = protected.token(token)
+		if protected.audience.revision != 0 {
+			// This index is exact for new audience-fenced writes; it cannot cover an older unindexed window.
+			// 此索引只覆盖新接收方栅栏写入，不能证明旧未索引时间窗的覆盖。
+			layout := HistoryLayout{Route: route, Epoch: 1, Shards: 4, AudienceRevision: protected.audience.revision}
+			pointer, err := PlanHistoryPointerPut(r.table, layout, route, layout.Epoch, envelope)
+			if err != nil {
+				return Receipt{}, ErrInvalid
+			}
+			items = append(items, pointer)
+			token = hash(protectedHistoryPointerSchema, token, getString(pointer.Put.Item, "pk"), getString(pointer.Put.Item, "sk"))[:32]
+		}
 		if protected.grant.revision != 0 {
 			marker, err := newProtectedWorldDueMarker(route, envelope.ID(), envelope.AcceptedAt(), protected.grant.revision, protected.audience.revision)
 			if err != nil {
