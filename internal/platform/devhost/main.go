@@ -584,7 +584,6 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		}
 		phaseDone := phase.BeginDrain()
 		stopPoll()
-		diagnostics.TryLog(logging.Event{Module: logging.Operations, Code: logging.StateTransition})
 		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
 		defer cancel()
 		if err := host.Shutdown(drain); err != nil {
@@ -613,12 +612,15 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	if announceErr != nil {
 		outputFailed()
-	} else if ctx.Err() == nil && phase.State() == lifecycle.Ready {
+	} else {
 		diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})
 	}
 	// A writer without its own cancellation can still hold the caller, not the listener.
 	// 不支持取消的输出可阻塞调用方，但不能阻塞监听器关停。
 	failed := <-stopped
+	// Emit the existing diagnostics in CLI order without gating resource cleanup.
+	// 按命令行原有顺序输出诊断，但不阻塞资源清理。
+	diagnostics.TryLog(logging.Event{Module: logging.Operations, Code: logging.StateTransition})
 	if failed || announceErr != nil {
 		return errRuntime
 	}
