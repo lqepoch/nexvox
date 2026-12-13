@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -96,22 +97,17 @@ type ProtectedWorldConfig struct {
 // Each nil subscription hook denies its own namespace; nil AttachBroker uses the in-memory broker.
 // 未设置某个订阅授权时拒绝其命名空间内的订阅；未设置 AttachBroker 时使用内存中间件。
 type Config struct {
-	OperationBudget             *OperationBudgetConfig
-	ProtectedWorld              *ProtectedWorldConfig
-	TradeHistory                *TradeHistoryConfig
-	TradeV2Route                channel.RoutingKey
-	Authenticate                Authenticate
-	AuthorizeSubscribe          AuthorizeSubscribe
-	AuthorizeTradeSubscribe     AuthorizeTypedSubscribe
-	AuthorizeAllianceSubscribe  AuthorizeTypedSubscribe
-	AuthorizeGuildSubscribe     AuthorizeTypedSubscribe
-	AuthorizePartySubscribe     AuthorizeTypedSubscribe
-	AuthorizeRaidSubscribe      AuthorizeTypedSubscribe
-	AuthorizeMapSubscribe       AuthorizeTypedSubscribe
-	AuthorizeProximitySubscribe AuthorizeTypedSubscribe
-	AuthorizeSystemSubscribe    AuthorizeTypedSubscribe
-	AttachBroker                BrokerAttachment
-	Diagnostics                 DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
+	OperationBudget    *OperationBudgetConfig
+	ProtectedWorld     *ProtectedWorldConfig
+	TradeHistory       *TradeHistoryConfig
+	TradeV2Route       channel.RoutingKey
+	Authenticate       Authenticate
+	AuthorizeSubscribe AuthorizeSubscribe
+	// TypedSubscriptions registers only explicit v1 typed policies; absent kinds cannot subscribe.
+	// TypedSubscriptions 只注册显式 v1 类型授权策略；未配置类型不可订阅。
+	TypedSubscriptions map[channel.ChannelKind]AuthorizeTypedSubscribe
+	AttachBroker       BrokerAttachment
+	Diagnostics        DiagnosticRecorder // Nil disables these diagnostics. 空值禁用这些诊断。
 }
 
 // Adapter owns the Centrifuge node and any attached broker resources.
@@ -146,6 +142,10 @@ type connectionSubject struct {
 // New starts an authorized transport with its selected broker or returns a startup error.
 // New 使用所选中间件启动受授权保护的传输；启动失败时返回错误。
 func New(cfg Config) (*Adapter, error) {
+	cfg.TypedSubscriptions = maps.Clone(cfg.TypedSubscriptions)
+	if !validTypedSubscriptions(cfg.TypedSubscriptions) {
+		return nil, errors.New("centrifuge: invalid typed subscription registration")
+	}
 	if err := validateTradeV2(cfg); err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ProtectedWorld != nil {
 		protected = *cfg.ProtectedWorld
 		if protected.Admit == nil || protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
-			cfg.AuthorizeSubscribe != nil || hasTypedSubscribe(&cfg) || cfg.AttachBroker != nil {
+			cfg.AuthorizeSubscribe != nil || len(cfg.TypedSubscriptions) != 0 || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
 		if protected.LocalBroker != nil && protected.Audience == nil {
@@ -380,8 +380,8 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	return &Adapter{
 		node:            node,
-		tradeEnabled:    cfg.AuthorizeTradeSubscribe != nil,
-		systemEnabled:   cfg.AuthorizeSystemSubscribe != nil,
+		tradeEnabled:    cfg.TypedSubscriptions[channel.KindTrade] != nil,
+		systemEnabled:   cfg.TypedSubscriptions[channel.KindSystem] != nil,
 		tradeHistory:    tradeHistory,
 		tradeV2Route:    cfg.TradeV2Route,
 		protectedWorld:  protected.Bind != nil,
@@ -515,7 +515,7 @@ func authorizeStream(ctx context.Context, cfg Config, subject Subject, e upstrea
 		}
 		// The route only selects the existing authority, never a grant or native option.
 		// 路由只选择现有权威，不授予权限，也不启用原生选项。
-		authorize := plan.subscribe(&cfg)
+		authorize := cfg.TypedSubscriptions[plan.kind]
 		if authorize == nil || (plan.needsTradeOffer && !acceptsTradeV2Offer(cfg.TradeV2Route, key, e.Data)) {
 			return upstream.ErrorPermissionDenied
 		}

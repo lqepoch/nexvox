@@ -81,7 +81,7 @@ func (f fixture) configureAlliance(cfg *localchat.Config, expires time.Time) (ht
 		return nil, err
 	}
 	scope := x.definition.Key().Scope()
-	cfg.AuthorizeAllianceSubscribe = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
+	cfg.TypedSubscriptions[channel.KindAlliance] = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
 		if subject.TenantID != scope.Tenant().String() {
 			return authorization.ErrDenied
 		}

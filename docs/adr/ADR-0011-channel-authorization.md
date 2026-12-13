@@ -83,3 +83,13 @@ Typed Guild admission intentionally keeps publication, active-session
 revocation and cross-world grants out of scope. The formal binary tests
 join/remove and replay against both native WebSocket encodings while
 a separate World route remains live.
+
+## Typed transport registration
+
+Local composition registers an explicit subscription owner by channel kind
+in one immutable runtime snapshot. The existing v1 route plan still owns wire
+encoding; a registration does not assign membership, permit publishing, or
+enable history or recovery. Trade and System owners remain composed by their
+corresponding services, not by external fixture registration. Protected
+World rejects any typed subscription registry until protected typed
+membership and revisioned delivery are independently qualified.

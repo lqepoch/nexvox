@@ -126,14 +126,14 @@ func (f fixture) configureLocation(cfg *localchat.Config, expires time.Time) (ht
 	}
 	var mapHTTP, proximityHTTP http.Handler
 	if x.mapWriter != nil {
-		cfg.AuthorizeMapSubscribe = subscribe
+		cfg.TypedSubscriptions[channel.KindMap] = subscribe
 		mapHTTP, err = newHandler(channel.KindMap, x.mapWriter)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 	}
 	if x.proximityWriter != nil {
-		cfg.AuthorizeProximitySubscribe = subscribe
+		cfg.TypedSubscriptions[channel.KindProximity] = subscribe
 		proximityHTTP, err = newHandler(channel.KindProximity, x.proximityWriter)
 	}
 	if err != nil {

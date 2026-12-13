@@ -18,13 +18,13 @@ func TestSystemOwnedPublicationAndFreshSubscriptionAreExact(t *testing.T) {
 	var calls atomic.Int32
 	a, endpoint := startFixture(t, Config{
 		Authenticate: trustedFixture,
-		AuthorizeSystemSubscribe: func(ctx context.Context, subject Subject, got channel.RoutingKey) error {
+		TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindSystem: func(ctx context.Context, subject Subject, got channel.RoutingKey) error {
 			calls.Add(1)
 			if _, ok := ctx.Deadline(); !ok || subject.TenantID != "team-a" || got != key {
 				return context.Canceled
 			}
 			return nil
-		},
+		}},
 	})
 	foreign := openFixture(t, endpoint)
 	checkReply(t, foreign, 1, "connect", map[string]any{"token": "team-b"}, true)

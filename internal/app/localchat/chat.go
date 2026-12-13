@@ -5,6 +5,7 @@ package localchat
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/netip"
 	"sync"
@@ -53,24 +54,21 @@ type TradeHistoryConfig struct {
 // Provide a loopback listener and HTTP timeouts in the enclosing server.
 // Config 要求为验证租户提供可信的身份验证器和策略。外部宿主需负责回环监听与 HTTP 超时。
 type Config struct {
-	OperationBudget             *centrifuge.OperationBudgetConfig
-	System                      *systemannouncement.Config
-	Verify                      func(context.Context, string) (Identity, error)
-	Check                       func(context.Context, send.VerifiedActor, channel.WorldChannelKey, authorization.Action) error
-	Memory                      memory.Config
-	Send                        send.Config
-	Dispatch                    dispatch.Config
-	Trade                       *trade.Config
-	TradeHistory                *TradeHistoryConfig
-	WorldDirect                 *worldbroadcast.Config
-	WorldHistory                *WorldHistoryConfig
-	AuthorizeAllianceSubscribe  centrifuge.AuthorizeTypedSubscribe
-	AuthorizeGuildSubscribe     centrifuge.AuthorizeTypedSubscribe
-	AuthorizePartySubscribe     centrifuge.AuthorizeTypedSubscribe
-	AuthorizeRaidSubscribe      centrifuge.AuthorizeTypedSubscribe
-	AuthorizeMapSubscribe       centrifuge.AuthorizeTypedSubscribe
-	AuthorizeProximitySubscribe centrifuge.AuthorizeTypedSubscribe
-	Diagnostics                 centrifuge.DiagnosticRecorder // Optional process-owned diagnostics. 可选的进程级诊断。
+	OperationBudget *centrifuge.OperationBudgetConfig
+	System          *systemannouncement.Config
+	Verify          func(context.Context, string) (Identity, error)
+	Check           func(context.Context, send.VerifiedActor, channel.WorldChannelKey, authorization.Action) error
+	Memory          memory.Config
+	Send            send.Config
+	Dispatch        dispatch.Config
+	Trade           *trade.Config
+	TradeHistory    *TradeHistoryConfig
+	WorldDirect     *worldbroadcast.Config
+	WorldHistory    *WorldHistoryConfig
+	// TypedSubscriptions supplies external channel owners; Trade and System are composed here.
+	// TypedSubscriptions 提供外部频道权威；交易与系统频道在此组装。
+	TypedSubscriptions map[channel.ChannelKind]centrifuge.AuthorizeTypedSubscribe
+	Diagnostics        centrifuge.DiagnosticRecorder // Optional process-owned diagnostics. 可选的进程级诊断。
 }
 
 // Chat owns volatile storage and an embedded Centrifuge node; it opens no listener.
@@ -128,26 +126,31 @@ func New(cfg Config) (*Chat, error) {
 		return nil, err
 	}
 
+	registrations := maps.Clone(cfg.TypedSubscriptions)
+	if registrations == nil {
+		registrations = make(map[channel.ChannelKind]centrifuge.AuthorizeTypedSubscribe)
+	}
+	if _, external := registrations[channel.KindTrade]; external {
+		return nil, ErrConfig
+	}
+	if _, external := registrations[channel.KindSystem]; external {
+		return nil, ErrConfig
+	}
 	var tradeService *trade.Service
 	var systemService *systemannouncement.Service
 	realtimeConfig := centrifuge.Config{
-		OperationBudget:             cfg.OperationBudget,
-		Authenticate:                verify.authenticateRealtime,
-		AuthorizeSubscribe:          policy.authorizeSubscribe,
-		AuthorizeAllianceSubscribe:  cfg.AuthorizeAllianceSubscribe,
-		AuthorizeGuildSubscribe:     cfg.AuthorizeGuildSubscribe,
-		AuthorizePartySubscribe:     cfg.AuthorizePartySubscribe,
-		AuthorizeRaidSubscribe:      cfg.AuthorizeRaidSubscribe,
-		AuthorizeMapSubscribe:       cfg.AuthorizeMapSubscribe,
-		AuthorizeProximitySubscribe: cfg.AuthorizeProximitySubscribe,
-		Diagnostics:                 cfg.Diagnostics,
+		OperationBudget:    cfg.OperationBudget,
+		Authenticate:       verify.authenticateRealtime,
+		AuthorizeSubscribe: policy.authorizeSubscribe,
+		TypedSubscriptions: registrations,
+		Diagnostics:        cfg.Diagnostics,
 	}
 	if cfg.Trade != nil {
 		tradeConfig := *cfg.Trade
 		if tradeConfig.Scope.Tenant() != cfg.Dispatch.Tenant {
 			return nil, ErrConfig
 		}
-		realtimeConfig.AuthorizeTradeSubscribe = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
+		registrations[channel.KindTrade] = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
 			if tradeService == nil || subject.TenantID != tradeConfig.Scope.Tenant().String() {
 				return authorization.ErrDenied
 			}
@@ -185,7 +188,7 @@ func New(cfg Config) (*Chat, error) {
 			return nil, ErrConfig
 		}
 		systemConfig = &snapshot
-		realtimeConfig.AuthorizeSystemSubscribe = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
+		registrations[channel.KindSystem] = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
 			scope := route.Scope()
 			if systemService == nil || subject.TenantID != scope.Tenant().String() {
 				return authorization.ErrDenied

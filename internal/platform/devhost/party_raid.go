@@ -92,7 +92,7 @@ func (f fixture) configureParty(cfg *localchat.Config, expires time.Time) (http.
 		return nil, err
 	}
 	scope := x.definition.Key().Scope()
-	cfg.AuthorizePartySubscribe = smallGroupSubscribe(scope, owner.Authorize)
+	cfg.TypedSubscriptions[channel.KindParty] = smallGroupSubscribe(scope, owner.Authorize)
 	return httpapi.NewPartyMembershipHandler(func(ctx context.Context, token string) (party.Writer, error) {
 		if !x.verify(ctx, token, expires) {
 			return party.Writer{}, httpapi.ErrUnauthenticated
@@ -119,7 +119,7 @@ func (f fixture) configureRaid(cfg *localchat.Config, expires time.Time) (http.H
 		return nil, err
 	}
 	scope := x.definition.Key().Scope()
-	cfg.AuthorizeRaidSubscribe = smallGroupSubscribe(scope, owner.Authorize)
+	cfg.TypedSubscriptions[channel.KindRaid] = smallGroupSubscribe(scope, owner.Authorize)
 	return httpapi.NewRaidMembershipHandler(func(ctx context.Context, token string) (raid.Writer, error) {
 		if !x.verify(ctx, token, expires) {
 			return raid.Writer{}, httpapi.ErrUnauthenticated

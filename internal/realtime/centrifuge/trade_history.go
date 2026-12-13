@@ -33,7 +33,7 @@ func validateTradeHistory(cfg Config) error {
 	if h == nil {
 		return nil
 	}
-	if cfg.ProtectedWorld != nil || cfg.AttachBroker != nil || cfg.AuthorizeTradeSubscribe == nil ||
+	if cfg.ProtectedWorld != nil || cfg.AttachBroker != nil || cfg.TypedSubscriptions[channel.KindTrade] == nil ||
 		!h.Route.Valid() || h.Route.Kind() != channel.KindTrade || h.Size <= 0 || h.Size > maxTradeHistorySize ||
 		h.TTL < time.Second || h.TTL > maxTradeHistoryTTL || h.TTL%time.Second != 0 || h.Authorize == nil {
 		return errors.New("centrifuge: Trade history requires exact owned local configuration")
