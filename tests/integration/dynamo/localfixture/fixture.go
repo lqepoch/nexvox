@@ -113,7 +113,17 @@ func Client(port string) (*dynamodb.Client, func(), error) {
 
 func Table(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
 	t.Helper()
-	return tableWithStream(t, ctx, client, nil)
+	return tableWithStream(t, ctx, client, "NexVoxLocalProof_", nil)
+}
+
+// PrivateTestTable owns a disposable table admitted by the explicit private command fixture.
+// PrivateTestTable 管理显式私信命令测试接受的一次性数据表。
+func PrivateTestTable(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
+	t.Helper()
+	if os.Getenv(AWSEmulatorDirEnv) == "" {
+		t.Fatal("the owned private test table requires AWS Emulator")
+	}
+	return tableWithStream(t, ctx, client, "nexvox-private-test-", nil)
 }
 
 // TableWithGenerationStream owns one emulator table with both stream images enabled.
@@ -123,18 +133,18 @@ func TableWithGenerationStream(t *testing.T, ctx context.Context, client *dynamo
 	if os.Getenv(AWSEmulatorDirEnv) == "" {
 		t.Fatal("the owned generation stream requires AWS Emulator")
 	}
-	return tableWithStream(t, ctx, client, &types.StreamSpecification{
+	return tableWithStream(t, ctx, client, "NexVoxLocalProof_", &types.StreamSpecification{
 		StreamEnabled: aws.Bool(true), StreamViewType: types.StreamViewTypeNewAndOldImages,
 	})
 }
 
-func tableWithStream(t *testing.T, ctx context.Context, client *dynamodb.Client, stream *types.StreamSpecification) string {
+func tableWithStream(t *testing.T, ctx context.Context, client *dynamodb.Client, prefix string, stream *types.StreamSpecification) string {
 	t.Helper()
 	random := make([]byte, 8)
 	if _, err := rand.Read(random); err != nil {
 		t.Fatal(err)
 	}
-	table := "NexVoxLocalProof_" + hex.EncodeToString(random)
+	table := prefix + hex.EncodeToString(random)
 	_, err := client.CreateTable(ctx, &dynamodb.CreateTableInput{
 		TableName: &table,
 		AttributeDefinitions: []types.AttributeDefinition{
