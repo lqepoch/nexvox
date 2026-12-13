@@ -40,7 +40,7 @@ func TestManagedGatewayBrokerRequiresSameReviewedStorageWorkload(t *testing.T) {
 		calls++
 		return aws.Config{Region: d.Region, Credentials: syntheticGatewayCredentials{t, aws.CredentialSourceIMDS}}, nil
 	}
-	if p, err := newManagedGatewayBroker(t.Context(), gateway, broker, load); err != nil || p == nil || calls != 1 {
+	if p, err := newGatewayElastiCachePresigner(t.Context(), gateway, broker, load); err != nil || p == nil || calls != 1 {
 		t.Fatalf("exact same-workload broker did not assemble without I/O: %v", err)
 	}
 	b.Role = "OtherApprovedRole"
@@ -48,7 +48,7 @@ func TestManagedGatewayBrokerRequiresSameReviewedStorageWorkload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p, err := newManagedGatewayBroker(t.Context(), gateway, other, load); !errors.Is(err, ErrConfiguration) || p != nil || calls != 1 {
+	if p, err := newGatewayElastiCachePresigner(t.Context(), gateway, other, load); !errors.Is(err, ErrConfiguration) || p != nil || calls != 1 {
 		t.Fatal("different reviewed workloads were composed or loaded")
 	}
 }

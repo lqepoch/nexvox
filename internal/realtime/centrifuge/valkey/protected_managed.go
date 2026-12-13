@@ -14,7 +14,7 @@ import (
 
 // GatewayTokenSource returns sensitive short-lived signing output only to an approved broker attachment.
 // GatewayTokenSource 仅向获准的中间件适配器交付敏感的短期签名结果。
-type GatewayTokenSource func(context.Context) (centrifuge.RedisAuthCredentials, time.Time, error)
+type GatewayTokenSource func(context.Context) (username, secret string, refreshAfter, expiresAt time.Time, err error)
 
 // ProtectedManagedGateway is the exclusive managed TLS broker attachment for a receiving gateway.
 // ProtectedManagedGateway 是接收网关专用的托管 TLS 中间件连接。
@@ -50,13 +50,13 @@ func NewProtectedManagedGateway(owner context.Context, approval preflight.Approv
 			}
 			bounded, cancel := context.WithTimeout(owner, target.Token)
 			defer cancel()
-			cred, expiry, err := issue(bounded)
+			username, secret, refreshAfter, expiry, err := issue(bounded)
 			now := time.Now()
-			if err != nil || bounded.Err() != nil || cred.Username != target.User || cred.Password == "" ||
-				!cred.RefreshAfter.After(now) || !cred.RefreshAfter.Before(expiry) || expiry.After(now.Add(15*time.Minute)) {
+			if err != nil || bounded.Err() != nil || username != target.User || secret == "" ||
+				!refreshAfter.After(now) || !refreshAfter.Before(expiry) || expiry.After(now.Add(15*time.Minute)) {
 				return centrifuge.RedisAuthCredentials{}, errConnect
 			}
-			return cred, nil
+			return centrifuge.RedisAuthCredentials{Username: username, Password: secret, RefreshAfter: refreshAfter}, nil
 		},
 	}
 	if _, err := cfg.shardConfig(); err != nil {

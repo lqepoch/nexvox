@@ -54,7 +54,7 @@ func TestManagedGatewayOnlySignsForApprovedTLSNetworks(t *testing.T) {
 	owner, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	calls, stale := 0, false
-	p, err := NewProtectedManagedGateway(owner, approval, func(ctx context.Context) (centrifuge.RedisAuthCredentials, time.Time, error) {
+	p, err := NewProtectedManagedGateway(owner, approval, func(ctx context.Context) (string, string, time.Time, time.Time, error) {
 		calls++
 		if _, ok := ctx.Deadline(); !ok {
 			t.Error("token mint was not time bounded")
@@ -63,7 +63,7 @@ func TestManagedGatewayOnlySignsForApprovedTLSNetworks(t *testing.T) {
 		if stale {
 			refresh = time.Now().Add(-time.Second)
 		}
-		return centrifuge.RedisAuthCredentials{Username: "fixture-user", Password: "synthetic", RefreshAfter: refresh}, time.Now().Add(3 * time.Minute), nil
+		return "fixture-user", "synthetic", refresh, time.Now().Add(3 * time.Minute), nil
 	})
 	if err != nil || calls != 0 {
 		t.Fatalf("guarded broker construction must not sign: %v", err)
