@@ -14,7 +14,10 @@ import (
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
-func runAWSEmulator(ctx context.Context, root, directory string, output io.Writer) (result error) {
+func runAWSEmulator(ctx context.Context, root, directory, valkey string, output io.Writer) (result error) {
+	if err := validateValkeyArchive(valkey); err != nil {
+		return err
+	}
 	check, stop := context.WithTimeout(ctx, 5*time.Second)
 	port, err := localfixture.VerifyAWSEmulator(check, directory)
 	stop()
@@ -38,21 +41,31 @@ func runAWSEmulator(ctx context.Context, root, directory string, output io.Write
 			result = errors.Join(result, errors.New("cannot remove the private test directory"))
 		}
 	}()
+	valkeyPath, err := stageValkeyArchive(ctx, root, work, valkey)
+	if err != nil {
+		return err
+	}
 	// Reuse the existing proven integration cases without adding another suite.
 	// 复用已验证的现有集成测试，不再增加一套测试。
-	cmd := exec.Command(goPath, "test", "-mod=readonly", "-race", "-count=1", "-v", "-timeout=80s",
-		"./internal/infrastructure/dynamo", "./internal/app/localchat", "-run",
-		"^(TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions|TestDynamoDBLocalProtectedSessionAuthorityThroughREST|TestAWSEmulatorProtectedWorldSendFencing|TestAWSEmulatorProtectedRESTSend|TestDynamoDBLocalAuthorizedSendAcceptance)$")
-	cmd.Dir, cmd.Stdout, cmd.Stderr = root, output, output
-	cmd.Env = append(systemEnv(), "HOME="+work, "USERPROFILE="+work, "TMPDIR="+work, "TMP="+work, "TEMP="+work,
+	steps := [][]string{{"-timeout=80s", "./internal/infrastructure/dynamo", "./internal/app/localchat", "-run",
+		"^(TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions|TestDynamoDBLocalProtectedSessionAuthorityThroughREST|TestAWSEmulatorProtectedWorldSendFencing|TestAWSEmulatorProtectedRESTSend|TestDynamoDBLocalAuthorizedSendAcceptance)$"}}
+	env := append(systemEnv(), "HOME="+work, "USERPROFILE="+work, "TMPDIR="+work, "TMP="+work, "TEMP="+work,
 		"GOCACHE="+caches.GOCACHE, "GOMODCACHE="+caches.GOMODCACHE, "GOTOOLCHAIN=local",
 		"GOPROXY=off", "GOSUMDB=off", "GOWORK=off", "GOENV=off", "AWS_EC2_METADATA_DISABLED=true",
 		"NEXVOX_DYNAMO_LOCAL_TEST=1", portMarker+port, localfixture.AWSEmulatorDirEnv+"="+directory)
 	if _, err := fmt.Fprintln(output, "Owned AWS Emulator verified via loopback TLS and STS account 000000000000"); err != nil {
 		return errors.New("cannot report AWS Emulator identity")
 	}
-	if err := runOwned(ctx, cmd); err != nil {
-		return errors.New("owned AWS Emulator integration tests failed or were canceled")
+	if valkeyPath != "" {
+		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath)
+		steps = append(steps, valkeyBaselineArgs())
+	}
+	for _, step := range steps {
+		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)
+		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = root, env, output, output
+		if err := runOwned(ctx, cmd); err != nil {
+			return errors.New("owned AWS Emulator integration tests failed or were canceled")
+		}
 	}
 	return ctx.Err()
 }

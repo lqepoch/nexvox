@@ -32,7 +32,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return browserNode(ctx, args[1:], stdout)
 	}
 	if len(args) == 0 || args[0] != "dynamodb" {
-		return errors.New("usage: go run ./tools/local-test dynamodb (--archive PATH [--valkey-archive PATH] | --emulator-dir PATH), or local-test rest-interop, or local-test browser-node --go PATH --node PATH --tsc PATH")
+		return errors.New("usage: go run ./tools/local-test dynamodb (--archive PATH | --emulator-dir PATH) [--valkey-archive PATH], or local-test rest-interop, or local-test browser-node --go PATH --node PATH --tsc PATH")
 	}
 	flags := flag.NewFlagSet("local-test dynamodb", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -53,8 +53,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 			valkeySet = true
 		}
 	})
-	if emulatorSet && (*emulator == "" || archiveSet || valkeySet) {
-		return errors.New("choose the AWS Emulator run directory or the DynamoDB Local archives")
+	if emulatorSet && (*emulator == "" || archiveSet || (valkeySet && *valkey == "")) {
+		return errors.New("choose one DynamoDB source and pass an explicit Valkey archive path when selected")
 	}
 	if *emulator == "" {
 		if !archiveSet {
@@ -77,7 +77,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	if *emulator != "" {
-		return runAWSEmulator(ctx, root, *emulator, stdout)
+		return runAWSEmulator(ctx, root, *emulator, *valkey, stdout)
 	}
 	return runDynamo(ctx, root, *archive, *valkey, stdout)
 }

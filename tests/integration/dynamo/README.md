@@ -100,8 +100,7 @@ ID token and a reused authorization code. The unchanged access token and the
 pool's loopback JWKS drive the DynamoDB identity binding and protected WSS cases.
 The test does not cover a real browser UI, public DNS, MFA or deployed AWS.
 The Go launcher does not start or install the emulator, read
-ambient AWS profiles, use a Valkey archive, or replace the DynamoDB Local
-comparison. The [AWS Emulator workflow](../../../.github/workflows/aws-emulator.yml) runs
+ambient AWS profiles, or fall back to DynamoDB Local. The [AWS Emulator workflow](../../../.github/workflows/aws-emulator.yml) runs
 this same command on supported changes and on demand. It pins the signed
 Linux package, uses a private per-job home and does not use AWS credentials
 or public AWS API endpoints. The archive commands above are independent,
@@ -119,3 +118,16 @@ permission, checks stable authorized replay, and denies replay after policy or
 session revocation. HTTP 202 only confirms acceptance. This fixture does not
 enable the production route, provide production channel policy, run Valkey, or
 prove delivery.
+
+
+On Linux amd64 the same official AWS Emulator runner can opt into the existing
+two-node outbox/Valkey baseline, using the same pinned native archive:
+
+```text
+go run ./tools/local-test dynamodb --emulator-dir "/absolute/path/to/.aws/emulator/9297" --valkey-archive "/absolute/path/to/valkey-9.2.2-jammy-x86_64.tar.gz"
+```
+
+This uses an actual local Valkey server and the official AWS Emulator for
+DynamoDB. The Linux AWS Emulator workflow includes this exact pinned archive. It proves the existing known-key outbox broker fanout and fenced ACK,
+including response-loss behavior, for the legacy World path only. It does not
+enable protected publication, measure cluster failover or prove capacity.

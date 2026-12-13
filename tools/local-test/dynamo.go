@@ -26,8 +26,8 @@ func runDynamo(ctx context.Context, root, archive, valkey string, output io.Writ
 	if !dynamoPlatform(runtime.GOOS, runtime.GOARCH) {
 		return errors.New("no pinned DynamoDB Local native library for this platform")
 	}
-	if valkey != "" && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || !filepath.IsAbs(valkey)) {
-		return errors.New("optional Valkey archive requires Linux amd64 and an absolute archive path")
+	if err := validateValkeyArchive(valkey); err != nil {
+		return err
 	}
 	goPath := filepath.Join(runtime.GOROOT(), "bin", "go")
 	if runtime.GOOS == "windows" {
@@ -63,20 +63,9 @@ func runDynamo(ctx context.Context, root, archive, valkey string, output io.Writ
 	if err := unpack(ctx, snapshot, dist, ""); err != nil {
 		return errors.New("cannot unpack the pinned DynamoDB Local archive")
 	}
-	valkeyPath := ""
-	if valkey != "" {
-		digest, err := valkeyArchiveSHA256(root)
-		if err != nil {
-			return err
-		}
-		snapshot := filepath.Join(work, "valkey.tar.gz")
-		if err := pinnedArchive(ctx, valkey, snapshot, digest); err != nil {
-			return err
-		}
-		if err := unpack(ctx, snapshot, work, valkeyMember); err != nil {
-			return errors.New("cannot unpack the pinned Valkey server member")
-		}
-		valkeyPath = filepath.Join(work, "valkey-server")
+	valkeyPath, err := stageValkeyArchive(ctx, root, work, valkey)
+	if err != nil {
+		return err
 	}
 	env := append(systemEnv(), "HOME="+home, "USERPROFILE="+home, "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
 	dest := &readyPort{port: make(chan int, 1)}
@@ -119,7 +108,7 @@ func runDynamo(ctx context.Context, root, archive, valkey string, output io.Writ
 	}
 	if valkeyPath != "" {
 		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath)
-		steps = append(steps, []string{"-timeout=30s", "./tests/integration/broker", "-run", "^TestDynamoDBLocalV2ToValkeyCrossNode$"})
+		steps = append(steps, valkeyBaselineArgs())
 	}
 	for _, step := range steps {
 		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)
@@ -129,6 +118,35 @@ func runDynamo(ctx context.Context, root, archive, valkey string, output io.Writ
 		}
 	}
 	return tests.Err()
+}
+
+func validateValkeyArchive(archive string) error {
+	if archive != "" && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || !filepath.IsAbs(archive)) {
+		return errors.New("optional Valkey archive requires Linux amd64 and an absolute archive path")
+	}
+	return nil
+}
+
+func stageValkeyArchive(ctx context.Context, root, work, archive string) (string, error) {
+	if archive == "" {
+		return "", nil
+	}
+	digest, err := valkeyArchiveSHA256(root)
+	if err != nil {
+		return "", err
+	}
+	snapshot := filepath.Join(work, "valkey.tar.gz")
+	if err := pinnedArchive(ctx, archive, snapshot, digest); err != nil {
+		return "", err
+	}
+	if err := unpack(ctx, snapshot, work, valkeyMember); err != nil {
+		return "", errors.New("cannot unpack the pinned Valkey server member")
+	}
+	return filepath.Join(work, "valkey-server"), nil
+}
+
+func valkeyBaselineArgs() []string {
+	return []string{"-timeout=30s", "./tests/integration/broker", "-run", "^TestDynamoDBLocalV2ToValkeyCrossNode$"}
 }
 
 // Reuse the release checksum maintained for the same Valkey test artifact.
