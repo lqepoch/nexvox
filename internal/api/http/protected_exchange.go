@@ -29,6 +29,19 @@ type ProtectedSessionIssuer interface {
 // NewProtectedExchangeHandler does not mount a route or choose an identity provider.
 // NewProtectedExchangeHandler 不挂载路由，也不选择身份提供方。
 func NewProtectedExchangeHandler(issuer ProtectedSessionIssuer, timeout time.Duration, diagnostics SendDiagnostics) (http.Handler, error) {
+	return protectedExchangeHandler(ProtectedExchangePath, issuer, timeout, diagnostics)
+}
+
+// NewProtectedPrivateTestExchangeHandler adapts the same exchange contract under the owned test path.
+// NewProtectedPrivateTestExchangeHandler 在自有测试路径复用同一会话交换契约。
+func NewProtectedPrivateTestExchangeHandler(issuer *identity.ProtectedSessions, timeout time.Duration, diagnostics SendDiagnostics) (http.Handler, error) {
+	if !issuer.HasPrivateAnchor() {
+		return nil, ErrUnavailable
+	}
+	return protectedExchangeHandler(PrivateTestExchangePath, issuer, timeout, diagnostics)
+}
+
+func protectedExchangeHandler(path string, issuer ProtectedSessionIssuer, timeout time.Duration, diagnostics SendDiagnostics) (http.Handler, error) {
 	if issuer == nil || timeout <= 0 || timeout > 5*time.Second {
 		return nil, ErrUnavailable
 	}
@@ -50,7 +63,7 @@ func NewProtectedExchangeHandler(issuer ProtectedSessionIssuer, timeout time.Dur
 			}
 			record(logging.RequestRejected, reason)
 		}
-		if r.URL.Path != ProtectedExchangePath || r.URL.EscapedPath() != ProtectedExchangePath {
+		if r.URL.Path != path || r.URL.EscapedPath() != path {
 			fail(ErrNotFound)
 			return
 		}
