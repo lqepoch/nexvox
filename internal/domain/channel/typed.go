@@ -1,5 +1,7 @@
 package channel
 
+import "time"
+
 // ChannelKind is an explicit product kind, not a topic prefix or a grant.
 // ChannelKind 是显式产品类型，不是主题前缀或授权。
 type ChannelKind uint8
@@ -16,10 +18,11 @@ const (
 	KindMap       ChannelKind = 7
 	KindProximity ChannelKind = 8
 	KindSystem    ChannelKind = 9
+	KindEvent     ChannelKind = 10
 )
 
 func (k ChannelKind) Valid() bool {
-	return k == KindWorld || k == KindTrade || k == KindAlliance || k == KindGuild || k == KindParty || k == KindRaid || k == KindMap || k == KindProximity || k == KindSystem
+	return k == KindWorld || k == KindTrade || k == KindAlliance || k == KindGuild || k == KindParty || k == KindRaid || k == KindMap || k == KindProximity || k == KindSystem || k == KindEvent
 }
 
 // ChannelScope binds a channel to the exact tenant and logical world.
@@ -107,13 +110,51 @@ type ChannelDefinition struct {
 	key       RoutingKey
 	revision  uint64
 	lifecycle ChannelLifecycle
+	opensAt   time.Time
+	endsAt    time.Time
 }
 
 func NewChannelDefinition(key RoutingKey, revision uint64, state ChannelLifecycle) (ChannelDefinition, bool) {
-	if !key.Valid() || revision == 0 || (state != ChannelActive && state != ChannelArchived) {
+	if key.Kind() == KindEvent || !validChannelDefinition(key, revision, state) {
 		return ChannelDefinition{}, false
 	}
 	return ChannelDefinition{key: key, revision: revision, lifecycle: state}, true
+}
+
+func validChannelDefinition(key RoutingKey, revision uint64, state ChannelLifecycle) bool {
+	return key.Valid() && revision != 0 && (state == ChannelActive || state == ChannelArchived)
+}
+
+// MaxEventWindow bounds one scheduled occurrence, not the lifespan of its immutable ID.
+// MaxEventWindow 限定单次活动时长，不限制其不可变标识的存续时间。
+const MaxEventWindow = 7 * 24 * time.Hour
+
+// NewTimedEventDefinition requires a bounded authority-owned active window.
+// NewTimedEventDefinition 要求权威方持有一个有界的活动窗口。
+func NewTimedEventDefinition(key RoutingKey, revision uint64, state ChannelLifecycle, opensAt, endsAt time.Time) (ChannelDefinition, bool) {
+	if key.Kind() != KindEvent || !validChannelDefinition(key, revision, state) ||
+		opensAt.IsZero() || endsAt.IsZero() || !endsAt.After(opensAt) || endsAt.Sub(opensAt) > MaxEventWindow {
+		return ChannelDefinition{}, false
+	}
+	return ChannelDefinition{key: key, revision: revision, lifecycle: state, opensAt: opensAt.UTC(), endsAt: endsAt.UTC()}, true
+}
+
+// ActiveAt uses the supplied trusted observation time and a half-open event window.
+// ActiveAt 使用提供的可信观察时间和左闭右开的活动窗口。
+func (d ChannelDefinition) ActiveAt(now time.Time) bool {
+	if now.IsZero() || d.lifecycle != ChannelActive || !d.key.Valid() || d.revision == 0 {
+		return false
+	}
+	if d.key.Kind() != KindEvent {
+		return true
+	}
+	return !d.opensAt.IsZero() && !d.endsAt.IsZero() && !now.Before(d.opensAt) && now.Before(d.endsAt)
+}
+
+// EventWindow returns the exact scheduled window without granting permission.
+// EventWindow 返回确切的活动窗口，但不授予权限。
+func (d ChannelDefinition) EventWindow() (time.Time, time.Time, bool) {
+	return d.opensAt, d.endsAt, d.key.Kind() == KindEvent && !d.opensAt.IsZero() && d.endsAt.After(d.opensAt)
 }
 
 func (d ChannelDefinition) Key() RoutingKey             { return d.key }
@@ -125,8 +166,21 @@ func (d ChannelDefinition) Lifecycle() ChannelLifecycle { return d.lifecycle }
 type GroupMembershipVersion struct {
 	Definition uint64
 	Member     uint64
+	EventUntil time.Time
 }
 
 // Valid rejects missing or uninitialized versions.
 // Valid 拒绝缺失或尚未初始化的版本。
 func (v GroupMembershipVersion) Valid() bool { return v.Definition != 0 && v.Member != 0 }
+
+// ValidAt requires a deadline only for scheduled event proof, in addition to exact versions.
+// ValidAt 除确切版本外，仅为定时活动权限证明要求截止时间。
+func (v GroupMembershipVersion) ValidAt(kind ChannelKind, now time.Time) bool {
+	if !v.Valid() || now.IsZero() {
+		return false
+	}
+	if kind == KindEvent {
+		return !v.EventUntil.IsZero() && now.Before(v.EventUntil)
+	}
+	return v.EventUntil.IsZero()
+}

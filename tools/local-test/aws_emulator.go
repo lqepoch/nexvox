@@ -87,7 +87,8 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, wss32 b
 			"-run", "^TestAWSEmulatorProtectedSelfConnectionsAcrossNativeNodes$"}, []string{"-timeout=23s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedNativeWorldRecoveryFloor$"}, []string{"-timeout=25s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedNativePrivateDirectoryCommand$"}, []string{"-timeout=40s", "./internal/infrastructure/dynamo",
-			"-run", "^TestAWSEmulatorProtectedNativePrivateInbox$"}, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
+			"-run", "^TestAWSEmulatorProtectedNativePrivateInbox$"}, []string{"-timeout=45s", "./internal/infrastructure/dynamo",
+			"-run", "^TestAWSEmulatorProtectedNativeTimedEventControl$"}, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedRESTSendHostStream$"}, valkeyBaselineArgs(true), []string{"-timeout=28s", "./internal/realtime/centrifuge/valkey",
 			"-run", "^TestOwned(ProtectedValkeyProfileRequiresExclusiveTLSAndCredentials|TLSPrimaryDNSFollows(Replacement|PromotedReplica)|TLSValkeySharedPositionNativeComparison)$"})
 	}

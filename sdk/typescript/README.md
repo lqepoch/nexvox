@@ -74,3 +74,15 @@ deduplicate by conversation ID. A visible unread flag is not an unread count or 
 运行时须显式启用私信收件箱。用 Cognito 访问令牌交换短期私信会话，并与世界频道凭证分开保存。
 序号保留十进制字符串，避免 JavaScript 数字精度损失。收件箱索引是最终一致的；刷新第一页
 可查询新活动，游标仅限原会话使用，按会话 ID 去重。未读标记不是未读计数或投递回执。
+
+### Timed player events
+
+With a protected player session, call `listTimedEvents()` for a bounded active-event window,
+or `getTimedEvent(eventId)` for authorized direct discovery. Subscribe to the returned
+`topic` using the normal native realtime client; it is not a grant and it may expire.
+Use `sendTimedEventMessage(eventId, body)` once. An unconfirmed ephemeral send is not
+automatically replayed. Do not put a game-service workload credential in a player client.
+
+持有受保护玩家会话后，可用 `listTimedEvents()` 查询有界活动窗口，或按活动 ID 查询。
+用原生实时客户端订阅返回的 `topic`；它不代表权限，并可能到期。消息仅提交一次，
+未知发布结果不会自动重放。玩家端不得保存游戏服务凭据。

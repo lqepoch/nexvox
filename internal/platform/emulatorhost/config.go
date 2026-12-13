@@ -35,6 +35,7 @@ type config struct {
 	BrokerUsername, BrokerPassword                string
 	Private                                       *privateConfig
 	Group                                         *groupTestConfig
+	Events                                        *timedEventsConfig
 }
 
 func readConfig(input io.Reader) (config, error) {
@@ -95,6 +96,19 @@ func readConfig(input io.Reader) (config, error) {
 			c.Group = &group
 			continue
 		}
+		if err == nil && isString && key == "timed_events" {
+			if c.Events != nil {
+				return empty, errConfig
+			}
+			var raw json.RawMessage
+			var events timedEventsConfig
+			if d.Decode(&raw) != nil || jsonv2.Unmarshal(raw, &events, jsonv2.RejectUnknownMembers(true)) != nil || !events.complete() {
+				return empty, errConfig
+			}
+			c.Events = &events
+			continue
+		}
+
 		dst := fields[key]
 		if err != nil || !isString || dst == nil {
 			return empty, errConfig
@@ -148,6 +162,10 @@ func readConfig(input io.Reader) (config, error) {
 	default:
 		return empty, errConfig
 	}
+	if e := c.Events; e != nil && (c.WorldRole != "" || c.Group != nil || e.AppClient == c.ClientID || e.Scope == c.Scope) {
+		return empty, errConfig
+	}
+
 	if len(fields) != 0 {
 		return empty, errConfig
 	}

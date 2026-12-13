@@ -326,3 +326,39 @@ test("private inbox operations use only their explicit credential and preserve f
   await assert.rejects(client.acknowledgePrivateMessage("cc1", "message-1", "01"), TypeError);
   assert.equal(calls.length, 5);
 });
+
+test("timed events use an exact native topic and do not retry an unconfirmed send", async () => {
+  const row = {
+    eventId: "event-a", label: "Night market", topic: "timed-event:v1:tenant:world:event-a",
+    opensAt: "2026-12-13T10:00:00.000000001Z", expiresAt: "2026-12-13T10:00:00.000000002Z",
+  };
+  const paths = [];
+  const client = new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: () => credential,
+    fetch: async (url, options) => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      assert.equal(options.headers.get("Authorization"), "Bearer " + credential);
+      if (path === "/v1/chat/events") return json({events: [row], partial: true}, 200);
+      if (path === "/v1/chat/events/event-a") return json(row, 200);
+      if (path === "/v1/chat/events/event-a/messages") {
+        assert.deepEqual(JSON.parse(options.body), {body: "hello event"});
+        assert.equal(options.headers.has("Idempotency-Key"), false);
+        return json({reason: "publication_unconfirmed", retry: "no_retry"}, 503);
+      }
+      assert.fail("unexpected timed event path");
+    },
+  });
+  assert.deepEqual(await client.listTimedEvents(), {events: [row], partial: true});
+  assert.deepEqual(await client.getTimedEvent("event-a"), row);
+  await assert.rejects(client.sendTimedEventMessage("event-a", "hello event"), (why) =>
+    why instanceof ApiError && why.status === 503 && why.reason === "publication_unconfirmed" && why.retry === "no_retry");
+  assert.equal(paths.length, 3);
+
+  const malformed = new NexVoxRestClient({
+    origin: "https://api.example.invalid", bearerToken: () => credential,
+    fetch: async () => json({...row, topic: "timed-event:v1:tenant:world:other"}, 200),
+  });
+  await assert.rejects(malformed.getTimedEvent("event-a"), ProtocolError);
+});

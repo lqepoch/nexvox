@@ -11,10 +11,12 @@ import (
 
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
 )
 
 const (
 	protectedGroupDefinitionSchema = "nexvox-typed-group-definition-v1"
+	protectedEventDefinitionSchema = "nexvox-typed-event-definition-v1"
 	protectedGroupMemberSchema     = "nexvox-typed-group-member-v1"
 	protectedGroupSendSchema       = "nexvox-typed-group-send-v1"
 )
@@ -41,7 +43,7 @@ func NewProtectedGroupSubscription(table string, client protectedGroupReader) (*
 
 func groupAdmissionKind(kind channel.ChannelKind) bool {
 	switch kind {
-	case channel.KindGuild, channel.KindAlliance, channel.KindParty, channel.KindRaid:
+	case channel.KindGuild, channel.KindAlliance, channel.KindParty, channel.KindRaid, channel.KindEvent:
 		return true
 	default:
 		return false
@@ -76,6 +78,51 @@ func groupFlag(row map[string]types.AttributeValue, name string) (bool, bool) {
 	return ok && value != nil && value.Value, ok && value != nil
 }
 
+func protectedDefinitionSchema(kind channel.ChannelKind) string {
+	if kind == channel.KindEvent {
+		return protectedEventDefinitionSchema
+	}
+	return protectedGroupDefinitionSchema
+}
+
+func exactEventTimestamp(value types.AttributeValue) (time.Time, bool) {
+	n, ok := value.(*types.AttributeValueMemberN)
+	if !ok || n == nil {
+		return time.Time{}, false
+	}
+	v, err := strconv.ParseInt(n.Value, 10, 64)
+	if err != nil || v <= 0 || n.Value != strconv.FormatInt(v, 10) {
+		return time.Time{}, false
+	}
+	return time.Unix(0, v).UTC(), true
+}
+
+func decodeProtectedGroupDefinition(route channel.RoutingKey, key map[string]types.AttributeValue, row map[string]types.AttributeValue) (channel.ChannelDefinition, bool) {
+	base := 9
+	if route.Kind() == channel.KindEvent {
+		base += 2
+	}
+	active, activeOK := groupFlag(row, "active")
+	revision := protectedReadUint(row["revision"])
+	if len(row) != base || !protectedExactKey(row, key) || getString(row, "schema") != protectedDefinitionSchema(route.Kind()) ||
+		!exactGroupScope(row, route) || revision == 0 || !activeOK {
+		return channel.ChannelDefinition{}, false
+	}
+	state := channel.ChannelArchived
+	if active {
+		state = channel.ChannelActive
+	}
+	if route.Kind() != channel.KindEvent {
+		return channel.NewChannelDefinition(route, revision, state)
+	}
+	start, so := exactEventTimestamp(row["starts_ns"])
+	end, eo := exactEventTimestamp(row["ends_ns"])
+	if !so || !eo {
+		return channel.ChannelDefinition{}, false
+	}
+	return channel.NewTimedEventDefinition(route, revision, state, start, end)
+}
+
 // Authorize permits only fresh group subscription; it gives no delivery or publication permission.
 // Authorize 只允许新的群组订阅，不提供投递或发布权限。
 func (g *ProtectedGroupSubscription) Authorize(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) error {
@@ -86,17 +133,23 @@ func (g *ProtectedGroupSubscription) Authorize(ctx context.Context, actor identi
 // Observe returns the version of one coherent positive membership, never a wire grant.
 // Observe 返回一次一致且有效的成员版本，不颁发线上授权凭证。
 func (g *ProtectedGroupSubscription) Observe(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) (channel.GroupMembershipVersion, error) {
-	return g.observe(ctx, actor, route, false)
+	return g.observe(ctx, actor, route, false, nil)
 }
 
 // AuthorizeSend inspects independent send authority together with the exact current group membership.
 // AuthorizeSend 将独立发送权威与当前确切群组成员关系一起核验。
 func (g *ProtectedGroupSubscription) AuthorizeSend(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) error {
-	_, err := g.observe(ctx, actor, route, true)
+	_, err := g.ObserveSend(ctx, actor, route)
 	return err
 }
 
-func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey, send bool) (channel.GroupMembershipVersion, error) {
+// ObserveSend carries the hard definition deadline with an independent authorized send decision.
+// ObserveSend 将定义的硬截止时间与独立的发送授权一起返回。
+func (g *ProtectedGroupSubscription) ObserveSend(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) (channel.GroupMembershipVersion, error) {
+	return g.observe(ctx, actor, route, true, nil)
+}
+
+func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey, send bool, details *TimedEventView) (channel.GroupMembershipVersion, error) {
 	var zero channel.GroupMembershipVersion
 	if g == nil || ctx == nil {
 		return zero, identity.ErrUnavailable
@@ -116,6 +169,12 @@ func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity
 	}
 	if send {
 		keys = append(keys, protectedGroupSendKey(route, actor.Account))
+	}
+	if details != nil {
+		if route.Kind() != channel.KindEvent {
+			return zero, identity.ErrUnauthenticated
+		}
+		keys = append(keys, timedEventMetaKey(route))
 	}
 	items := make([]types.TransactGetItem, 0, len(keys))
 	for _, key := range keys {
@@ -139,12 +198,12 @@ func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity
 	if len(definition) == 0 || len(member) == 0 {
 		return zero, identity.ErrUnauthenticated
 	}
-	active, activeOK := groupFlag(definition, "active")
-	revision := protectedReadUint(definition["revision"])
-	if len(definition) != 9 || !protectedExactKey(definition, keys[1]) || getString(definition, "schema") != protectedGroupDefinitionSchema ||
-		!exactGroupScope(definition, route) || revision == 0 || !activeOK {
+	defined, exact := decodeProtectedGroupDefinition(route, keys[1], definition)
+	if !exact {
 		return zero, identity.ErrUnavailable
 	}
+	revision := defined.Revision()
+
 	present, presentOK := groupFlag(member, "present")
 	subscribe, subscribeOK := groupFlag(member, "subscribe")
 	defRevision := protectedReadUint(member["definition_revision"])
@@ -155,7 +214,7 @@ func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity
 		protectedReadUint(member["generation"]) == 0 || protectedReadUint(member["binding_revision"]) == 0 {
 		return zero, identity.ErrUnavailable
 	}
-	if !active || !present || !send && !subscribe || defRevision != revision ||
+	if !defined.ActiveAt(now) || !present || !send && !subscribe || defRevision != revision ||
 		protectedReadUint(member["generation"]) != uint64(actor.Generation) || protectedReadUint(member["binding_revision"]) != actor.Revision {
 		return zero, identity.ErrUnauthenticated
 	}
@@ -177,8 +236,29 @@ func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity
 			return zero, identity.ErrUnauthenticated
 		}
 	}
-	if ctx.Err() != nil || !time.Now().Before(until) {
+	var label string
+	if details != nil {
+		meta := out.Responses[len(out.Responses)-1].Item
+		label = getString(meta, "label")
+		owner, ownerErr := message.ParseID(getString(meta, "owner"))
+		if ownerErr != nil || owner.String() == "" || len(meta) != 8 || !protectedExactKey(meta, timedEventMetaKey(route)) ||
+			getString(meta, "schema") != timedEventMetaSchema || !validTimedEventLabel(label) ||
+			getString(meta, "tenant") != scope.Tenant().String() || getString(meta, "world") != scope.World().String() ||
+			getString(meta, "channel") != route.ID().String() {
+			return zero, identity.ErrUnavailable
+		}
+	}
+
+	now = time.Now()
+	if ctx.Err() != nil || !now.Before(until) {
 		return zero, identity.ErrUnavailable
 	}
-	return channel.GroupMembershipVersion{Definition: revision, Member: memberRevision}, nil
+	if !defined.ActiveAt(now) {
+		return zero, identity.ErrUnauthenticated
+	}
+	if details != nil {
+		*details = TimedEventView{Definition: defined, Label: label}
+	}
+	_, eventUntil, _ := defined.EventWindow()
+	return channel.GroupMembershipVersion{Definition: revision, Member: memberRevision, EventUntil: eventUntil}, nil
 }

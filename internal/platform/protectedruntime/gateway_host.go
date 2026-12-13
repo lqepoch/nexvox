@@ -61,7 +61,7 @@ func managedReceiverConfig(cfg Config, route channel.WorldChannelKey) bool {
 	w := cfg.WorldAudience
 	return w != nil && w.Route == route && cfg.Session.Tenant == route.Tenant() &&
 		w.Broker == nil && absentOwner(w.Dispatch) && w.Stream == nil && w.LeasedStream == nil && cfg.WorldSend == nil &&
-		cfg.PrivateTest == nil && cfg.PrivateInbox == nil && cfg.GroupTest == nil && cfg.DirectTLSName == "" && cfg.AdvertisedHTTPSPort == 0
+		cfg.PrivateTest == nil && cfg.PrivateInbox == nil && cfg.TimedEvents == nil && cfg.GroupTest == nil && cfg.DirectTLSName == "" && cfg.AdvertisedHTTPSPort == 0
 }
 
 func literalTCPAddress(raw net.Addr) (netip.AddrPort, bool) {

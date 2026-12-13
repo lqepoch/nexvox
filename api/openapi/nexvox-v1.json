@@ -641,6 +641,430 @@
           }
         }
       }
+    },
+    "/v1/control/chat/events": {
+      "post": {
+        "operationId": "CreateTimedEvent",
+        "summary": "Create a timed event / 创建限时活动",
+        "description": "Exact retry preserves identity; an occurrence has an immutable ID and a half-open visibility window. / 相同重试保留标识；每次活动具有不可变标识及左闭右开的可见时间段。",
+        "security": [
+          {
+            "CognitoWorkloadToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified response. / 已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventControlView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TimedEventControlCreate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/control/chat/events/{eventId}": {
+      "get": {
+        "operationId": "GetControlledTimedEvent",
+        "summary": "Read a managed event / 读取受管理的活动",
+        "description": "Only the exact current workload grant can read the event. / 仅当前确切工作负载授权可以读取活动。",
+        "security": [
+          {
+            "CognitoWorkloadToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified response. / 已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventControlView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "eventId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/control/chat/events/{eventId}/archive": {
+      "post": {
+        "operationId": "ArchiveTimedEvent",
+        "summary": "Archive an event / 归档活动",
+        "description": "Requires the exact expected revision and preserves the immutable ID. / 需要确切的预期版本，并保留不可变标识。",
+        "security": [
+          {
+            "CognitoWorkloadToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified response. / 已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventControlView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TimedEventControlArchive"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "eventId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/control/chat/events/{eventId}/members/{accountId}": {
+      "post": {
+        "operationId": "ApplyTimedEventRoster",
+        "summary": "Apply game roster evidence / 应用游戏名册授权",
+        "description": "The account is an untrusted lookup selector. The workload is checked, and independent subscribe/send rights and the viewer row change together. / 账户仅为待核验的查询参数；需核验工作负载，独立订阅、发送权限与查看候选记录一同变更。",
+        "security": [
+          {
+            "CognitoWorkloadToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified response. / 已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventControlMembership"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TimedEventControlRoster"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "eventId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "in": "path",
+            "name": "accountId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/chat/events": {
+      "get": {
+        "operationId": "ListPlayerTimedEvents",
+        "summary": "List current event window / 列出当前活动窗口",
+        "description": "At most six authorized active events from sixteen candidates. A partial window is not a full count, and a topic is a hint, not a grant. / 从十六条候选记录中最多返回六项获准活动；部分结果不是总数，主题提示不是授权。",
+        "security": [
+          {
+            "ProtectedPlayerSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified response. / 已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventPlayerWindow"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/chat/events/{eventId}": {
+      "get": {
+        "operationId": "GetPlayerTimedEvent",
+        "summary": "Discover one active event / 发现一项活跃活动",
+        "description": "Membership, exact world scope and the current activity window are required. / 必须满足成员关系、确切世界范围和当前活动窗口。",
+        "security": [
+          {
+            "ProtectedPlayerSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified response. / 已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventPlayerView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "eventId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/chat/events/{eventId}/messages": {
+      "post": {
+        "operationId": "SendTimedEventPlayerMessage",
+        "summary": "Submit an ephemeral event message / 提交临时活动消息",
+        "description": "Broker acceptance does not prove delivery or persistence. The operation is not replay safe. / 中间件接收不代表送达或持久化；此操作不可安全重放。",
+        "security": [
+          {
+            "ProtectedPlayerSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified response. / 已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventPlayerReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "Ephemeral publication outcome is unconfirmed. Do not retry automatically. / 临时发布结果未确认，不得自动重试。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimedEventUnconfirmedPublication"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TimedEventPlayerMessage"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "eventId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -661,6 +1085,17 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Private anchored session from ExchangePrivateSession, not a World session.\n使用 ExchangePrivateSession 签发的私信锚点会话，不接受世界会话。"
+      },
+      "CognitoWorkloadToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Cognito access token issued to a separately scoped machine client. Player and private sessions are not accepted. / 仅接受独立的 Cognito 机器客户端访问令牌，不接受玩家或私信会话。",
+        "bearerFormat": "JWT"
+      },
+      "ProtectedPlayerSession": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Cognito-backed protected player session. Machine and private credentials are not accepted. / 仅接受以 Cognito 为基础的受保护玩家会话，不接受机器或私信凭据。"
       }
     },
     "headers": {
@@ -1045,6 +1480,264 @@
           "indexedSince": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "TimedEventControlCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "retryKey",
+          "label",
+          "opensAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "retryKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "opensAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "TimedEventControlArchive": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedRevision"
+        ],
+        "properties": {
+          "expectedRevision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]{0,19}$"
+          }
+        }
+      },
+      "TimedEventControlRoster": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "definitionRevision",
+          "expectedMembership",
+          "rosterRevision",
+          "present",
+          "subscribe",
+          "send"
+        ],
+        "properties": {
+          "definitionRevision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]{0,19}$"
+          },
+          "expectedMembership": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]{0,19})$"
+          },
+          "rosterRevision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]{0,19}$"
+          },
+          "present": {
+            "type": "boolean"
+          },
+          "subscribe": {
+            "type": "boolean"
+          },
+          "send": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TimedEventControlMembership": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "membershipRevision"
+        ],
+        "properties": {
+          "membershipRevision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]{0,19}$"
+          }
+        }
+      },
+      "TimedEventControlView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "eventId",
+          "label",
+          "revision",
+          "lifecycle",
+          "opensAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "eventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]{0,19}$"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "active",
+              "archived"
+            ]
+          },
+          "opensAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "TimedEventPlayerView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "eventId",
+          "label",
+          "topic",
+          "opensAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "eventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "topic": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^timed-event:v1:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$"
+          },
+          "opensAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "TimedEventPlayerWindow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "events",
+          "partial"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "$ref": "#/components/schemas/TimedEventPlayerView"
+            }
+          },
+          "partial": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TimedEventPlayerMessage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          }
+        }
+      },
+      "TimedEventPlayerReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId",
+          "delivery"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "delivery": {
+            "type": "string",
+            "const": "ephemeral"
+          }
+        }
+      },
+      "TimedEventUnconfirmedPublication": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason",
+          "retry"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "const": "publication_unconfirmed"
+          },
+          "retry": {
+            "type": "string",
+            "const": "no_retry"
           }
         }
       }

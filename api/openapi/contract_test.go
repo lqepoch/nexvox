@@ -74,7 +74,7 @@ func TestOperationBoundary(t *testing.T) {
 	verifyRefs(t, doc, doc)
 	paths := at(t, doc, "paths")
 	p := at(t, paths, route)
-	if len(paths) != 8 || len(p) != 3 {
+	if len(paths) != 15 || len(p) != 3 {
 		t.Fatal("unexpected path or operation")
 	}
 	if !reflect.DeepEqual(doc["security"], []any{object{"BearerAuth": []any{}}}) ||
@@ -266,5 +266,28 @@ func TestPrivateInboxContractKeepsScopesAndOpaqueReferencesSeparate(t *testing.T
 	}
 	if at(t, doc, "components", "schemas", "PrivateOrdinal")["type"] != "string" {
 		t.Fatal("a private ordinal must not be truncated by JSON number consumers")
+	}
+}
+
+func TestTimedEventsKeepMachineAndPlayerContractsSeparate(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	for _, item := range []struct{ path, method, credential string }{
+		{"/v1/control/chat/events", "post", "CognitoWorkloadToken"},
+		{"/v1/control/chat/events/{eventId}", "get", "CognitoWorkloadToken"},
+		{"/v1/control/chat/events/{eventId}/archive", "post", "CognitoWorkloadToken"},
+		{"/v1/control/chat/events/{eventId}/members/{accountId}", "post", "CognitoWorkloadToken"},
+		{"/v1/chat/events", "get", "ProtectedPlayerSession"},
+		{"/v1/chat/events/{eventId}", "get", "ProtectedPlayerSession"},
+		{"/v1/chat/events/{eventId}/messages", "post", "ProtectedPlayerSession"},
+	} {
+		op := at(t, doc, "paths", item.path, item.method)
+		if !reflect.DeepEqual(op["security"], []any{object{item.credential: []any{}}}) {
+			t.Fatalf("expected only %s on %s", item.credential, item.path)
+		}
+		at(t, op, "responses", "404")
+	}
+	failure := at(t, doc, "components", "schemas", "TimedEventUnconfirmedPublication", "properties")
+	if at(t, failure, "retry")["const"] != "no_retry" {
+		t.Fatal("unconfirmed event publication must not advertise replay")
 	}
 }

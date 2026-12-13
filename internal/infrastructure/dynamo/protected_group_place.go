@@ -34,7 +34,7 @@ type GroupPlacementOwner struct {
 // NewGroupPlacementOwner requires an exact authorized owner separate from the removal writer.
 // NewGroupPlacementOwner 要求一个与移除写入方分离的确切授权方。
 func NewGroupPlacementOwner(table string, client protectedGroupWriter, route channel.RoutingKey, writer message.ID, epoch uint64) (*GroupPlacementOwner, error) {
-	if client == nil || !validSessionAuthorityTable(table) || !route.Valid() || !groupAdmissionKind(route.Kind()) || writer.String() == "" || epoch == 0 {
+	if client == nil || !validSessionAuthorityTable(table) || !route.Valid() || (!groupAdmissionKind(route.Kind()) || route.Kind() == channel.KindEvent) || writer.String() == "" || epoch == 0 {
 		return nil, identity.ErrInvalidConfig
 	}
 	return &GroupPlacementOwner{table: table, client: client, route: route, writer: writer, epoch: epoch}, nil
@@ -81,9 +81,10 @@ func (g *GroupPlacementOwner) Place(ctx context.Context, member identity.Protect
 	writerNames, writerValues := groupRouteNames(), groupRouteValues(g.route, groupPlacementWriterSchema)
 	writerNames["#owner"], writerNames["#epoch"], writerNames["#enabled"] = "owner", "epoch", "enabled"
 	writerValues[":owner"], writerValues[":epoch"], writerValues[":yes"] = str(g.writer.String()), protectedUint(g.epoch), yes
-	definitionNames, definitionValues := groupRouteNames(), groupRouteValues(g.route, protectedGroupDefinitionSchema)
+	definitionNames, definitionValues := groupRouteNames(), groupRouteValues(g.route, protectedDefinitionSchema(g.route.Kind()))
 	definitionNames["#revision"], definitionNames["#active"] = "revision", "active"
 	definitionValues[":definition"], definitionValues[":yes"] = protectedUint(definition), yes
+	definitionPredicate := groupRouteExact + " AND #active=:yes AND #revision=:definition"
 	rosterNames, rosterValues := groupRouteNames(), groupRouteValues(g.route, groupRosterSchema)
 	rosterNames["#account"], rosterNames["#actor"], rosterNames["#gen"], rosterNames["#binding"] = "account", "character", "generation", "binding_revision"
 	rosterNames["#definition"], rosterNames["#roster"], rosterNames["#allow"] = "definition_revision", "roster_revision", "allow"
@@ -94,19 +95,9 @@ func (g *GroupPlacementOwner) Place(ctx context.Context, member identity.Protect
 	bindingNames := map[string]string{"#s": "schema", "#t": "tenant", "#w": "world", "#a": "account", "#c": "character", "#g": "generation", "#r": "binding_revision", "#b": "active"}
 	bindingValues := map[string]types.AttributeValue{":s": str(bindingSchema), ":t": actorItem["tenant"], ":w": actorItem["world"],
 		":a": actorItem["account"], ":c": actorItem["character"], ":g": actorItem["generation"], ":r": actorItem["binding_revision"], ":yes": yes}
-	row := protectedGroupMemberKey(g.route, member.Account)
-	row["schema"], row["tenant"], row["world"], row["channel"] = str(protectedGroupMemberSchema), str(member.Tenant.String()), str(member.World.String()), str(g.route.ID().String())
-	row["kind"], row["account"], row["character"] = protectedUint(uint64(g.route.Kind())), str(member.Account.String()), str(member.Character.String())
-	row["generation"], row["binding_revision"] = protectedUint(uint64(member.Generation)), protectedUint(member.Revision)
-	row["revision"], row["definition_revision"], row["present"], row["subscribe"] = protectedUint(expected+1), protectedUint(definition), yes, yes
-	write := types.TransactWriteItem{Put: &types.Put{TableName: &g.table, Item: row, ConditionExpression: aws.String("attribute_not_exists(pk)")}}
-	if expected != 0 {
-		names, values := groupRouteNames(), groupRouteValues(g.route, protectedGroupMemberSchema)
-		names["#a"], names["#d"], names["#r"] = "account", "definition_revision", "revision"
-		values[":a"], values[":d"], values[":r"] = row["account"], row["definition_revision"], protectedUint(expected)
-		write.Put.ConditionExpression = aws.String(groupRouteExact + " AND #a=:a AND #d<=:d AND #r=:r")
-		write.Put.ExpressionAttributeNames, write.Put.ExpressionAttributeValues = names, values
-	}
+	row := canonicalGroupMember(g.route, member, definition, expected+1, true, true)
+	write := conditionalGroupMember(g.table, g.route, row, expected)
+
 	// An accepted game entitlement can never be replayed to restore a removed member.
 	// 已接收的游戏授权不能通过重放恢复已移除成员。
 	applied := groupRosterAppliedKey(g.route, member.Account)
@@ -122,7 +113,7 @@ func (g *GroupPlacementOwner) Place(ctx context.Context, member identity.Protect
 	appliedValues[":account"], appliedValues[":roster"] = applied["account"], applied["roster_revision"]
 	out, err := g.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
 		check(groupPlacementWriterKey(g.route, g.writer), groupRouteExact+" AND #owner=:owner AND #epoch=:epoch AND #enabled=:yes", writerNames, writerValues),
-		check(protectedGroupDefinitionKey(g.route), groupRouteExact+" AND #active=:yes AND #revision=:definition", definitionNames, definitionValues),
+		check(protectedGroupDefinitionKey(g.route), definitionPredicate, definitionNames, definitionValues),
 		check(protectedBindingKey(member.Tenant, member.Account), "#s=:s AND #t=:t AND #w=:w AND #a=:a AND #c=:c AND #g=:g AND #r=:r AND #b=:yes", bindingNames, bindingValues),
 		check(groupRosterKey(g.route, member.Account), groupRouteExact+" AND #account=:account AND #actor=:actor AND #gen=:gen AND #binding=:binding AND #definition=:definition AND #roster=:roster AND #allow=:yes", rosterNames, rosterValues),
 		write,
@@ -136,4 +127,30 @@ func (g *GroupPlacementOwner) Place(ctx context.Context, member identity.Protect
 		return 0, err
 	}
 	return expected + 1, nil
+}
+
+func canonicalGroupMember(route channel.RoutingKey, actor identity.ProtectedActor, definition, revision uint64, present, subscribe bool) map[string]types.AttributeValue {
+	row := protectedGroupMemberKey(route, actor.Account)
+	protectGroupActorRow(row, route, actor, protectedGroupMemberSchema)
+	row["revision"], row["definition_revision"] = protectedUint(revision), protectedUint(definition)
+	row["present"], row["subscribe"] = &types.AttributeValueMemberBOOL{Value: present}, &types.AttributeValueMemberBOOL{Value: subscribe}
+	return row
+}
+
+func protectGroupActorRow(row map[string]types.AttributeValue, route channel.RoutingKey, actor identity.ProtectedActor, schema string) {
+	row["schema"], row["tenant"], row["world"], row["channel"] = str(schema), str(actor.Tenant.String()), str(actor.World.String()), str(route.ID().String())
+	row["kind"], row["account"], row["character"] = protectedUint(uint64(route.Kind())), str(actor.Account.String()), str(actor.Character.String())
+	row["generation"], row["binding_revision"] = protectedUint(uint64(actor.Generation)), protectedUint(actor.Revision)
+}
+
+func conditionalGroupMember(table string, route channel.RoutingKey, row map[string]types.AttributeValue, expected uint64) types.TransactWriteItem {
+	write := types.TransactWriteItem{Put: &types.Put{TableName: &table, Item: row, ConditionExpression: aws.String("attribute_not_exists(pk)")}}
+	if expected != 0 {
+		names, values := groupRouteNames(), groupRouteValues(route, protectedGroupMemberSchema)
+		names["#a"], names["#d"], names["#r"] = "account", "definition_revision", "revision"
+		values[":a"], values[":d"], values[":r"] = row["account"], row["definition_revision"], protectedUint(expected)
+		write.Put.ConditionExpression = aws.String(groupRouteExact + " AND #a=:a AND #d<=:d AND #r=:r")
+		write.Put.ExpressionAttributeNames, write.Put.ExpressionAttributeValues = names, values
+	}
+	return write
 }

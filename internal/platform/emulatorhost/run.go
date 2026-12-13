@@ -146,6 +146,12 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		return err
 	}
 	defer releasePrivate()
+	events, releaseEvents, err := c.timedEvents(owner, client, identityConfig.Cognito.Issuer, tenant, world, source)
+	if err != nil {
+		return err
+	}
+	defer releaseEvents()
+
 	listener, err := (&net.ListenConfig{}).Listen(owner, "tcp4", bind.String())
 	if err != nil {
 		return errRuntime
@@ -251,7 +257,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
 		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
-		PrivateTest: private.test, PrivateInbox: private.inbox, GroupTest: group,
+		PrivateTest: private.test, PrivateInbox: private.inbox, GroupTest: group, TimedEvents: events,
 		WorldAudience: audience, WorldSend: worldSend, WorldBootstrap: worldBootstrap,
 	})
 	if err != nil {

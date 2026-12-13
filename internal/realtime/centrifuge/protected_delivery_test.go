@@ -229,3 +229,24 @@ func (s *ownedWriteSocket) reply(t *testing.T) *protocol.Reply {
 		}
 	}
 }
+
+func TestProtectedGroupProofSlotsAreExactBoundedAndReclaimed(t *testing.T) {
+	d := &protectedDelivery{}
+	holder := &ownedGroupProof{stamp: 1}
+	second := &ownedGroupProof{stamp: 2}
+	for i := range protectedMaxGroupSubscriptions {
+		if !d.saveGroupProof(string(rune('a'+i)), holder) {
+			t.Fatalf("could not fill bounded slot %d", i)
+		}
+	}
+	if d.saveGroupProof("overflow", second) || d.groupProof("overflow") != nil {
+		t.Fatal("group proof cap was bypassed")
+	}
+	if !d.saveGroupProof("b", second) || d.groupProof("b") != second || d.groupProof("a") != holder {
+		t.Fatal("replacing one group's proof affected another group")
+	}
+	d.dropGroupProof("c")
+	if d.groupProof("c") != nil || !d.saveGroupProof("new-group", second) || d.groupProof("b") != second {
+		t.Fatal("unsubscribe did not reclaim the exact slot")
+	}
+}
