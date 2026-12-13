@@ -567,48 +567,58 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	handedOff = true
 	go func() { polled <- poll(pollCtx, chat, &metrics) }()
-	var failed bool
-	var pollEnded bool
-	var announceErr error
-	if tlsConfig == nil {
-		_, announceErr = fmt.Fprintln(output, "http://"+address)
-	} else {
-		_, announceErr = fmt.Fprintln(output, "https://"+address)
-	}
-	if announceErr != nil {
-		failed = true
-	} else {
-		diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})
+	// Keep resource shutdown independent of the caller-owned address writer.
+	// 资源关停不依赖调用方拥有的地址输出。
+	stopOnOutputError, outputFailed := context.WithCancel(context.WithoutCancel(ctx))
+	defer outputFailed()
+	stopped := make(chan bool, 1)
+	go func() {
+		var failed, pollEnded bool
 		select {
 		case <-ctx.Done():
 		case <-host.Done():
+		case <-stopOnOutputError.Done():
 		case err := <-polled:
 			pollEnded = true
 			failed = err != nil
 		}
-	}
-	phaseDone := phase.BeginDrain()
-	stopPoll()
-	diagnostics.TryLog(logging.Event{Module: logging.Operations, Code: logging.StateTransition})
-	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-	defer cancel()
-	if err := host.Shutdown(drain); err != nil {
-		failed = true
-	}
-	if !pollEnded {
+		phaseDone := phase.BeginDrain()
+		stopPoll()
+		diagnostics.TryLog(logging.Event{Module: logging.Operations, Code: logging.StateTransition})
+		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+		defer cancel()
+		if err := host.Shutdown(drain); err != nil {
+			failed = true
+		}
+		if !pollEnded {
+			select {
+			case err := <-polled:
+				failed = failed || err != nil
+			case <-drain.Done():
+				failed = true
+			}
+		}
 		select {
-		case err := <-polled:
-			failed = failed || err != nil
+		case <-phaseDone:
 		case <-drain.Done():
 			failed = true
 		}
+		stopped <- failed
+	}()
+	scheme := "http://"
+	if tlsConfig != nil {
+		scheme = "https://"
 	}
-	select {
-	case <-phaseDone:
-	case <-drain.Done():
-		failed = true
+	_, announceErr := fmt.Fprintln(output, scheme+address)
+	if announceErr != nil {
+		outputFailed()
+	} else if ctx.Err() == nil && phase.State() == lifecycle.Ready {
+		diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})
 	}
-	if failed {
+	// A writer without its own cancellation can still hold the caller, not the listener.
+	// 不支持取消的输出可阻塞调用方，但不能阻塞监听器关停。
+	failed := <-stopped
+	if failed || announceErr != nil {
 		return errRuntime
 	}
 	diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStopped})

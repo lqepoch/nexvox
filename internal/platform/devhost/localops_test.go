@@ -66,6 +66,38 @@ func TestLocalCommandAdmissionClosesBeforeDrainCompletes(t *testing.T) {
 	}
 }
 
+func TestLocalOwnerCancellationFencesReadyEdges(t *testing.T) {
+	var phase lifecycle.Lifecycle
+	phase.MarkReady()
+	owner, cancel := context.WithCancel(t.Context())
+	cancel()
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("canceled owner delegated a request")
+	})
+	for _, tc := range []struct {
+		name    string
+		path    string
+		method  string
+		handler http.Handler
+	}{
+		{"command", restPath, http.MethodPost, commandAdmission(owner, &phase, next)},
+		{"socket", socketPath, http.MethodGet, socketAdmission(owner, &phase, next)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tc.handler.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Cache-Control") != "private, no-store" {
+				t.Fatalf("canceled owner response = %d", w.Code)
+			}
+		})
+	}
+	select {
+	case <-phase.BeginDrain():
+	default:
+		t.Fatal("a rejected command retained an admission lease")
+	}
+}
+
 type probeReply struct {
 	status int
 	body   string

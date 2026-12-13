@@ -89,16 +89,36 @@ func (w heldAddressOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestFormalOwnerCancelStopsNewAdmissionBeforeOutputReturns(t *testing.T) {
+type observedFormalListener struct {
+	net.Listener
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (l *observedFormalListener) Close() error {
+	err := l.Listener.Close()
+	l.once.Do(func() { close(l.closed) })
+	return err
+}
+
+func TestFormalOwnerDrainsWhileAddressOutputIsHeld(t *testing.T) {
 	fixture, token := writeFixture(t, true, true)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	control := heldAddressOutput{address: make(chan string, 1), release: make(chan struct{})}
 	release := sync.OnceFunc(func() { close(control.release) })
 	defer release()
+	closed := make(chan struct{})
+	listen := func(ctx context.Context, network, address string) (net.Listener, error) {
+		socket, err := (&net.ListenConfig{}).Listen(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &observedFormalListener{Listener: socket, closed: closed}, nil
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, []string{"--fixture", fixture, "--bind", "127.0.0.1:0"}, control, nil, (&net.ListenConfig{}).Listen)
+		done <- run(ctx, []string{"--fixture", fixture, "--bind", "127.0.0.1:0"}, control, nil, listen)
 	}()
 	var endpoint string
 	select {
@@ -116,33 +136,37 @@ func TestFormalOwnerCancelStopsNewAdmissionBeforeOutputReturns(t *testing.T) {
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
 	wsURL := "ws://" + strings.TrimPrefix(endpoint, "http://") + socketPath
-	conn, res, err := dialer.DialContext(t.Context(), wsURL, nil)
+	conn, _, err := dialer.DialContext(t.Context(), wsURL, nil)
 	if err != nil {
-		if res != nil {
-			_ = res.Body.Close()
-		}
 		t.Fatal("active owner did not upgrade WebSocket")
 	}
-	_ = conn.Close()
+	defer conn.Close()
+	testWS(t, conn, 1, "connect", map[string]string{"token": token}, true)
 
-	// Cancellation is synchronous; the owner loop is still held in Write.
-	// 取消同步生效；所有者循环仍停在 Write 中。
+	// Neither the listener nor the established socket depends on output returning.
+	// 监听器和已建立的套接字都不依赖输出返回。
 	cancel()
-	restStatus, _ := testPost(t, client, endpoint, restPath, token, "owner-after-cancel", "second", false, false)
-	conn, res, err = dialer.DialContext(t.Context(), wsURL, nil)
-	if conn != nil {
-		_ = conn.Close()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("owned TCP listener stayed open while address output was held")
 	}
-	if res != nil {
-		_ = res.Body.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	if restStatus != http.StatusServiceUnavailable || err == nil || res == nil ||
-		res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Cache-Control") != "private, no-store" {
-		socketStatus := 0
-		if res != nil {
-			socketStatus = res.StatusCode
+	for frames := 0; ; frames++ {
+		if frames == 4 {
+			t.Fatal("owned WebSocket continued sending after shutdown")
 		}
-		t.Fatalf("canceled owner admitted new work: REST=%d, WebSocket=%d", restStatus, socketStatus)
+		_, _, err := conn.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatal("owned WebSocket stayed open while address output was held")
+		}
+		break
 	}
 	release()
 	select {
@@ -152,5 +176,42 @@ func TestFormalOwnerCancelStopsNewAdmissionBeforeOutputReturns(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("formal listener did not finish bounded cleanup")
+	}
+}
+
+type refusingAddressOutput struct{}
+
+func (refusingAddressOutput) Write([]byte) (int, error) {
+	return 0, errors.New("synthetic address writer failure")
+}
+
+func TestFormalAddressWriteFailureDrainsWithoutOwnerCancel(t *testing.T) {
+	fixture, _ := writeFixture(t, true, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	closed := make(chan struct{})
+	listen := func(ctx context.Context, network, address string) (net.Listener, error) {
+		socket, err := (&net.ListenConfig{}).Listen(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &observedFormalListener{Listener: socket, closed: closed}, nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"--fixture", fixture, "--bind", "127.0.0.1:0"}, refusingAddressOutput{}, nil, listen)
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errRuntime) {
+			t.Fatalf("address write failure = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("address writer failure did not stop the runtime")
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("runtime returned with its listener still open")
 	}
 }
