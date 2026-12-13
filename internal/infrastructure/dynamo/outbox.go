@@ -160,6 +160,9 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	receipt := item(receiptPK, receiptSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
 	receipt["intent"] = str(intent)
 	receipt["body_hash"] = str(hash(body))
+	if protected != nil && protected.grant.revision != 0 {
+		receipt["send_grant_revision"] = protectedUint(protected.grant.revision)
+	}
 
 	items := []types.TransactWriteItem{r.put(msg), r.put(outbox), r.put(receipt)}
 	if r.writeFence != nil {

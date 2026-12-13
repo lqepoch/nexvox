@@ -30,6 +30,31 @@ import (
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
+type ownedSendGrantRaceClient struct {
+	SessionAuthorityClient
+	intercept atomic.Bool
+	uncertain atomic.Bool
+	coherent  atomic.Uint32
+	advance   func(context.Context) error
+}
+
+func (c *ownedSendGrantRaceClient) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opt ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if c.intercept.Swap(false) {
+		if err := c.advance(ctx); err != nil {
+			return nil, err
+		}
+		if c.uncertain.Swap(false) {
+			return nil, errors.New("owned fixture withheld the transaction response")
+		}
+	}
+	return c.SessionAuthorityClient.TransactWriteItems(ctx, in, opt...)
+}
+
+func (c *ownedSendGrantRaceClient) TransactGetItems(ctx context.Context, in *dynamodb.TransactGetItemsInput, opt ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
+	c.coherent.Add(1)
+	return c.SessionAuthorityClient.TransactGetItems(ctx, in, opt...)
+}
+
 func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires an owned AWS Emulator integration run")
@@ -99,11 +124,24 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 			t.Fatal("could not set the owned public World grant", err)
 		}
 	}
-	repo, err := NewRepository(client, messageTable)
+	setSendGrant := func(ctx context.Context, revision uint64, allow bool) error {
+		row := protectedWorldSendGrantKey(route)
+		row["schema"] = protectedS(protectedWorldSendGrantSchema)
+		row["tenant"], row["world"], row["channel"] = protectedS(tenant.String()), protectedS(world.String()), protectedS(room.String())
+		row["revision"], row["public_send"] = protectedUint(revision), &types.AttributeValueMemberBOOL{Value: allow}
+		_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authorityTable, Item: row})
+		return err
+	}
+	var revokeRevision atomic.Uint64
+	revokeRevision.Store(2)
+	guarded := &ownedSendGrantRaceClient{SessionAuthorityClient: client, advance: func(run context.Context) error {
+		return setSendGrant(run, revokeRevision.Load(), false)
+	}}
+	repo, err := NewRepository(guarded, messageTable)
 	if err != nil {
 		t.Fatal(err)
 	}
-	appender, err := NewProtectedWorldAppender(repo, authorityTable)
+	appender, err := NewRouteFencedProtectedWorldAppender(repo, authorityTable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,6 +295,10 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	const key = "rest-protected-key"
 	post(path, cognito.token, key, payload, http.StatusUnauthorized)
 	post(prefix+"not-allowed/messages", issued.Token, key, payload, http.StatusForbidden)
+	post(path, issued.Token, key, payload, http.StatusForbidden)
+	if err := setSendGrant(ctx, 1, true); err != nil {
+		t.Fatal("could not provision initial send grant", err)
+	}
 	accepted := post(path, issued.Token, key, payload, http.StatusAccepted)
 	var receipt struct {
 		ID         string   `json:"messageId"`
@@ -272,6 +314,34 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		t.Fatal("revoked send policy disclosed the old receipt")
 	}
 	allowed.Store(true)
+	guarded.intercept.Store(true)
+	raced := post(path, issued.Token, key, payload, http.StatusForbidden)
+	if guarded.intercept.Load() || strings.Contains(string(raced), receipt.ID) {
+		t.Fatal("grant change after admission did not fence receipt exposure")
+	}
+	post(path, issued.Token, "disabled-new-key", payload, http.StatusForbidden)
+	if err := setSendGrant(ctx, 3, true); err != nil {
+		t.Fatal("could not reopen the owned route with a new revision", err)
+	}
+	changed := post(path, issued.Token, key, payload, http.StatusForbidden)
+	if strings.Contains(string(changed), receipt.ID) {
+		t.Fatal("a new grant revision exposed the earlier revision's receipt")
+	}
+	newAccepted := post(path, issued.Token, "new-grant-key", payload, http.StatusAccepted)
+	var newReceipt struct {
+		ID string `json:"messageId"`
+	}
+	if err := json.Unmarshal(newAccepted, &newReceipt); err != nil || newReceipt.ID == "" || newReceipt.ID == receipt.ID {
+		t.Fatal("new route grant did not create an independent accepted receipt")
+	}
+	reads := guarded.coherent.Load()
+	revokeRevision.Store(4)
+	guarded.uncertain.Store(true)
+	guarded.intercept.Store(true)
+	uncertain := post(path, issued.Token, "new-grant-key", payload, http.StatusForbidden)
+	if guarded.coherent.Load() != reads+1 || guarded.uncertain.Load() || strings.Contains(string(uncertain), newReceipt.ID) {
+		t.Fatal("ambiguous response reused a receipt without a coherent current route grant")
+	}
 	next := actor
 	next.Generation++
 	next.Revision++
