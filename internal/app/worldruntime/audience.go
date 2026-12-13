@@ -29,9 +29,38 @@ type AudienceConfig struct {
 	Lease   time.Duration
 }
 
-type audienceLease struct {
+type audienceGeneration struct {
 	revision uint64
-	expires  time.Time
+}
+
+type audienceLease struct {
+	generation *audienceGeneration
+	expires    time.Time
+}
+
+// AudienceContinuity is an opaque, local witness of uninterrupted observation of one viewer revision.
+// AudienceContinuity 是对单一接收方版本持续观测的进程内不透明见证。
+type AudienceContinuity struct {
+	owner      *AudienceOwner
+	generation *audienceGeneration
+}
+
+// Revision returns the witnessed revision, not an independent authorization decision.
+// Revision 返回见证的版本，不独立授予权限。
+func (w AudienceContinuity) Revision() uint64 {
+	if w.generation == nil {
+		return 0
+	}
+	return w.generation.revision
+}
+
+// Current checks that this witness has never crossed a route change, outage or expired local lease.
+// Current 校验本见证未跨越路由变化、不可用窗口或过期的本地租约。
+func (w AudienceContinuity) Current() bool {
+	if w.owner == nil || w.generation == nil {
+		return false
+	}
+	return w.owner.Continuity(w.owner.route) == w
 }
 
 // AudienceOwner serves an atomic, local-only audience snapshot for one exact route.
@@ -62,17 +91,29 @@ func (o *AudienceOwner) MatchesScope(scope channel.ChannelScope) bool {
 	return o != nil && scope.Valid() && scope.Tenant() == o.route.Tenant() && scope.World() == o.route.World()
 }
 
+// MatchesRoute reports the exact route owned by this reader, regardless of current availability.
+// MatchesRoute 返回此读取器拥有的确切路由，与当前可用性无关。
+func (o *AudienceOwner) MatchesRoute(route channel.WorldChannelKey) bool {
+	return o != nil && route.Valid() && route == o.route
+}
+
 // Revision returns zero without current authority and never calls the provider.
 // Revision 在没有当前授权时返回零，且不会调用提供方。
 func (o *AudienceOwner) Revision(route channel.WorldChannelKey) uint64 {
+	return o.Continuity(route).Revision()
+}
+
+// Continuity witnesses exact local audience freshness without any provider round trip.
+// Continuity 在不访问提供方的情况下见证确切的本地接收方新鲜度。
+func (o *AudienceOwner) Continuity(route channel.WorldChannelKey) AudienceContinuity {
 	if o == nil || route != o.route || o.ctx.Err() != nil {
-		return 0
+		return AudienceContinuity{}
 	}
 	state := o.current.Load()
 	if state == nil || !time.Now().Before(state.expires) {
-		return 0
+		return AudienceContinuity{}
 	}
-	return state.revision
+	return AudienceContinuity{owner: o, generation: state.generation}
 }
 
 // Done closes after the serial reader exits.
@@ -105,7 +146,14 @@ func (o *AudienceOwner) refresh(read AudienceReader, cfg AudienceConfig) {
 		}
 		expires := next.Started.Add(cfg.Lease)
 		if usable && next.Revision == high && enabled && !contradictory && now.Before(expires) {
-			o.current.Store(&audienceLease{revision: high, expires: expires})
+			prior := o.current.Load()
+			var generation *audienceGeneration
+			if prior != nil && now.Before(prior.expires) && prior.generation.revision == high {
+				generation = prior.generation
+			} else {
+				generation = &audienceGeneration{revision: high}
+			}
+			o.current.Store(&audienceLease{generation: generation, expires: expires})
 		} else {
 			o.current.Store(nil)
 		}
