@@ -23,6 +23,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/send"
+	"github.com/lqepoch/nexvox/internal/app/sessionrevocation"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -64,12 +65,15 @@ type Config struct {
 	AdvertisedHTTPSPort uint16
 	Diagnostics         httpapi.SendDiagnostics
 	WorldSend           *WorldSendConfig
-	Exchange            time.Duration
-	ReadHeader          time.Duration
-	ReadRequest         time.Duration
-	Write               time.Duration
-	Idle                time.Duration
-	Drain               time.Duration
+	// LocalRevocations must be backed by the same authority as Sessions. It is local only.
+	// LocalRevocations 须以与 Sessions 相同的权威来源为后端，仅在本进程生效。
+	LocalRevocations *sessionrevocation.Owner
+	Exchange         time.Duration
+	ReadHeader       time.Duration
+	ReadRequest      time.Duration
+	Write            time.Duration
+	Idle             time.Duration
+	Drain            time.Duration
 }
 
 // WorldSendConfig opts into local protected REST send; it never enables direct realtime publishing.
@@ -107,6 +111,9 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(certificateName(addr, cfg.DirectTLSName), cfg.Certificate, time.Now()) {
 		return nil, ErrConfig
 	}
+	if cfg.LocalRevocations != nil && cfg.LocalRevocations.Registry() == nil {
+		return nil, ErrConfig
+	}
 	sessions, err := identity.NewProtectedSessions(cfg.Accounts, cfg.Sessions, cfg.Session)
 	if err != nil {
 		return nil, ErrConfig
@@ -135,7 +142,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	var phase lifecycle.Lifecycle
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
-			Bind: sessions.Bind, Authorize: cfg.Authorize,
+			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRevocations.Registry(),
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := phase.Admit()
 				return authority, complete, accepted
