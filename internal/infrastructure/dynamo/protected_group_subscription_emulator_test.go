@@ -196,6 +196,8 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 	if err := provider.Authorize(ctx, fresh, route); err != nil {
 		t.Fatal("a rejected owner action changed current membership", err)
 	}
+	activeSocket := openOwnedGroupSocket(t, ctx, authority, sessions, login.token, fresh, route, provider)
+	activeSocket.before()
 	type removal struct {
 		revision uint64
 		err      error
@@ -225,6 +227,7 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 		t.Fatal("the exact removal transaction did not have one confirmed winner")
 	}
 	deny(fresh, route)
+	activeSocket.after()
 	other, _ := channel.NewRoutingKey(channel.KindAlliance, route.Scope(), route.ID())
 	if err := provider.Authorize(ctx, fresh, other); err != nil {
 		t.Fatal("Guild membership removal changed the unrelated Alliance owner", err)

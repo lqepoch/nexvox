@@ -90,6 +90,9 @@ type ProtectedWorldConfig struct {
 	// LocalBroker is a typed exclusive TLS broker; a generic broker factory is still forbidden.
 	// LocalBroker 是类型明确的独占 TLS 中间件，仍禁止通用中间件工厂。
 	LocalBroker *valkey.ProtectedLoopback
+	// OwnedGroup explicitly enables a single local test route; no executable profile supplies it.
+	// OwnedGroup 显式启用单个本地测试频道；可执行文件配置均未提供它。
+	OwnedGroup *OwnedGroup
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -119,6 +122,7 @@ type Adapter struct {
 	tradeHistory    TradeHistoryConfig
 	tradeV2Route    channel.RoutingKey
 	protectedWorld  bool
+	ownedGroup      *OwnedGroup
 	protectedBroker bool
 	audience        *worldruntime.AudienceOwner
 	handler         http.Handler
@@ -175,6 +179,9 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.LocalBroker != nil && protected.Audience == nil {
 			return nil, errors.New("centrifuge: protected broker requires a route audience")
 		}
+		if protected.OwnedGroup != nil && (protected.OwnedGroup.Topic() == "" || protected.LocalRegistry.FreshnessLease() == 0 || protected.LocalBroker != nil) {
+			return nil, errors.New("centrifuge: owned group requires local fixture and freshness registry")
+		}
 		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
 			return nil, errors.New("centrifuge: protected audience requires a freshness registry")
 		}
@@ -188,6 +195,8 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	if protected.Audience != nil {
 		nodeConfig.ChannelMaxLength = worldruntime.MaxAudienceTopicBytes
+	}
+	if protected.Audience != nil || protected.OwnedGroup != nil {
 		// The pinned transport only retains queue channel metadata with an explicit namespace callback.
 		// 锁定的传输实现只有配置显式命名空间回调时才保留队列频道元数据。
 		nodeConfig.Metrics = upstream.MetricsConfig{
@@ -218,6 +227,25 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	if protected.Bind != nil {
 		node.OnTransportWrite(func(client *upstream.Client, event upstream.TransportWriteEvent) bool {
+			if protected.OwnedGroup != nil && event.Channel == "" && event.FrameType == protocol.FrameTypePushPublication {
+				return false
+			}
+			if protected.OwnedGroup != nil && event.Channel == protected.OwnedGroup.Topic() {
+				switch event.FrameType {
+				case protocol.FrameTypePushPublication:
+					connected, _ := client.Context().Value(subjectKey{}).(connectionSubject)
+					if connected.delivery == nil || !protectedTransportWrite(client, event) {
+						return false
+					}
+					if !protected.OwnedGroup.allows(connected.delivery.group.Load(), time.Now()) {
+						protected.OwnedGroup.fencedWrites.Add(1)
+						return false
+					}
+					return true
+				case protocol.FrameTypePushMessage, protocol.FrameTypePushJoin, protocol.FrameTypePushLeave:
+					return false
+				}
+			}
 			return protectedAudienceWrite(protected.Audience, event) && protectedTransportWrite(client, event)
 		})
 	}
@@ -298,6 +326,7 @@ func New(cfg Config) (*Adapter, error) {
 			defer cancel()
 			var err error
 			var owner context.Context
+			var groupProof *ownedGroupProof
 			if protected.Bind != nil {
 				var complete func()
 				owner, complete = protected.acquire()
@@ -307,7 +336,11 @@ func New(cfg Config) (*Adapter, error) {
 					return
 				}
 				defer complete()
-				err = authorizeProtectedWorld(policyCtx, owner, protected, connected.reference, event)
+				if protected.OwnedGroup != nil && event.Channel == protected.OwnedGroup.Topic() {
+					groupProof, err = protected.OwnedGroup.admit(policyCtx, owner, connected.reference, event)
+				} else {
+					err = authorizeProtectedWorld(policyCtx, owner, protected, connected.reference, event)
+				}
 			} else {
 				err = authorizeStream(policyCtx, cfg, subject, event)
 			}
@@ -338,6 +371,14 @@ func New(cfg Config) (*Adapter, error) {
 					reply(upstream.SubscribeReply{}, upstream.ErrorTooManyRequests)
 					return
 				}
+			}
+			if groupProof != nil {
+				if connected.delivery == nil || !protected.OwnedGroup.allows(groupProof, time.Now()) {
+					recordAdmission(cfg.Diagnostics, false)
+					reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
+					return
+				}
+				connected.delivery.group.Store(groupProof)
 			}
 			recordAdmission(cfg.Diagnostics, true)
 			reply(tradeV2Reply(cfg.TradeV2Route, event.Channel), nil)
@@ -385,6 +426,7 @@ func New(cfg Config) (*Adapter, error) {
 		tradeHistory:    tradeHistory,
 		tradeV2Route:    cfg.TradeV2Route,
 		protectedWorld:  protected.Bind != nil,
+		ownedGroup:      protected.OwnedGroup,
 		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience,
 		release: release,
 		done:    make(chan struct{}),
