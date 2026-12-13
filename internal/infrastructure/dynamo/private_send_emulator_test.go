@@ -33,6 +33,8 @@ type interceptedPrivateSend struct {
 	loseResult        bool
 	inspect           func(*dynamodb.TransactWriteItemsInput)
 	beforeHistoryBody func(context.Context)
+	afterRouteRead    func(context.Context)
+	countReads        *int
 }
 
 func (w *interceptedPrivateSend) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
@@ -59,6 +61,9 @@ func (w *interceptedPrivateSend) TransactWriteItems(ctx context.Context, in *dyn
 }
 
 func (w *interceptedPrivateSend) TransactGetItems(ctx context.Context, in *dynamodb.TransactGetItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
+	if w.countReads != nil {
+		*w.countReads++
+	}
 	if run := w.beforeHistoryBody; run != nil {
 		for _, item := range in.TransactItems {
 			if item.Get != nil && getString(item.Get.Key, "sk") == "MESSAGE" {
@@ -68,7 +73,17 @@ func (w *interceptedPrivateSend) TransactGetItems(ctx context.Context, in *dynam
 			}
 		}
 	}
-	return w.SessionAuthorityClient.TransactGetItems(ctx, in, opts...)
+	out, err := w.SessionAuthorityClient.TransactGetItems(ctx, in, opts...)
+	if run := w.afterRouteRead; run != nil && len(in.TransactItems) == 6 && err == nil {
+		for _, item := range in.TransactItems {
+			if item.Get != nil && strings.HasPrefix(getString(item.Get.Key, "pk"), "private-peer-alias#") {
+				w.afterRouteRead = nil
+				run(ctx)
+				break
+			}
+		}
+	}
+	return out, err
 }
 
 func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
@@ -173,6 +188,7 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacyReference := reference
 	directoryTag, err := privateCognitoTag(external)
 	if err != nil {
 		t.Fatal(err)
@@ -688,5 +704,6 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	setPeerAlias(ctx, 4, bob.Account())
 	denied(req("old-conversation-incarnation", "must not persist"))
 	count(22)
+	testOwnedAuthoritativePrivatePairs(t, ctx, sender, history, w, legacyReference, reference, alice, actorIncarnation, put, setBlock)
 	t.Log("Real DynamoDB committed one receipt and intent, resolved replay, and denied bilateral, recipient and sender transaction races")
 }

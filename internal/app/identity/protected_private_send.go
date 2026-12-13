@@ -50,3 +50,36 @@ func (s PrivatePairSession) String() string { return "[redacted private pair ses
 // GoString protects the session proof from Go-syntax diagnostics.
 // GoString 防止会话证明进入 Go 语法诊断输出。
 func (s PrivatePairSession) GoString() string { return s.String() }
+
+// PrivateDiscoverySession seals the current anchored-profile caller for peer discovery only.
+// PrivateDiscoverySession 仅为对端发现封存当前锚定配置的调用方。
+type PrivateDiscoverySession struct{ session sealedSendSession }
+
+// PrivateDiscoveryFence rejects non-private owners before resolving any peer.
+// The caller must verify the durable private anchor and alias independently.
+// PrivateDiscoveryFence 在解析任何对端前拒绝非私有所有者。
+// 调用方仍须独立核验持久私有锚及别名。
+func (r SessionReference) PrivateDiscoveryFence(ctx context.Context) (PrivateDiscoverySession, error) {
+	if ctx == nil || r.owner == nil || r.owner.private == nil {
+		return PrivateDiscoverySession{}, ErrUnauthenticated
+	}
+	sealed, err := r.sealCurrentSend(ctx)
+	if err != nil {
+		return PrivateDiscoverySession{}, err
+	}
+	return PrivateDiscoverySession{session: sealed}, nil
+}
+
+// StorageSnapshot supplies conditional-read keys, not permission or a private-pair grant.
+// StorageSnapshot 提供条件读取键，并不提供权限或私信配对授权。
+func (s PrivateDiscoverySession) StorageSnapshot() (SealedSessionLookup, IssuedSession, time.Time, bool) {
+	return s.session.lookup, s.session.issued, s.session.deadline, s.session.valid
+}
+
+// String redacts the discovery session proof.
+// String 隐去对端发现会话证明。
+func (s PrivateDiscoverySession) String() string { return "[redacted private discovery session]" }
+
+// GoString redacts the discovery session proof from Go diagnostics.
+// GoString 防止 Go 诊断输出泄露对端发现会话证明。
+func (s PrivateDiscoverySession) GoString() string { return s.String() }

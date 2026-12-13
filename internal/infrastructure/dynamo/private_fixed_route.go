@@ -66,7 +66,7 @@ func (r *FixedPrivateRoute) Send(ctx context.Context, ref identity.SessionRefere
 	if !ok {
 		return privatemessage.Receipt{}, privatemessage.ErrDenied
 	}
-	return r.sender.send(ctx, ref, peer, privatemessage.Request{Scope: scope, RetryKey: retry, Body: body}, r.epoch)
+	return r.sender.send(ctx, ref, peer, privatemessage.Request{Scope: scope, RetryKey: retry, Body: body}, r.epoch, privatePeerAlias{})
 }
 
 // ReadRecent applies the same immutable selection without inheriting write permission.
@@ -76,5 +76,5 @@ func (r *FixedPrivateRoute) ReadRecent(ctx context.Context, ref identity.Session
 	if !ok {
 		return nil, privatemessage.ErrDenied
 	}
-	return r.history.readWindow(ctx, ref, r.pair, scope.Actor, peer, 0, limit, r.epoch)
+	return r.history.readWindow(ctx, ref, r.pair, scope.Actor, peer, 0, limit, r.epoch, privatePeerAlias{})
 }
