@@ -1,0 +1,270 @@
+package dynamo
+
+import (
+	"context"
+	"time"
+	"unicode/utf8"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/privatepolicy"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/service/privatemessage"
+)
+
+const privateHistoryGrantSchema = "nexvox-private-history-grant-v1"
+
+// PrivateHistory reads one exact current private message for an already-authenticated viewer.
+// PrivateHistory 为已认证查看者读取一条确切且当前获准的私信。
+type PrivateHistory struct {
+	authority *SessionAuthority
+	messages  string
+	tenant    channel.TenantID
+}
+
+// NewPrivateHistory selects one explicit, unmounted durable history scope.
+// NewPrivateHistory 选择一个显式的尚未挂载的持久历史作用域。
+func NewPrivateHistory(authority *SessionAuthority, messages string, tenant channel.TenantID) (*PrivateHistory, error) {
+	if authority == nil || authority.client == nil || messages == authority.authorityTable || !validTable(messages) || tenant.String() == "" {
+		return nil, privatemessage.ErrInvalid
+	}
+	return &PrivateHistory{authority: authority, messages: messages, tenant: tenant}, nil
+}
+
+// PrivateHistoryResult is a scoped read result, not a pagination or delivery receipt.
+// PrivateHistoryResult 是限定范围的读取结果，不是分页或投递凭证。
+type PrivateHistoryResult struct {
+	ID      message.ID
+	Ordinal uint64
+	Body    string
+}
+
+func (PrivateHistoryResult) String() string   { return "[redacted private history result]" }
+func (PrivateHistoryResult) GoString() string { return "[redacted private history result]" }
+
+type privateHistoryReadRequest struct {
+	pair          channel.PrivatePair
+	viewer, other channel.PrivateParticipant
+	peerRef       privatepolicy.PeerReference
+	digest        identity.SessionDigest
+	issued        identity.IssuedSession
+	deadline      time.Time
+}
+
+type privateHistoryFacts struct {
+	anchor          privateSenderAnchor
+	viewer          privateCanonicalAccount
+	peer            privatePeerAccount
+	blocks          privateBlockFence
+	grantRevision   uint64
+	locator         message.ID
+	epoch           privatePairEpoch
+	observedOrdinal uint64
+}
+
+type privateHistoryWitness struct {
+	pointer privateHistoryPointer
+	blocks  [2]uint64
+}
+
+// ReadPoint requires an independently allowed history grant both before body lookup and at release.
+// ReadPoint 要求在读取正文前及返回时分别具备独立的历史读取授权。
+func (h *PrivateHistory) ReadPoint(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64) (PrivateHistoryResult, error) {
+	if ordinal == 0 {
+		return PrivateHistoryResult{}, privatemessage.ErrDenied
+	}
+	return h.read(ctx, reference, pair, viewer, peerRef, ordinal)
+}
+
+// ReadLatest selects the last committed ordinal from the first authorized snapshot.
+// ReadLatest 从首次授权快照选择最后一个已提交序号。
+func (h *PrivateHistory) ReadLatest(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference) (PrivateHistoryResult, error) {
+	return h.read(ctx, reference, pair, viewer, peerRef, 0)
+}
+
+func (h *PrivateHistory) read(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64) (PrivateHistoryResult, error) {
+	var empty PrivateHistoryResult
+	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant || peerRef.String() == "" {
+		return empty, privatemessage.ErrDenied
+	}
+	other, ok := pair.Other(viewer)
+	if !ok {
+		return empty, privatemessage.ErrDenied
+	}
+	ctx, stop := context.WithTimeout(ctx, requestBudget)
+	defer stop()
+	proof, err := reference.PrivatePairFence(ctx, pair)
+	if err != nil {
+		return empty, privatemessage.ErrDenied
+	}
+	lookup, issued, deadline, ok := proof.StorageSnapshot(pair, viewer)
+	digest, _, _ := lookup.Keys()
+	if !ok || digest == (identity.SessionDigest{}) {
+		return empty, privatemessage.ErrDenied
+	}
+	req := privateHistoryReadRequest{pair: pair, viewer: viewer, other: other, peerRef: peerRef, digest: digest, issued: issued, deadline: deadline}
+	row, err := h.authority.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &h.authority.authorityTable,
+		Key: privateSenderAnchorKey(digest), ConsistentRead: aws.Bool(true)}, singleAttempt)
+	if err != nil || row == nil {
+		return empty, privatemessage.ErrDenied
+	}
+	anchor, err := readPrivateSenderAnchor(digest, issued.Actor, row.Item)
+	if err != nil {
+		return empty, privatemessage.ErrDenied
+	}
+	first, _, ok := h.readFacts(ctx, req, anchor, ordinal, nil)
+	if !ok {
+		return empty, privatemessage.ErrDenied
+	}
+	if ordinal == 0 {
+		ordinal = first.observedOrdinal
+	}
+	pointer := privateHistoryPointer{viewer: viewer, incarnation: first.viewer.incarnation, locator: first.locator, ordinal: ordinal}
+	hit, err := h.authority.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &h.messages, Key: pointer.key(), ConsistentRead: aws.Bool(true)}, singleAttempt)
+	if err != nil || hit == nil || !privateHistoryLive(ctx, deadline) {
+		return empty, privatemessage.ErrDenied
+	}
+	witness, ok := confirmPrivateHistoryPointer(req, first, pointer, hit.Item)
+	if !ok {
+		return empty, privatemessage.ErrDenied
+	}
+	again, body, ok := h.readFacts(ctx, req, anchor, ordinal, &witness)
+	if !ok || again.observedOrdinal < first.observedOrdinal || !privateHistoryLive(ctx, deadline) {
+		return empty, privatemessage.ErrDenied
+	}
+	// A newer legitimate commit does not invalidate the already-selected, separately verified point.
+	// 新的合法提交不影响已选中且独立核验的历史记录。
+	again.observedOrdinal = first.observedOrdinal
+	if again != first {
+		return empty, privatemessage.ErrDenied
+	}
+	return body, nil
+}
+
+func privateHistoryLive(ctx context.Context, until time.Time) bool {
+	return ctx.Err() == nil && time.Now().Before(until)
+}
+
+func privateHistoryGrantKey(viewer, other channel.PrivateParticipant) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{
+		"pk": str("private-history-grant#" + hash(viewer.Tenant().String(), viewer.Account(), other.Account())), "sk": str("v1"),
+	}
+}
+
+func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRequest, anchor privateSenderAnchor, ordinal uint64, witness *privateHistoryWitness) (privateHistoryFacts, PrivateHistoryResult, bool) {
+	var none privateHistoryFacts
+	var empty PrivateHistoryResult
+	s := h.authority
+	get := func(table string, key map[string]types.AttributeValue) types.TransactGetItem {
+		return types.TransactGetItem{Get: &types.Get{TableName: &table, Key: key}}
+	}
+	rowKey := protectedSessionKey(req.digest)
+	bindingKey := protectedBindingKey(req.issued.Actor.Tenant, req.issued.Actor.Account)
+	grantKey := privateHistoryGrantKey(req.viewer, req.other)
+	first, second := req.pair.Participants()
+	items := []types.TransactGetItem{
+		get(s.authorityTable, rowKey), get(s.authorityTable, bindingKey), get(s.authorityTable, privateSenderAnchorKey(req.digest)),
+		get(s.authorityTable, privateSenderDirectoryKey(h.tenant, anchor.tag)), get(s.authorityTable, privatePeerAccountKey(req.viewer)),
+		get(s.authorityTable, privatePeerAliasKey(h.tenant, req.peerRef)), get(s.authorityTable, privatePeerAccountKey(req.other)), get(s.authorityTable, grantKey),
+		get(s.authorityTable, privateBlockKey(first, second)), get(s.authorityTable, privateBlockKey(second, first)),
+		get(h.messages, privateForwardKey(req.pair)),
+	}
+	if witness != nil {
+		p := witness.pointer
+		items = append(items, get(h.messages, p.key()), get(h.messages, map[string]types.AttributeValue{"pk": str(p.messageKey), "sk": str("MESSAGE")}),
+			get(h.messages, privateReverseKey(req.pair, p.locator)))
+	}
+	out, err := s.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: items}, singleAttempt)
+	if err != nil || out == nil || len(out.Responses) != len(items) || !privateHistoryLive(ctx, req.deadline) {
+		return none, empty, false
+	}
+	r := out.Responses
+	issued, ie := readIssuedSession(r[0].Item, rowKey)
+	binding, be := readProtectedBinding(r[1].Item, bindingKey)
+	current, ae := readPrivateSenderAnchor(req.digest, req.issued.Actor, r[2].Item)
+	viewer, ve := readPrivateCanonicalAccount(req.viewer, anchor.incarnation, r[4].Item)
+	alias, le := readPrivatePeerAlias(req.other, req.peerRef, r[5].Item)
+	peer, pe := readPrivatePeerAccount(alias, r[6].Item)
+	if ie != nil || be != nil || ae != nil || ve != nil || le != nil || pe != nil || issued != req.issued ||
+		!binding.Active || binding.Actor != issued.Actor || !time.Now().Before(binding.ValidUntil) ||
+		current != anchor || !anchor.currentDirectory(r[3].Item) {
+		return none, empty, false
+	}
+	grant := r[7].Item
+	allowed, typed := grant["allowed"].(*types.AttributeValueMemberBOOL)
+	revision := protectedReadUint(grant["revision"])
+	if len(grant) != 10 || !protectedExactKey(grant, grantKey) || getString(grant, "schema") != privateHistoryGrantSchema ||
+		getString(grant, "tenant") != h.tenant.String() || getString(grant, "viewer") != req.viewer.Account() ||
+		getString(grant, "peer") != req.other.Account() || getString(grant, "viewer_incarnation") != viewer.incarnation.String() ||
+		getString(grant, "peer_incarnation") != peer.account.incarnation.String() || revision == 0 || !typed || allowed == nil || !allowed.Value {
+		return none, empty, false
+	}
+	blocks, err := decodePrivateBlockFence(req.pair, r[8:10])
+	epoch := privatePairEpochFor(req.pair, req.viewer, viewer.incarnation, peer.account.incarnation)
+	if err != nil || len(r[10].Item) == 0 {
+		return none, empty, false
+	}
+	locator, err := readPrivateLocator(req.pair, epoch, r[10].Item)
+	if err != nil || locator.create || locator.ordinal < ordinal {
+		return none, empty, false
+	}
+	facts := privateHistoryFacts{anchor: anchor, viewer: viewer, peer: peer, blocks: blocks, grantRevision: revision, locator: locator.id, epoch: epoch, observedOrdinal: locator.ordinal}
+	if witness == nil {
+		return facts, empty, true
+	}
+	p := witness.pointer
+	if verified, ok := confirmPrivateHistoryPointer(req, facts, p, r[11].Item); !ok || verified != *witness ||
+		!confirmPrivateHistoryReverse(req.pair, epoch, locator.id, r[13].Item) {
+		return none, empty, false
+	}
+	body, ok := exactPrivateHistoryBody(req, facts, p, r[12].Item)
+	return facts, body, ok && privateHistoryLive(ctx, req.deadline)
+}
+
+func confirmPrivateHistoryPointer(req privateHistoryReadRequest, facts privateHistoryFacts, p privateHistoryPointer, row map[string]types.AttributeValue) (privateHistoryWitness, bool) {
+	id, err := message.ParseID(getString(row, "message_id"))
+	bodyKey := getString(row, "message_key")
+	revisions := [2]uint64{protectedReadUint(row["first_block_revision"]), protectedReadUint(row["second_block_revision"])}
+	expected := [2]uint64{facts.blocks.directions[0].revision, facts.blocks.directions[1].revision}
+	if err != nil || len(row) != 12 || !protectedExactKey(row, p.key()) || getString(row, "schema") != privateHistoryPointerSchema ||
+		getString(row, "tenant") != req.pair.Tenant().String() || getString(row, "viewer") != req.viewer.Account() ||
+		getString(row, "viewer_incarnation") != facts.viewer.incarnation.String() || getString(row, "locator") != facts.locator.String() ||
+		protectedReadUint(row["ordinal"]) != p.ordinal || revisions != expected ||
+		(bodyKey != recipientPrivateMessageKey(req.viewer, id) && bodyKey != recipientPrivateMessageKey(req.other, id)) {
+		return privateHistoryWitness{}, false
+	}
+	p.messageID, p.messageKey = id, bodyKey
+	return privateHistoryWitness{pointer: p, blocks: revisions}, true
+}
+
+func confirmPrivateHistoryReverse(pair channel.PrivatePair, epoch privatePairEpoch, id message.ID, row map[string]types.AttributeValue) bool {
+	first, second := pair.Participants()
+	return len(row) == 9 && protectedExactKey(row, privateReverseKey(pair, id)) && getString(row, "schema") == privatePairReverseSchema &&
+		getString(row, "tenant") == pair.Tenant().String() && getString(row, "first") == first.Account() &&
+		getString(row, "second") == second.Account() && getString(row, "locator") == id.String() &&
+		getString(row, "first_incarnation") == epoch.first.String() && getString(row, "second_incarnation") == epoch.second.String()
+}
+
+func exactPrivateHistoryBody(req privateHistoryReadRequest, facts privateHistoryFacts, p privateHistoryPointer, row map[string]types.AttributeValue) (PrivateHistoryResult, bool) {
+	recipient, sender := req.viewer, req.other
+	recipientInc, senderInc := facts.viewer.incarnation, facts.peer.account.incarnation
+	if p.messageKey == recipientPrivateMessageKey(req.other, p.messageID) {
+		recipient, sender = req.other, req.viewer
+		recipientInc, senderInc = facts.peer.account.incarnation, facts.viewer.incarnation
+	}
+	body, ok := row["body"].(*types.AttributeValueMemberS)
+	if len(row) != 14 || !protectedExactKey(row, map[string]types.AttributeValue{"pk": str(p.messageKey), "sk": str("MESSAGE")}) ||
+		getString(row, "schema") != privateSendMessageSchema || getString(row, "tenant") != req.pair.Tenant().String() ||
+		getString(row, "recipient") != recipient.Account() || getString(row, "sender") != sender.Account() ||
+		getString(row, "peer_incarnation") != recipientInc.String() || getString(row, "sender_incarnation") != senderInc.String() ||
+		getString(row, "message_id") != p.messageID.String() || getString(row, "locator") != facts.locator.String() ||
+		protectedReadUint(row["ordinal"]) != p.ordinal || !ok || body == nil || len(body.Value) == 0 ||
+		len(body.Value) > privatemessage.MaxBodyBytes || !utf8.ValidString(body.Value) {
+		return PrivateHistoryResult{}, false
+	}
+	return PrivateHistoryResult{ID: p.messageID, Ordinal: p.ordinal, Body: body.Value}, true
+}

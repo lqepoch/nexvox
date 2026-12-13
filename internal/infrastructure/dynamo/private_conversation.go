@@ -12,13 +12,14 @@ import (
 )
 
 const (
-	privatePairMapSchema     = "nexvox-private-pair-map-v2"
+	privatePairMapSchema     = "nexvox-private-pair-map-v3"
 	privatePairReverseSchema = "nexvox-private-pair-reverse-v2"
 )
 
 type privateLocator struct {
-	id     message.ID
-	create bool
+	id      message.ID
+	create  bool
+	ordinal uint64
 }
 
 type privatePairEpoch struct {
@@ -63,36 +64,48 @@ func readPrivateLocator(pair channel.PrivatePair, epoch privatePairEpoch, row ma
 	}
 	first, second := pair.Participants()
 	id, err := message.ParseID(getString(row, "locator"))
-	if err != nil || len(row) != 9 || !protectedExactKey(row, privateForwardKey(pair)) ||
+	ordinal := protectedReadUint(row["accepted_ordinal"])
+	if err != nil || ordinal == 0 || len(row) != 10 || !protectedExactKey(row, privateForwardKey(pair)) ||
 		getString(row, "schema") != privatePairMapSchema || getString(row, "tenant") != pair.Tenant().String() ||
 		getString(row, "first") != first.Account() || getString(row, "second") != second.Account() ||
 		getString(row, "first_incarnation") != epoch.first.String() || getString(row, "second_incarnation") != epoch.second.String() {
 		return privateLocator{}, privatemessage.ErrDenied
 	}
-	return privateLocator{id: id}, nil
+	return privateLocator{id: id, ordinal: ordinal}, nil
 }
 
-func privateLocatorWrites(table string, pair channel.PrivatePair, epoch privatePairEpoch, locator privateLocator) []types.TransactWriteItem {
+func privateLocatorWrites(table string, pair channel.PrivatePair, epoch privatePairEpoch, locator privateLocator, advance bool) []types.TransactWriteItem {
 	first, second := pair.Participants()
 	items := make([]types.TransactWriteItem, 0, 2)
 	entries := [...]struct {
 		key    map[string]types.AttributeValue
 		schema string
 	}{{privateForwardKey(pair), privatePairMapSchema}, {privateReverseKey(pair, locator.id), privatePairReverseSchema}}
-	for _, entry := range entries {
+	for i, entry := range entries {
 		t, a, b, id := str(pair.Tenant().String()), str(first.Account()), str(second.Account()), str(locator.id.String())
 		if locator.create {
 			row := entry.key
 			row["schema"], row["tenant"], row["first"], row["second"], row["locator"] = str(entry.schema), t, a, b, id
 			row["first_incarnation"], row["second_incarnation"] = str(epoch.first.String()), str(epoch.second.String())
+			if i == 0 {
+				row["accepted_ordinal"] = protectedUint(1)
+			}
 			items = append(items, privateSendCreate(table, row))
 			continue
 		}
-		items = append(items, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{
-			TableName: &table, Key: entry.key,
-			ConditionExpression:       aws.String("#s=:s AND #t=:t AND #a=:a AND #b=:b AND #id=:id AND #ai=:ai AND #bi=:bi"),
-			ExpressionAttributeNames:  map[string]string{"#s": "schema", "#t": "tenant", "#a": "first", "#b": "second", "#id": "locator", "#ai": "first_incarnation", "#bi": "second_incarnation"},
-			ExpressionAttributeValues: map[string]types.AttributeValue{":s": str(entry.schema), ":t": t, ":a": a, ":b": b, ":id": id, ":ai": str(epoch.first.String()), ":bi": str(epoch.second.String())},
+		const exact = "#s=:s AND #t=:t AND #a=:a AND #b=:b AND #id=:id AND #ai=:ai AND #bi=:bi"
+		names := map[string]string{"#s": "schema", "#t": "tenant", "#a": "first", "#b": "second", "#id": "locator", "#ai": "first_incarnation", "#bi": "second_incarnation"}
+		values := map[string]types.AttributeValue{":s": str(entry.schema), ":t": t, ":a": a, ":b": b, ":id": id, ":ai": str(epoch.first.String()), ":bi": str(epoch.second.String())}
+		if i == 0 && advance {
+			names["#ord"], values[":old"], values[":next"] = "accepted_ordinal", protectedUint(locator.ordinal), protectedUint(locator.ordinal+1)
+			items = append(items, types.TransactWriteItem{Update: &types.Update{TableName: &table, Key: entry.key,
+				ConditionExpression: aws.String(exact + " AND #ord=:old"), UpdateExpression: aws.String("SET #ord=:next"),
+				ExpressionAttributeNames: names, ExpressionAttributeValues: values,
+			}})
+			continue
+		}
+		items = append(items, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: &table, Key: entry.key,
+			ConditionExpression: aws.String(exact), ExpressionAttributeNames: names, ExpressionAttributeValues: values,
 		}})
 	}
 	return items
