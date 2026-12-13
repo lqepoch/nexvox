@@ -52,7 +52,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 			RootCAs: roots, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
 		}}
 		if newWorldWSSWitness != nil {
-			secure.witness = newWorldWSSWitness(t, pid, endpoint)
+			secure.witness = newWorldWSSWitness(t, pid, endpoint, peers)
 		} else {
 			t.Log("world_wss_resource_evidence=incomplete platform_without_owned_proc")
 		}
@@ -329,7 +329,7 @@ type worldWSSWitness interface {
 
 // Linux installs the passive witness in its test-only helper.
 // Linux 在专用测试辅助代码中安装被动观测器。
-var newWorldWSSWitness func(*testing.T, int, netip.AddrPort) worldWSSWitness
+var newWorldWSSWitness func(*testing.T, int, netip.AddrPort, int) worldWSSWitness
 
 type worldCalibrationTLS struct {
 	endpoint netip.AddrPort

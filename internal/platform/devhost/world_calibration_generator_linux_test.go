@@ -533,20 +533,44 @@ type linuxWorldWSSWitness struct {
 	endpoint                   string
 	generatorBefore, dutBefore wssProcessSample
 	gcBefore                   uint32
-	sockets                    [worldCalibrationPeers]wssKernelSocket
+	sockets                    []wssKernelSocket
+	sources                    map[string]struct{}
+	inodes                     map[uint64]struct{}
+	limits                     wssWitnessLimits
 	accepted                   map[string]uint64
 }
 
+type wssWitnessLimits struct {
+	fdEntries int
+	tcpBytes  int64
+}
+
+func formalWSSWitnessLimits(peers int) (wssWitnessLimits, bool) {
+	// The larger shape exercises offline accounting only; it does not open a load profile.
+	// 较大规模仅用于离线核对测试，不会开放负载模式。
+	switch peers {
+	case worldCalibrationPeers:
+		return wssWitnessLimits{128, 128 * 1024}, true
+	case 1000:
+		return wssWitnessLimits{1096, 128*1024 + 2*(1000-worldCalibrationPeers)*256}, true
+	default:
+		return wssWitnessLimits{}, false
+	}
+}
+
 func init() {
-	newWorldWSSWitness = func(t *testing.T, pid int, endpoint netip.AddrPort) worldWSSWitness {
+	newWorldWSSWitness = func(t *testing.T, pid int, endpoint netip.AddrPort, peers int) worldWSSWitness {
 		t.Helper()
-		if !ownsCalibrationListener(pid, os.Getpid(), endpoint.String()) {
+		limits, known := formalWSSWitnessLimits(peers)
+		if !known || !ownsCalibrationListener(pid, os.Getpid(), endpoint.String()) {
 			t.Fatal("missing owned formal WSS DUT listener evidence")
 		}
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
 		return &linuxWorldWSSWitness{dut: pid, endpoint: fmt.Sprintf("0100007F:%04X", endpoint.Port()),
-			generatorBefore: readWSSProcess(t, os.Getpid()), dutBefore: readWSSProcess(t, pid), gcBefore: mem.NumGC}
+			generatorBefore: readWSSProcess(t, os.Getpid()), dutBefore: readWSSProcess(t, pid), gcBefore: mem.NumGC,
+			sockets: make([]wssKernelSocket, peers), sources: make(map[string]struct{}, peers),
+			inodes: make(map[uint64]struct{}, peers), limits: limits}
 	}
 }
 
@@ -572,60 +596,40 @@ func (w *linuxWorldWSSWitness) record(index int, conn net.Conn) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	source := fmt.Sprintf("0100007F:%04X", addr.Port)
-	for _, sock := range w.sockets {
-		if sock.inode == st.Ino || sock.source == source {
-			return errors.New("duplicate WSS kernel socket")
-		}
+	if _, exists := w.inodes[st.Ino]; exists {
+		return errors.New("duplicate WSS kernel inode")
+	}
+	if _, exists := w.sources[source]; exists {
+		return errors.New("duplicate WSS source tuple")
 	}
 	if w.sockets[index].inode != 0 {
 		return errors.New("duplicate WSS peer")
 	}
 	w.sockets[index] = wssKernelSocket{source, st.Ino}
+	w.sources[source] = struct{}{}
+	w.inodes[st.Ino] = struct{}{}
 	return nil
 }
 
 func (w *linuxWorldWSSWitness) checkpoint(t *testing.T, phase string) {
 	t.Helper()
 	w.mu.Lock()
-	sockets := w.sockets
+	sockets := append([]wssKernelSocket(nil), w.sockets...)
 	w.mu.Unlock()
 	self := os.Getpid()
 	if !directCalibrationChild(fmt.Sprintf("/proc/%d", w.dut), self) {
 		t.Fatal("lost direct owned WSS DUT")
 	}
-	genFDs := readWSSInodes(t, self)
-	dutFDs := readWSSInodes(t, w.dut)
-	pending := make(map[string]wssKernelSocket, len(sockets))
-	for _, sock := range sockets {
-		if _, ok := genFDs[sock.inode]; !ok || sock.source == "" {
-			t.Fatal("missing owned WSS generator socket")
-		}
-		pending[sock.source] = sock
+	genFDs := readWSSInodes(t, self, w.limits.fdEntries)
+	dutFDs := readWSSInodes(t, w.dut, w.limits.fdEntries)
+	file, err := os.Open(fmt.Sprintf("/proc/%d/net/tcp", self))
+	if err != nil {
+		t.Fatal("missing owned Linux TCP observation")
 	}
-	outbound := make(map[string]bool, len(pending))
-	inbound := make(map[string]uint64, len(pending))
-	scanWSSProc(t, fmt.Sprintf("/proc/%d/net/tcp", self), 128*1024, func(line string) {
-		f := strings.Fields(line)
-		if len(f) < 10 || f[3] != "01" {
-			return
-		}
-		if sock, ok := pending[f[1]]; ok && f[2] == w.endpoint {
-			inode, _ := strconv.ParseUint(f[9], 10, 64)
-			if inode != sock.inode || outbound[f[1]] {
-				t.Fatal("WSS generator tuple does not match its recorded inode")
-			}
-			outbound[f[1]] = true
-		}
-		if _, ok := pending[f[2]]; ok && f[1] == w.endpoint {
-			inode, _ := strconv.ParseUint(f[9], 10, 64)
-			if _, ok := dutFDs[inode]; !ok || inode == 0 || inbound[f[2]] != 0 {
-				t.Fatal("WSS accepted tuple is not owned by formal DUT")
-			}
-			inbound[f[2]] = inode
-		}
-	})
-	if len(pending) != worldCalibrationPeers || len(outbound) != worldCalibrationPeers || len(inbound) != worldCalibrationPeers {
-		t.Fatalf("incomplete simultaneous WSS kernel evidence: generator=%d DUT=%d", len(outbound), len(inbound))
+	defer file.Close()
+	inbound, err := matchWSSKernelPairs(file, w.limits, w.endpoint, sockets, genFDs, dutFDs)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if phase == "warmup" {
 		w.accepted = inbound
@@ -649,7 +653,65 @@ func (w *linuxWorldWSSWitness) checkpoint(t *testing.T, phase string) {
 		mem.NumGC-w.gcBefore, dut.user-w.dutBefore.user, dut.system-w.dutBefore.system, dut.rss, dut.hwm)
 }
 
-func readWSSInodes(t *testing.T, pid int) map[uint64]struct{} {
+// matchWSSKernelPairs checks only known tuples and refuses incomplete or aliased pairs.
+// matchWSSKernelPairs 仅核对已知元组，拒绝不完整或重复别名连接对。
+func matchWSSKernelPairs(r io.Reader, limits wssWitnessLimits, endpoint string, sockets []wssKernelSocket, genFDs, dutFDs map[uint64]struct{}) (map[string]uint64, error) {
+	want, ok := formalWSSWitnessLimits(len(sockets))
+	if !ok || want != limits || endpoint == "" || len(genFDs) > limits.fdEntries || len(dutFDs) > limits.fdEntries {
+		return nil, errors.New("invalid WSS observation bounds")
+	}
+	pending := make(map[string]wssKernelSocket, len(sockets))
+	clientIDs := make(map[uint64]struct{}, len(sockets))
+	for _, sock := range sockets {
+		_, open := genFDs[sock.inode]
+		if !open || sock.inode == 0 || sock.source == "" || sock.source == endpoint || pending[sock.source].inode != 0 {
+			return nil, errors.New("invalid or missing owned WSS generator socket")
+		}
+		if _, reused := clientIDs[sock.inode]; reused {
+			return nil, errors.New("aliased WSS generator inode")
+		}
+		pending[sock.source] = sock
+		clientIDs[sock.inode] = struct{}{}
+	}
+	outbound := make(map[string]bool, len(sockets))
+	inbound := make(map[string]uint64, len(sockets))
+	serverIDs := make(map[uint64]struct{}, len(sockets))
+	limited := &io.LimitedReader{R: r, N: limits.tcpBytes + 1}
+	scan := bufio.NewScanner(limited)
+	for scan.Scan() {
+		f := strings.Fields(scan.Text())
+		if len(f) < 10 || f[3] != "01" {
+			continue
+		}
+		if sock, ok := pending[f[1]]; ok && f[2] == endpoint {
+			inode, err := strconv.ParseUint(f[9], 10, 64)
+			if err != nil || inode != sock.inode || outbound[f[1]] {
+				return nil, errors.New("WSS generator tuple does not match its recorded inode")
+			}
+			outbound[f[1]] = true
+		}
+		if _, ok := pending[f[2]]; ok && f[1] == endpoint {
+			inode, err := strconv.ParseUint(f[9], 10, 64)
+			_, owned := dutFDs[inode]
+			_, client := clientIDs[inode]
+			_, reused := serverIDs[inode]
+			if err != nil || !owned || client || reused || inode == 0 || inbound[f[2]] != 0 {
+				return nil, errors.New("WSS accepted tuple does not have a distinct owned DUT inode")
+			}
+			inbound[f[2]] = inode
+			serverIDs[inode] = struct{}{}
+		}
+	}
+	if scan.Err() != nil || limited.N == 0 {
+		return nil, errors.New("owned Linux TCP observation exceeded bounds")
+	}
+	if len(outbound) != len(sockets) || len(inbound) != len(sockets) {
+		return nil, errors.New("incomplete simultaneous WSS kernel evidence")
+	}
+	return inbound, nil
+}
+
+func readWSSInodes(t *testing.T, pid, fdBound int) map[uint64]struct{} {
 	t.Helper()
 	base := fmt.Sprintf("/proc/%d/fd", pid)
 	dir, err := os.Open(base)
@@ -657,8 +719,8 @@ func readWSSInodes(t *testing.T, pid int) map[uint64]struct{} {
 		t.Fatal("missing owned process descriptor census")
 	}
 	defer dir.Close()
-	names, err := dir.Readdirnames(129)
-	if (err != nil && !errors.Is(err, io.EOF)) || len(names) > 128 {
+	names, err := dir.Readdirnames(fdBound + 1)
+	if (err != nil && !errors.Is(err, io.EOF)) || len(names) > fdBound {
 		t.Fatal("owned process descriptor census exceeded bounds")
 	}
 	inodes := make(map[uint64]struct{}, len(names))
@@ -730,4 +792,69 @@ func readWSSProcess(t *testing.T, pid int) wssProcessSample {
 		t.Fatal("incomplete owned Linux identity or RSS observation")
 	}
 	return sample
+}
+
+func TestFormalWSSWitnessOfflineThousand(t *testing.T) {
+	const peers = 1000
+	const endpoint = "0100007F:FFFF"
+	limits, ok := formalWSSWitnessLimits(peers)
+	legacy, legacyOK := formalWSSWitnessLimits(worldCalibrationPeers)
+	if !ok || !legacyOK || legacy.fdEntries != 128 || legacy.tcpBytes != 128*1024 ||
+		limits.fdEntries != 1096 || limits.tcpBytes <= 128*1024 {
+		t.Fatal("unexpected closed witness limits")
+	}
+	if _, ok := formalWSSWitnessLimits(peers + 1); ok {
+		t.Fatal("unexpected witness width accepted")
+	}
+	sockets := make([]wssKernelSocket, peers)
+	generator := make(map[uint64]struct{}, peers)
+	dut := make(map[uint64]struct{}, peers)
+	row := func(from, to string, inode uint64) string {
+		return fmt.Sprintf("0: %s %s 01 %s 00:00000000 00000000 1000 0 %d 1 0000000000000000 20 4 0 10 -1\n",
+			from, to, "00000000:00000000", inode)
+	}
+	var tcp strings.Builder
+	for i := range sockets {
+		source := fmt.Sprintf("0100007F:%04X", 20000+i)
+		clientID, serverID := uint64(10_000+i), uint64(20_000+i)
+		sockets[i] = wssKernelSocket{source, clientID}
+		generator[clientID], dut[serverID] = struct{}{}, struct{}{}
+		tcp.WriteString(row(source, endpoint, clientID))
+		tcp.WriteString(row(endpoint, source, serverID))
+	}
+	wire := tcp.String()
+	if len(wire) <= int(legacy.tcpBytes) {
+		t.Fatal("offline fixture did not cross the previous proc byte ceiling")
+	}
+	// The unrelated HTTPS control connection is not a counted WebSocket.
+	// 无关的 HTTPS 控制连接不计入 WebSocket。
+	wire += row("0100007F:8000", endpoint, 40_000) + row(endpoint, "0100007F:8000", 40_001)
+	got, err := matchWSSKernelPairs(strings.NewReader(wire), limits, endpoint, sockets, generator, dut)
+	if err != nil || len(got) != peers {
+		t.Fatalf("offline witness got %d pairs: %v", len(got), err)
+	}
+	for i, s := range sockets {
+		if got[s.source] != uint64(20_000+i) {
+			t.Fatal("wrong paired local inode")
+		}
+	}
+	for _, tc := range []struct {
+		name, input string
+	}{
+		{"duplicate tuple", wire + row(sockets[0].source, endpoint, sockets[0].inode)},
+		{"foreign accepted FD", strings.Replace(wire, row(endpoint, sockets[1].source, 20_001), row(endpoint, sockets[1].source, 40_001), 1)},
+		{"aliased accepted FD", strings.Replace(wire, row(endpoint, sockets[1].source, 20_001), row(endpoint, sockets[1].source, 20_000), 1)},
+		{"foreign target", strings.Replace(wire, row(sockets[0].source, endpoint, sockets[0].inode), row(sockets[0].source, "0100007F:FFFE", sockets[0].inode), 1)},
+		{"oversize proc table", wire + strings.Repeat("unrelated\n", int(limits.tcpBytes)/10+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := matchWSSKernelPairs(strings.NewReader(tc.input), limits, endpoint, sockets, generator, dut); err == nil {
+				t.Fatal("invalid kernel evidence accepted")
+			}
+		})
+	}
+	delete(generator, sockets[0].inode)
+	if _, err := matchWSSKernelPairs(strings.NewReader(wire), limits, endpoint, sockets, generator, dut); err == nil {
+		t.Fatal("missing generator FD accepted")
+	}
 }
