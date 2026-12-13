@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/lqepoch/nexvox/internal/app/identity"
@@ -31,6 +33,9 @@ func testOwnedAuthoritativePrivatePairs(t *testing.T, ctx context.Context, sende
 	probe.countReads = &reads
 	if got, err := route.Send(ctx, legacy, legacyPeer, retry, "non-private profile"); !errors.Is(err, privatemessage.ErrDenied) || got.ID.String() != "" || reads != 0 {
 		t.Fatal("a legacy session reached private route discovery", err)
+	}
+	if err := route.AcknowledgeRead(ctx, legacy, legacyPeer, 1, retry); !errors.Is(err, privatemessage.ErrDenied) || reads != 0 {
+		t.Fatal("a legacy session reached private marker discovery", err)
 	}
 	probe.countReads = nil
 
@@ -89,6 +94,81 @@ func testOwnedAuthoritativePrivatePairs(t *testing.T, ctx context.Context, sende
 		if rows, err := route.ReadRecent(ctx, current, ref, 1); err != nil || len(rows) != 1 || rows[0].ID != accepted.ID || rows[0].Body != body {
 			t.Fatal("current private history did not return only the selected conversation", err)
 		}
+		if name == "carol" {
+			checkOwnedSelfReadMarker(t, ctx, route, current, ref, accepted.ID, probe,
+				func(call context.Context) { setBlock(call, participant, actor, 2, true) },
+				func(call context.Context) { setBlock(call, participant, actor, 3, false) })
+		} else {
+			for prior := range ids {
+				if prior != accepted.ID && !errors.Is(route.AcknowledgeRead(ctx, current, ref, 1, prior), privatemessage.ErrDenied) {
+					t.Fatal("an ID from a different conversation advanced the marker")
+				}
+			}
+		}
 	}
 	t.Log("One signed private caller reached two distinct authorized peers without weakening alias or history fences")
+}
+
+func checkOwnedSelfReadMarker(t *testing.T, ctx context.Context, route *AuthoritativePrivateRoute, ref identity.SessionReference,
+	peer privatepolicy.PeerReference, first message.ID, probe *interceptedPrivateSend, block, unblock func(context.Context)) {
+	t.Helper()
+	markerKey := func(ordinal uint64) map[string]types.AttributeValue {
+		t.Helper()
+		h := route.history
+		selected, err := h.authority.discoverPrivateRoute(ctx, ref, h.tenant, peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, proof, err := h.readWindowProof(ctx, ref, selected.scope.Pair, selected.scope.Actor, peer, ordinal, 1, selected.epoch, selected.alias)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return privateReadMarkerKey(proof.mostRecent)
+	}
+	assertMarker := func(key map[string]types.AttributeValue, ordinal uint64, id message.ID) {
+		t.Helper()
+		h := route.history
+		row, err := h.authority.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &h.messages, Key: key, ConsistentRead: aws.Bool(true)})
+		if err != nil || row == nil || protectedReadUint(row.Item["ordinal"]) != ordinal || getString(row.Item, "message_id") != id.String() {
+			t.Fatal("signed database did not retain the expected independent marker", err)
+		}
+	}
+	originalKey := markerKey(1)
+	for range 2 {
+		if err := route.AcknowledgeRead(ctx, ref, peer, 1, first); err != nil {
+			t.Fatal("current exact marker did not commit or replay", err)
+		}
+	}
+	assertMarker(originalKey, 1, first)
+	nextRetry, _ := message.ParseID("self-marker-next-visible")
+	next, err := route.Send(ctx, ref, peer, nextRetry, "new visible message")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := route.AcknowledgeRead(ctx, ref, peer, 2, next.ID); err != nil {
+		t.Fatal("current later marker did not commit", err)
+	}
+	if err := route.AcknowledgeRead(ctx, ref, peer, 1, first); !errors.Is(err, privatemessage.ErrDenied) {
+		t.Fatal("the self marker regressed or disclosed a different result", err)
+	}
+	probe.before = block
+	if err := route.AcknowledgeRead(ctx, ref, peer, 2, next.ID); !errors.Is(err, privatemessage.ErrDenied) || probe.before != nil {
+		t.Fatal("a durable block before marker commit was not checked", err)
+	}
+	assertMarker(originalKey, 2, next.ID)
+	unblock(ctx)
+	if err := route.AcknowledgeRead(ctx, ref, peer, 2, next.ID); !errors.Is(err, privatemessage.ErrDenied) {
+		t.Fatal("a prior visibility epoch accepted a new marker after unblock", err)
+	}
+	freshRetry, _ := message.ParseID("self-marker-new-epoch")
+	fresh, err := route.Send(ctx, ref, peer, freshRetry, "visible only under the new epoch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := route.AcknowledgeRead(ctx, ref, peer, 3, fresh.ID); err != nil {
+		t.Fatal("new visibility epoch did not accept the new exact marker", err)
+	}
+	assertMarker(markerKey(3), 3, fresh.ID)
+	assertMarker(originalKey, 2, next.ID)
+	t.Log("Signed self marker preserved idempotency, monotonicity and distinct bilateral visibility epochs")
 }
