@@ -2,6 +2,9 @@
 
 This is an architecture input under [#235](https://github.com/lqepoch/nexvox/issues/235), not a feature-completion checklist. The comparison baseline is NexVox main `736abb8ba543f1f526579742db4677257908edb3869ec9ea5f37c6d8e61bb371`. The two sides use different product and trust boundaries: Centrifugo is a server; NexVox embeds the MIT Centrifuge library for transport, with game identity, authorization, message rules and persistence owned by NexVox. Reference public API behavior only. No commercial PRO code, dependency, or runtime is required.
 
+
+Detailed versioned evidence, complete public capability and API inventory, and delivery ownership: [Centrifugo feature parity matrix](centrifugo-feature-matrix.md).
+
 ## Behavioral map
 
 | Behavior from official documentation | Baseline evidence and architecture decision |
