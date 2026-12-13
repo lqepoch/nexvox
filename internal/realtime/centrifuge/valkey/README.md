@@ -118,3 +118,21 @@ automatic primary election, Sentinel, ElastiCache, application delivery
 during the outage, or production throughput. Do not count the replication
 seeding time as failover time or treat the replicated test key as durable
 Pub/Sub.
+
+## Managed receive-only gateway boundary
+
+The managed broker slot is a distinct typed attachment, not a fallback for the
+ordinary broker or signed-loopback profile. It requires an independently reviewed
+standalone EC2 workload, exact TLS primary hostname and port, and explicit
+private peer subnets. The AWS adapter additionally checks the same workload
+owns the DynamoDB gateway target. TLS validates the primary hostname before the
+pinned driver calls for credentials; the callback checks the resolved socket
+address and does not re-resolve DNS. The platform must enforce approved private
+egress independently.
+
+The attachment checks the resulting topology after upstream discovery and only
+accepts standalone mode. This is not a no-discovery guarantee. The IAM token's
+refresh schedule is delivered to the driver; the driver's background AUTH
+ignores its response, so a callback or timer does not prove successful managed
+reauthentication, retained subscriptions, or availability. The managed slot
+does not grant application publish authority. No managed listener is mounted.

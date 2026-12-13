@@ -62,8 +62,16 @@ func buildDynamo(ctx context.Context, target preflight.DynamoTarget, load loadCo
 }
 
 func guardedDynamoClient(ctx context.Context, region, role string, load loadConfig) (*dynamodb.Client, error) {
+	sdk, err := guardedStandaloneSDK(ctx, region, role, load)
+	if err != nil {
+		return nil, err
+	}
+	return dynamoClient(sdk, region), nil
+}
+
+func guardedStandaloneSDK(ctx context.Context, region, role string, load loadConfig) (aws.Config, error) {
 	if ctx == nil || ctx.Err() != nil || load == nil {
-		return nil, ErrConfiguration
+		return aws.Config{}, ErrConfiguration
 	}
 	metadata := guardedHTTP(func(r *http.Request) bool { return allowIMDS(r, role) })
 	sdk, err := load(ctx,
@@ -75,18 +83,18 @@ func guardedDynamoClient(ctx context.Context, region, role string, load loadConf
 		config.WithHTTPClient(metadata), config.WithClientLogMode(0), config.WithLogger(logging.Nop{}),
 	)
 	if err != nil || ctx.Err() != nil || sdk.Region != region {
-		return nil, ErrConfiguration
+		return aws.Config{}, ErrConfiguration
 	}
 	source, ok := sdk.Credentials.(interface{ ProviderSources() []aws.CredentialSource })
 	if !ok {
-		return nil, ErrConfiguration
+		return aws.Config{}, ErrConfiguration
 	}
 	available := source.ProviderSources()
 	if len(available) != 1 || available[0] != aws.CredentialSourceIMDS {
-		return nil, ErrConfiguration
+		return aws.Config{}, ErrConfiguration
 	}
 
-	return dynamoClient(sdk, region), nil
+	return sdk, nil
 }
 
 func dynamoClient(sdk aws.Config, region string) *dynamodb.Client {

@@ -90,6 +90,9 @@ type ProtectedWorldConfig struct {
 	// LocalBroker is a typed exclusive TLS broker; a generic broker factory is still forbidden.
 	// LocalBroker 是类型明确的独占 TLS 中间件，仍禁止通用中间件工厂。
 	LocalBroker *valkey.ProtectedLoopback
+	// ManagedGatewayBroker binds a separately approved receive-only gateway.
+	// ManagedGatewayBroker 绑定单独获准的只接收网关。
+	ManagedGatewayBroker *valkey.ProtectedManagedGateway
 	// OwnedGroup explicitly enables a single local test route; no executable profile supplies it.
 	// OwnedGroup 显式启用单个本地测试频道；可执行文件配置均未提供它。
 	OwnedGroup *OwnedGroup
@@ -181,6 +184,10 @@ func New(cfg Config) (*Adapter, error) {
 			cfg.AuthorizeSubscribe != nil || len(cfg.TypedSubscriptions) != 0 || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
+		if protected.ManagedGatewayBroker != nil && (protected.LocalBroker != nil || protected.Audience == nil || protected.OwnedGroup != nil ||
+			protected.AuthorizeOwnedGroupSend != nil) {
+			return nil, errors.New("centrifuge: managed gateway broker requires exclusive receive-only world audience")
+		}
 		if protected.AuthorizeOwnedGroupSend != nil && (protected.OwnedGroup == nil || protected.LocalBroker == nil) {
 			return nil, errors.New("centrifuge: owned group publication requires an exact group and explicit broker")
 		}
@@ -224,6 +231,8 @@ func New(cfg Config) (*Adapter, error) {
 	attach := cfg.AttachBroker
 	if protected.LocalBroker != nil {
 		attach = protected.LocalBroker.Attach
+	} else if protected.ManagedGatewayBroker != nil {
+		attach = protected.ManagedGatewayBroker.Attach
 	}
 	if attach != nil {
 		release, err = attach(node)
