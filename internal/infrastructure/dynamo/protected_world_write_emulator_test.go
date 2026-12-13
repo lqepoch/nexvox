@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
@@ -42,11 +43,11 @@ func (f *worldReceiptFixture) GetItem(ctx context.Context, in *dynamodb.GetItemI
 }
 
 func TestAWSEmulatorProtectedWorldSendFencing(t *testing.T) {
-	t.Run("legacy-ordinary-layout", func(t *testing.T) { verifyProtectedWorldFencingAndIsolation(t, OutboxLayoutV1) })
-	t.Run("v2-ordinary-layout", func(t *testing.T) { verifyProtectedWorldFencingAndIsolation(t, OutboxLayoutV2) })
+	t.Run("legacy-ordinary-layout", func(t *testing.T) { verifyProtectedWorldFencingAndIsolation(t, OutboxLayoutV1, true) })
+	t.Run("v2-ordinary-layout", func(t *testing.T) { verifyProtectedWorldFencingAndIsolation(t, OutboxLayoutV2, false) })
 }
 
-func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout) {
+func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout, leasedReader bool) {
 	t.Helper()
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires the owned AWS Emulator integration runner")
@@ -59,7 +60,12 @@ func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout) 
 	}
 	t.Cleanup(closeTransport)
 	authorityTable := localfixture.Table(t, ctx, client)
-	messagesTable := localfixture.Table(t, ctx, client)
+	var messagesTable string
+	if leasedReader {
+		messagesTable = localfixture.TableWithGenerationStream(t, ctx, client)
+	} else {
+		messagesTable = localfixture.Table(t, ctx, client)
+	}
 	tenant, _ := channel.ParseTenantID("send-tenant")
 	world, _ := channel.ParseWorldID("send-world")
 	room, _ := channel.ParseChannelID("send-room")
@@ -261,4 +267,105 @@ func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout) 
 	if len(readRow(retryMessagePK, messageSK)) != 0 || len(readRow(retryOutboxPK, outboxSK)) != 0 {
 		t.Fatal("retry under renewed authority left a second message or pending intent")
 	}
+	if leasedReader {
+		verifyOwnedLeasedWorldRoutes(t, ctx, client, repo, authorityTable, renewedRef, route)
+	}
+
+}
+
+func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dynamodb.Client, repo *Repository, authorityTable string, ref identity.SessionReference, first channel.WorldChannelKey) {
+	t.Helper()
+	a, err := NewRouteFencedProtectedWorldAppender(repo, authorityTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeRoute := func(name string) channel.WorldChannelKey {
+		t.Helper()
+		id, _ := channel.ParseChannelID(name)
+		route, err := channel.NewWorldChannelKey(first.Tenant(), first.World(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return route
+	}
+	second, unresolved := makeRoute("send-room-two"), makeRoute("send-room-unconfigured")
+	accept := func(route channel.WorldChannelKey, key string) message.ID {
+		t.Helper()
+		grant, err := NewProtectedWorldGrantOwner(authorityTable, route, WorldGrantSend, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := grant.Set(ctx, 0, true); err != nil {
+			t.Fatal(err)
+		}
+		fence, err := ref.WorldSendFence(ctx, route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := message.ParseID(key)
+		e, err := message.NewEnvelope(id, key, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if receipt, err := a.Append(ctx, fence, route, key, e); err != nil || receipt.Envelope.ID() != id {
+			t.Fatalf("could not accept owned route: %v", err)
+		}
+		return id
+	}
+	want := map[channel.WorldChannelKey]message.ID{first: accept(first, "shard-route-one"), second: accept(second, "shard-route-two")}
+	got := make(map[channel.WorldChannelKey]int, len(want))
+	publish := func(_ context.Context, route channel.WorldChannelKey, envelope message.Envelope) error {
+		if want[route] != envelope.ID() {
+			t.Fatal("leased reader dispatched across an unowned route")
+		}
+		got[route]++
+		return nil
+	}
+	config := map[channel.WorldChannelKey]worldruntime.ProtectedPublication{first: publish, second: publish}
+	streamClient, arn, shard, closeStream := openOwnedTableStream(t, ctx, repo.table)
+	defer closeStream()
+	leases, err := newProtectedShardLeases(client, authorityTable, repo.table, arn, 30*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := a.openLeasedWorldShard(ctx, streamClient, leases, shard, "first-shard-reader", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := a.openLeasedWorldShard(ctx, streamClient, leases, shard, "competing-reader", config); other != nil || !errors.Is(err, ErrNotClaimable) {
+		t.Fatalf("same physical shard accepted a competing reader: %v", err)
+	}
+	delete(config, second)
+	poll := func(condition func(string, error) bool) {
+		t.Helper()
+		until, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		for {
+			at, err := active.Poll(until)
+			if condition(at, err) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("leased stream poll failed: %v", err)
+			}
+			select {
+			case <-until.Done():
+				t.Fatal("owned shard was not observed within the test budget")
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+	poll(func(at string, err error) bool { return err == nil && at != "" && got[first] == 1 && got[second] == 1 })
+	accept(unresolved, "shard-route-unconfigured")
+	poll(func(at string, err error) bool {
+		if !errors.Is(err, ErrInvalidWorldWake) {
+			return false
+		}
+		cursor, readErr := leases.read(ctx, shard)
+		if at == "" || readErr != nil || cursor.sequence != at || got[first] != 1 || got[second] != 1 || got[unresolved] != 0 {
+			t.Fatalf("unresolved route failed to hold the exact durable prefix: %v", readErr)
+		}
+		return true
+	})
+	t.Log("One leased owned stream guarded two World routes and held an unresolved wake before checkpoint")
 }

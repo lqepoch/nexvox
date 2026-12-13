@@ -19,7 +19,7 @@ const protectedWorldCursorSchema = "nexvox-protected-world-shard-cursor-v1"
 // RestoreCheckpoint 让一个全新的已验证读取器显式启用持久检查点。
 // 它只读取配对的权威数据表，从不读取所消费的消息表。
 func (w *ProtectedWorldShard) RestoreCheckpoint(ctx context.Context) (string, error) {
-	if w == nil || w.appender == nil || w.appender.client == nil || ctx == nil || w.started || w.durable || w.after != "" || w.iterator != "" {
+	if w == nil || w.appender == nil || w.appender.client == nil || ctx == nil || w.started || w.durable || w.leased != nil || w.after != "" || w.iterator != "" {
 		return "", ErrInvalid
 	}
 	bounded, stop := context.WithTimeout(ctx, requestBudget)

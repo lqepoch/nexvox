@@ -42,6 +42,7 @@ type ProtectedWorldShard struct {
 	closed           bool
 	started, durable bool
 	checkpointFailed bool
+	leased           *leasedWorldShard
 	dispatch         func(context.Context, channel.WorldChannelKey, message.ID, string) error
 }
 
@@ -55,28 +56,35 @@ func (a *ProtectedWorldAppender) OpenProtectedWorldShard(ctx context.Context, cl
 		(after != "" && !validProtectedSequence(after)) || shardID == "" || len(shardID) > 256 || dispatch == nil {
 		return nil, ErrInvalid
 	}
+	if err := a.verifyOwnedWorldShard(ctx, client, streamARN, shardID); err != nil {
+		return nil, err
+	}
+	return &ProtectedWorldShard{appender: a, client: client, streamARN: streamARN, shardID: shardID,
+		route: route, owner: owner, after: after, dispatch: dispatch}, nil
+}
+
+func (a *ProtectedWorldAppender) verifyOwnedWorldShard(ctx context.Context, client protectedWorldStreamClient, streamARN, shardID string) error {
 	source, err := arn.Parse(streamARN)
 	if err != nil || source.Service != "dynamodb" || source.Region == "" || source.AccountID == "" {
-		return nil, ErrInvalid
+		return ErrInvalid
 	}
 	label, ok := strings.CutPrefix(source.Resource, "table/"+a.messages.table+"/stream/")
 	if !ok || label == "" || strings.Contains(label, "/") {
-		return nil, ErrInvalid
+		return ErrInvalid
 	}
 	bounded, stop := context.WithTimeout(ctx, requestBudget)
 	defer stop()
 	description, err := client.DescribeStream(bounded, &dynamodbstreams.DescribeStreamInput{StreamArn: &streamARN, Limit: aws.Int32(2)})
 	if err != nil || description == nil || bounded.Err() != nil {
-		return nil, ErrUnknown
+		return ErrUnknown
 	}
 	d := description.StreamDescription
 	if d == nil || aws.ToString(d.StreamArn) != streamARN || aws.ToString(d.TableName) != a.messages.table ||
 		d.StreamStatus != stream.StreamStatusEnabled || d.StreamViewType != stream.StreamViewTypeNewAndOldImages ||
 		d.LastEvaluatedShardId != nil || len(d.Shards) != 1 || aws.ToString(d.Shards[0].ShardId) != shardID {
-		return nil, ErrInvalidWorldWake
+		return ErrInvalidWorldWake
 	}
-	return &ProtectedWorldShard{appender: a, client: client, streamARN: streamARN, shardID: shardID,
-		route: route, owner: owner, after: after, dispatch: dispatch}, nil
+	return nil
 }
 
 // Poll processes at most one page from the exact shard, reopening at its last safe prefix on error.
@@ -97,6 +105,15 @@ func (w *ProtectedWorldShard) Poll(ctx context.Context) (string, error) {
 		return w.after, ErrProtectedShardClosed
 	}
 	w.started = true
+	if w.leased != nil {
+		if err := w.leased.refresh(ctx); err != nil {
+			w.iterator = ""
+			return w.after, err
+		}
+		bounded, cancel := context.WithDeadline(ctx, w.leased.deadline())
+		defer cancel()
+		ctx = bounded
+	}
 	read, stop := context.WithTimeout(ctx, requestBudget)
 	defer stop()
 	if w.iterator == "" {
@@ -129,9 +146,16 @@ func (w *ProtectedWorldShard) Poll(ctx context.Context) (string, error) {
 	}
 	stop()
 	prior := w.after
-	next, err := w.appender.ProcessProtectedWorldPage(ctx, w.route, w.owner, prior, page.Records, w.dispatch)
-	if w.durable && next != prior {
-		if persistErr := w.advanceCheckpoint(ctx, prior, next); persistErr != nil {
+	var next string
+	if w.leased == nil {
+		next, err = w.appender.ProcessProtectedWorldPage(ctx, w.route, w.owner, prior, page.Records, w.dispatch)
+	} else {
+		next, err = w.appender.processProtectedWorldPage(ctx, prior, page.Records, func(wake ProtectedWorldWake) error {
+			return w.leased.dispatch(ctx, w.appender, wake)
+		})
+	}
+	if (w.durable || w.leased != nil) && next != prior {
+		if persistErr := w.storeCheckpoint(ctx, prior, next); persistErr != nil {
 			w.iterator = ""
 			// Stop this reader; an uncertain write must be reread by a fresh owner.
 			// 停止此读取器；不确定的写入须由新的所有者复核。
