@@ -88,7 +88,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		start   time.Time
 		ack     time.Duration
 	}
-	publish := func(periodIndex int, body string) (string, offered) {
+	publish := func(periodIndex int, body string, window worldWSSOfferWindow) (string, offered) {
 		t.Helper()
 		item := offered{ordinal: periodIndex, body: body, start: time.Now()}
 		request, err := json.Marshal(struct {
@@ -96,6 +96,12 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		}{body})
 		if err != nil || ctx.Err() != nil {
 			t.Fatal("calibration publication not started")
+		}
+		if !window.scheduled.IsZero() {
+			item.start = time.Now()
+			if !window.allows(item.start) {
+				t.Fatalf("WSS offer %d outside its bounded slot (not sent or retried)", periodIndex)
+			}
 		}
 		if secure != nil {
 			id := secure.publish(t, ctx, token, request)
@@ -110,7 +116,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		return receipt.ID, item
 	}
 	const warmup, terminal = worldCalibrationWarmup, worldCalibrationTerminal
-	warmupID, warm := publish(-1, warmup)
+	warmupID, warm := publish(-1, warmup, worldWSSOfferWindow{})
 	for _, inbox := range inboxes {
 		got := awaitSDKResult(t, ctx, inbox, "all-peer warmup")
 		if got.id != warmupID || got.body != warmup {
@@ -125,8 +131,20 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 	timed := make(map[string]offered, events)
 	acks := make([]time.Duration, 0, events)
 	epoch := time.Now()
+	if secure != nil {
+		epoch = epoch.Add(worldWSSOfferLateness)
+	}
 	for i := range events {
 		scheduled := epoch.Add(time.Duration(i) * period)
+		var window worldWSSOfferWindow
+		if secure != nil {
+			window = worldWSSOfferWindow{scheduled: scheduled}
+			// A previous ACK must not turn a missed slot into an immediate send.
+			// 上一个确认不能将错过的时隙变成一次立即发送。
+			if !window.canWait(time.Now()) {
+				t.Fatalf("WSS offer %d missed its scheduled slot (not sent or retried)", i)
+			}
+		}
 		timer := time.NewTimer(time.Until(scheduled))
 		select {
 		case <-ctx.Done():
@@ -134,7 +152,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 			t.Fatal("calibration elapsed before scheduled publication")
 		case <-timer.C:
 		}
-		id, item := publish(i, worldCalibrationBody(i))
+		id, item := publish(i, worldCalibrationBody(i), window)
 		if _, duplicate := timed[id]; duplicate || id == warmupID {
 			t.Fatal("publication identifier reused")
 		}
@@ -142,7 +160,7 @@ func TestActualNexVoxWorldDirectCalibration(t *testing.T) {
 		acks = append(acks, item.ack)
 	}
 
-	barrierID, _ := publish(events, terminal)
+	barrierID, _ := publish(events, terminal, worldWSSOfferWindow{})
 	if _, duplicate := timed[barrierID]; duplicate || barrierID == warmupID {
 		t.Fatal("terminal publication identifier reused")
 	}
@@ -195,7 +213,37 @@ const (
 	worldCalibrationEvents   = 8
 	worldCalibrationWarmup   = "formal calibration warmup"
 	worldCalibrationTerminal = "formal calibration terminal"
+	worldWSSOfferLateness    = 50 * time.Millisecond
 )
+
+// worldWSSOfferWindow bounds scheduler jitter without catching up missed slots.
+// worldWSSOfferWindow 限制调度抖动，不补发已错过的时隙。
+type worldWSSOfferWindow struct {
+	scheduled time.Time
+}
+
+func (w worldWSSOfferWindow) canWait(now time.Time) bool {
+	return w.scheduled.IsZero() || now.Before(w.scheduled)
+}
+
+func (w worldWSSOfferWindow) allows(now time.Time) bool {
+	return w.scheduled.IsZero() || !now.Before(w.scheduled) && now.Before(w.scheduled.Add(worldWSSOfferLateness))
+}
+
+func TestFormalWSSOfferWindowNeverCatchesUp(t *testing.T) {
+	slot := time.Unix(1, 0)
+	w := worldWSSOfferWindow{scheduled: slot}
+	if !w.canWait(slot.Add(-time.Nanosecond)) || w.canWait(slot) || w.canWait(slot.Add(time.Nanosecond)) {
+		t.Fatal("a previous ACK at or after this slot cannot produce a catch-up send")
+	}
+	if w.allows(slot.Add(-time.Nanosecond)) || !w.allows(slot) ||
+		!w.allows(slot.Add(worldWSSOfferLateness-time.Nanosecond)) || w.allows(slot.Add(worldWSSOfferLateness)) {
+		t.Fatal("actual WSS submission must be within the bounded slot")
+	}
+	if !(worldWSSOfferWindow{}).allows(slot) || !(worldWSSOfferWindow{}).canWait(slot) {
+		t.Fatal("plain WS and barrier publications must not acquire a WSS schedule")
+	}
+}
 
 type worldCalibrationFrame struct {
 	id, body string
