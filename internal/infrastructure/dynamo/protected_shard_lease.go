@@ -28,6 +28,7 @@ type protectedShardLeaseClient interface {
 type protectedShardLeases struct {
 	client       protectedShardLeaseClient
 	controlTable string
+	sourceTable  string
 	streamARN    string
 	clockSkew    time.Duration
 }
@@ -39,6 +40,7 @@ type protectedShardLease struct {
 	epoch    uint64
 	until    int64
 	sequence string
+	owned    bool
 }
 
 func newProtectedShardLeases(client protectedShardLeaseClient, controlTable, sourceTable, streamARN string, clockSkew time.Duration) (*protectedShardLeases, error) {
@@ -48,7 +50,7 @@ func newProtectedShardLeases(client protectedShardLeaseClient, controlTable, sou
 		!validTable(sourceTable) || !validTable(controlTable) || sourceTable == controlTable || client == nil || clockSkew < 0 || clockSkew >= requestBudget {
 		return nil, ErrInvalid
 	}
-	return &protectedShardLeases{client: client, controlTable: controlTable, streamARN: streamARN, clockSkew: clockSkew}, nil
+	return &protectedShardLeases{client: client, controlTable: controlTable, sourceTable: sourceTable, streamARN: streamARN, clockSkew: clockSkew}, nil
 }
 
 func (r *protectedShardLeases) acquire(ctx context.Context, shard, owner string, term time.Duration) (protectedShardLease, error) {
@@ -65,7 +67,7 @@ func (r *protectedShardLeases) acquire(ctx context.Context, shard, owner string,
 	if prior.epoch == math.MaxUint64 || (prior.epoch != 0 && now.Add(-r.clockSkew).UnixNano() < prior.until) {
 		return protectedShardLease{}, ErrNotClaimable
 	}
-	next := protectedShardLease{issuer: r, shard: shard, owner: owner, epoch: prior.epoch + 1, until: now.Add(term).UnixNano(), sequence: prior.sequence}
+	next := protectedShardLease{issuer: r, shard: shard, owner: owner, epoch: prior.epoch + 1, until: now.Add(term).UnixNano(), sequence: prior.sequence, owned: true}
 	return r.replace(ctx, prior, next)
 }
 
@@ -95,7 +97,7 @@ func (r *protectedShardLeases) validTerm(term time.Duration) bool {
 }
 
 func (r *protectedShardLeases) mutate(ctx context.Context, prior, next protectedShardLease) (protectedShardLease, error) {
-	if r == nil || ctx == nil || prior.issuer != r || prior.epoch == 0 {
+	if r == nil || ctx == nil || prior.issuer != r || !prior.owned || prior.epoch == 0 {
 		return protectedShardLease{}, ErrInvalid
 	}
 	// DynamoDB evaluates an exact row condition, not a provider clock. Stop

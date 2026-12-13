@@ -831,6 +831,23 @@ func exerciseOwnedProtectedRESTSend(t *testing.T, hostOwnsStream bool) {
 	if item, err := appender.Pending(ctx, route, newID); err != nil || item.Envelope.ID() != newID || item.Revision != 3 {
 		t.Fatal("the new authorized grant could not independently read its exact accepted intent", err)
 	}
+	if !hostOwnsStream {
+		makeIntent := func(key string) message.ID {
+			t.Helper()
+			var receipt struct {
+				ID string `json:"messageId"`
+			}
+			if err := json.Unmarshal(post(path, issued.Token, key, payload, http.StatusAccepted), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			id, err := message.ParseID(receipt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		verifyProtectedShardPublishHandoff(t, ctx, client, authorityTable, messageTable, appender, route, makeIntent("shard-old-claim"), makeIntent("shard-new-claim"))
+	}
 	type outcome struct {
 		c   *ProtectedWorldClaim
 		err error

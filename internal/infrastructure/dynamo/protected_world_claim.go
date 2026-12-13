@@ -28,6 +28,7 @@ type protectedClaimState struct {
 	deadline time.Time
 	owner    string
 	nonce    string
+	shard    *protectedShardPermit
 	taken    atomic.Bool
 }
 
@@ -36,7 +37,7 @@ type protectedClaimState struct {
 // No automatic retry or acknowledgement is provided.
 // 不提供自动重试或确认。
 func (a *ProtectedWorldAppender) ClaimOnce(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string) (*ProtectedWorldClaim, error) {
-	return a.claim(ctx, route, id, owner, "pending")
+	return a.claim(ctx, route, id, owner, "pending", nil)
 }
 
 // RecoverExpiredClaim replaces only an expired reservation that has not acquired a publishing marker.
@@ -44,15 +45,24 @@ func (a *ProtectedWorldAppender) ClaimOnce(ctx context.Context, route channel.Wo
 // A declined or uncertain broker attempt is not automatically recoverable.
 // 已拒绝或结果不明的中间件尝试均不可自动恢复。
 func (a *ProtectedWorldAppender) RecoverExpiredClaim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string) (*ProtectedWorldClaim, error) {
-	return a.claim(ctx, route, id, owner, "claimed")
+	return a.claim(ctx, route, id, owner, "claimed", nil)
 }
 
-func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner, phase string) (*ProtectedWorldClaim, error) {
+func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner, phase string, shard *protectedShardPermit) (*ProtectedWorldClaim, error) {
 	if a == nil || ctx == nil || !validID(owner) {
 		return nil, ErrInvalid
 	}
 	ctx, stop := context.WithTimeout(ctx, requestBudget)
 	defer stop()
+	if shard != nil {
+		var release context.CancelFunc
+		var err error
+		ctx, release, err = shard.bound(ctx, a, owner)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	deadline, _ := ctx.Deadline()
 	intent, prior, err := a.readIntent(ctx, route, id, phase)
 	if err != nil {
@@ -104,7 +114,7 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 	key := func(pk, sk string) map[string]types.AttributeValue {
 		return map[string]types.AttributeValue{"pk": str(pk), "sk": str(sk)}
 	}
-	out, err := a.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+	items := []types.TransactWriteItem{
 		grant.condition(a.authority),
 		protectedClaimSenderCheck(a.authority, intent, deadline),
 		{ConditionCheck: &types.ConditionCheck{
@@ -117,7 +127,11 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 			ConditionExpression:      aws.String(exact + " AND " + condition),
 			ExpressionAttributeNames: outboxNames, ExpressionAttributeValues: outboxValues,
 		}},
-	}}, singleAttempt)
+	}
+	if shard != nil {
+		items = append(items, shard.condition())
+	}
+	out, err := a.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items}, singleAttempt)
 	if ctx.Err() != nil || !time.Now().Before(deadline) {
 		return nil, ErrUnknown
 	}
@@ -135,7 +149,7 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 	if out == nil {
 		return nil, ErrUnknown
 	}
-	return &ProtectedWorldClaim{state: &protectedClaimState{appender: a, intent: intent, deadline: deadline, owner: owner, nonce: nonce}}, nil
+	return &ProtectedWorldClaim{state: &protectedClaimState{appender: a, intent: intent, deadline: deadline, owner: owner, nonce: nonce, shard: shard}}, nil
 }
 
 func protectedClaimSenderCheck(authority string, intent ProtectedWorldIntent, deadline time.Time) types.TransactWriteItem {
@@ -170,9 +184,11 @@ func (a *ProtectedWorldAppender) PublishClaim(ctx context.Context, claim *Protec
 	i := s.intent
 	grant := protectedWorldSendGrant{route: i.Route, revision: i.Revision}
 	mark := a.claimStateChange(s, "claimed", "publishing")
-	begun, err := a.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
-		grant.condition(a.authority), protectedClaimSenderCheck(a.authority, i, s.deadline), mark,
-	}}, singleAttempt)
+	items := []types.TransactWriteItem{grant.condition(a.authority), protectedClaimSenderCheck(a.authority, i, s.deadline), mark}
+	if s.shard != nil {
+		items = append(items, s.shard.condition())
+	}
+	begun, err := a.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items}, singleAttempt)
 	if err != nil || begun == nil || ctx.Err() != nil || !time.Now().Before(s.deadline) {
 		return ErrUnknown
 	}
