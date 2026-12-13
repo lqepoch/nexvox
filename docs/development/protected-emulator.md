@@ -108,6 +108,17 @@ window rather than a complete catalog, and sending is ephemeral with no automati
 retry. This profile does not qualify production AWS, multiple worlds, or engine
 clients.
 
+To add roster status to this same owned profile, set
+`timed_events.member_status_enabled` to `true` (default `false`). Players
+can POST up to eight unique roster account selectors to
+`/v1/chat/events/{eventId}/member-statuses` using their protected player
+session. The response omits unauthorized accounts and separates an observed
+chat socket from recent confirmed event chat. Missing node coverage yields
+`unknown`, not offline. This also starts a bounded ephemeral activity writer
+using the existing TLS Valkey namespace; it does not use a second roster or
+store chat contents. Roll back by disabling the option, without disabling
+event channels or World.
+
 ### Receiver-only World gateway
 
 For an owned second gateway on the same authority and TLS Valkey namespace, set

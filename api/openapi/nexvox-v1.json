@@ -1065,6 +1065,70 @@
           }
         ]
       }
+    },
+    "/v1/chat/events/{eventId}/member-statuses": {
+      "post": {
+        "operationId": "ObserveTimedEventRosterStatus",
+        "summary": "Observe an authorized event roster subset / 观测获准活动名册子集",
+        "description": "Only current authorized roster accounts are returned. Connection means observed chat transport, not game login. Recent activity means a confirmed event chat observed in the shared store, not a heartbeat. Unknown is not offline; omitted rows say nothing about the target. / 仅返回当前获准的名册账户。连接状态只表示观测到的聊天连接，不代表游戏登录。近期活动表示在共享存储中已观测到的获确认活动聊天，不包括心跳。未知不等于离线；省略的记录不说明目标状态。",
+        "security": [
+          {
+            "ProtectedPlayerSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "eventId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventRosterStatusQuery"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Observed members visible to the requesting player. / 调用玩家有权查看的已观测成员。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventRosterStatusView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1738,6 +1802,76 @@
           "retry": {
             "type": "string",
             "const": "no_retry"
+          }
+        }
+      },
+      "EventRosterStatusQuery": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        }
+      },
+      "EventRosterMemberStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "account",
+          "connection",
+          "activity"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "connection": {
+            "type": "string",
+            "enum": [
+              "connected",
+              "not_observed",
+              "unknown"
+            ]
+          },
+          "activity": {
+            "type": "string",
+            "enum": [
+              "recent",
+              "not_observed",
+              "unknown"
+            ]
+          }
+        }
+      },
+      "EventRosterStatusView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "members"
+        ],
+        "properties": {
+          "members": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/EventRosterMemberStatus"
+            }
           }
         }
       }

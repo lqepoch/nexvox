@@ -123,6 +123,31 @@ func decodeProtectedGroupDefinition(route channel.RoutingKey, key map[string]typ
 	return channel.NewTimedEventDefinition(route, revision, state, start, end)
 }
 
+type protectedGroupMember struct {
+	revision, definition uint64
+	generation, binding  uint64
+	present, subscribe   bool
+}
+
+func decodeProtectedGroupMember(route channel.RoutingKey, actor identity.ProtectedActor, key, row map[string]types.AttributeValue) (protectedGroupMember, bool) {
+	present, presentOK := groupFlag(row, "present")
+	subscribe, subscribeOK := groupFlag(row, "subscribe")
+	member := protectedGroupMember{
+		revision: protectedReadUint(row["revision"]), definition: protectedReadUint(row["definition_revision"]),
+		generation: protectedReadUint(row["generation"]), binding: protectedReadUint(row["binding_revision"]),
+		present: present, subscribe: subscribe,
+	}
+	ok := len(row) == 15 && protectedExactKey(row, key) && getString(row, "schema") == protectedGroupMemberSchema &&
+		exactGroupScope(row, route) && getString(row, "account") == actor.Account.String() &&
+		getString(row, "character") == actor.Character.String() && presentOK && subscribeOK &&
+		member.generation != 0 && member.binding != 0 && member.revision != 0 && member.definition != 0
+	return member, ok
+}
+
+func (m protectedGroupMember) current(actor identity.ProtectedActor, definition uint64) bool {
+	return m.present && m.definition == definition && m.generation == uint64(actor.Generation) && m.binding == actor.Revision
+}
+
 // Authorize permits only fresh group subscription; it gives no delivery or publication permission.
 // Authorize 只允许新的群组订阅，不提供投递或发布权限。
 func (g *ProtectedGroupSubscription) Authorize(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) error {
@@ -204,20 +229,15 @@ func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity
 	}
 	revision := defined.Revision()
 
-	present, presentOK := groupFlag(member, "present")
-	subscribe, subscribeOK := groupFlag(member, "subscribe")
-	defRevision := protectedReadUint(member["definition_revision"])
-	memberRevision := protectedReadUint(member["revision"])
-	if len(member) != 15 || !protectedExactKey(member, keys[2]) || getString(member, "schema") != protectedGroupMemberSchema ||
-		!exactGroupScope(member, route) || getString(member, "account") != actor.Account.String() || getString(member, "character") != actor.Character.String() ||
-		memberRevision == 0 || defRevision == 0 || !presentOK || !subscribeOK ||
-		protectedReadUint(member["generation"]) == 0 || protectedReadUint(member["binding_revision"]) == 0 {
+	current, exact := decodeProtectedGroupMember(route, actor, keys[2], member)
+	if !exact {
 		return zero, identity.ErrUnavailable
 	}
-	if !defined.ActiveAt(now) || !present || !send && !subscribe || defRevision != revision ||
-		protectedReadUint(member["generation"]) != uint64(actor.Generation) || protectedReadUint(member["binding_revision"]) != actor.Revision {
+	if !defined.ActiveAt(now) || !current.current(actor, revision) || !send && !current.subscribe {
 		return zero, identity.ErrUnauthenticated
 	}
+	memberRevision := current.revision
+
 	if send {
 		grant := out.Responses[3].Item
 		allowed, typed := groupFlag(grant, "allowed")

@@ -17,13 +17,15 @@ import (
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
 type timedEventsConfig struct {
-	AppClient string `json:"app_client_id"`
-	Scope     string `json:"scope"`
-	Writer    string `json:"writer_id"`
-	Epoch     string `json:"writer_epoch"`
+	AppClient    string `json:"app_client_id"`
+	Scope        string `json:"scope"`
+	Writer       string `json:"writer_id"`
+	Epoch        string `json:"writer_epoch"`
+	MemberStatus bool   `json:"member_status_enabled"`
 }
 
 func (e timedEventsConfig) complete() bool {
@@ -33,7 +35,7 @@ func (e timedEventsConfig) complete() bool {
 }
 
 func (c config) timedEvents(ctx context.Context, client *dynamodb.Client, issuer string,
-	tenant channel.TenantID, world channel.WorldID, keys identity.LocalCognitoKeys,
+	tenant channel.TenantID, world channel.WorldID, keys identity.LocalCognitoKeys, broker *valkey.ProtectedLoopback,
 ) (*protectedruntime.TimedEventsConfig, func(), error) {
 	if c.Events == nil {
 		return nil, func() {}, nil
@@ -58,20 +60,30 @@ func (c config) timedEvents(ctx context.Context, client *dynamodb.Client, issuer
 		return nil, nil, errConfig
 	}
 
+	var activity *valkey.EventActivity
+	if e.MemberStatus {
+		activity, err = broker.NewEventActivity(ctx, scope)
+		if err != nil {
+			return nil, nil, errRuntime
+		}
+	}
+
 	auth, err := identity.StartCognitoWorkloadLocal(ctx, identity.CognitoWorkloadConfig{
 		Cognito:        cognito.Config{Issuer: issuer, ClientID: e.AppClient, RequiredScopes: []string{e.Scope}, MaxKeyAge: 2 * time.Minute},
 		PlayerClientID: c.ClientID, Service: writer, Scope: scope, RefreshEvery: 30 * time.Second,
 		RefreshTimeout: 2 * time.Second, VerifyTimeout: time.Second,
 	}, keys)
 	if err != nil {
+		activity.Close()
 		return nil, nil, errRuntime
 	}
 	release := func() {
+		activity.Close()
 		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		_ = auth.Close(drain)
 	}
-	return &protectedruntime.TimedEventsConfig{
+	mounted := &protectedruntime.TimedEventsConfig{
 		Scope: scope, Auth: auth, Lease: 650 * time.Millisecond, Timeout: 2 * time.Second, Observe: observe.Observe, ObserveSend: observe.ObserveSend,
 		Operations: httpapi.TimedEventControlOperations{
 			Create: func(call context.Context, proof identity.WorkloadEvidence, input httpapi.TimedEventControlInput) (httpapi.TimedEventControlView, error) {
@@ -109,7 +121,11 @@ func (c config) timedEvents(ctx context.Context, client *dynamodb.Client, issuer
 				return eventPlayerView(discovery.Get(call, ref, route))
 			},
 		},
-	}, release, nil
+	}
+	if activity != nil {
+		mounted.StatusRoster, mounted.Activity = observe.StatusRoster, activity
+	}
+	return mounted, release, nil
 }
 
 func eventControlView(view dynamo.TimedEventView, err error) (httpapi.TimedEventControlView, error) {

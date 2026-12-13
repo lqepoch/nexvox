@@ -74,7 +74,7 @@ func TestOperationBoundary(t *testing.T) {
 	verifyRefs(t, doc, doc)
 	paths := at(t, doc, "paths")
 	p := at(t, paths, route)
-	if len(paths) != 15 || len(p) != 3 {
+	if len(paths) != 16 || len(p) != 3 {
 		t.Fatal("unexpected path or operation")
 	}
 	if !reflect.DeepEqual(doc["security"], []any{object{"BearerAuth": []any{}}}) ||
@@ -289,5 +289,22 @@ func TestTimedEventsKeepMachineAndPlayerContractsSeparate(t *testing.T) {
 	failure := at(t, doc, "components", "schemas", "TimedEventUnconfirmedPublication", "properties")
 	if at(t, failure, "retry")["const"] != "no_retry" {
 		t.Fatal("unconfirmed event publication must not advertise replay")
+	}
+}
+
+func TestEventRosterStatusExposesOnlyBoundedPlayerObservations(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	op := at(t, doc, "paths", "/v1/chat/events/{eventId}/member-statuses", "post")
+	if !reflect.DeepEqual(op["security"], []any{object{"ProtectedPlayerSession": []any{}}}) {
+		t.Fatal("roster status must accept only a protected player session")
+	}
+	query := at(t, doc, "components", "schemas", "EventRosterStatusQuery", "properties", "accounts")
+	if query["maxItems"] != float64(8) || query["uniqueItems"] != true {
+		t.Fatal("roster selector must be unique and bounded")
+	}
+	status := at(t, doc, "components", "schemas", "EventRosterMemberStatus", "properties")
+	if !reflect.DeepEqual(at(t, status, "connection")["enum"], []any{"connected", "not_observed", "unknown"}) ||
+		!reflect.DeepEqual(at(t, status, "activity")["enum"], []any{"recent", "not_observed", "unknown"}) {
+		t.Fatal("observation states must not interpret missing coverage as offline")
 	}
 }
