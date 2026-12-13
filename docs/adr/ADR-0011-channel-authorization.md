@@ -134,3 +134,16 @@ each original socket rejects the next broker frame at native dequeue
 and can still subscribe to World. Only the post-observation, owned
 two-node case is verified. This is not managed or distributed
 commit-time revocation.
+
+Placement is a separate programmatic owner, bound to a provisioned writer
+epoch and a current independent game-roster entitlement. One conditional
+transaction checks the active definition, actor binding and roster version,
+sets the exact member, and advances an account/route entitlement watermark.
+Replaying the same or an older roster cannot restore a removed member. Only
+a separately authorized newer game roster can do so. This is not a timed
+game credential, a public write endpoint, or a moderation override.
+
+Definition rollover invalidates admission under the old definition. An exact
+member compare-and-swap may move a row forward to a current definition only
+with a newer independent roster revision. Neither the membership revision
+nor the applied roster watermark resets at rollover.

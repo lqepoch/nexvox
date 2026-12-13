@@ -138,3 +138,12 @@ func TestParseWorldRoutingKeyExactComponents(t *testing.T) {
 		}
 	}
 }
+
+func TestChannelKindAuthorityIDsRemainStable(t *testing.T) {
+	expected := [...]ChannelKind{KindWorld, KindTrade, KindAlliance, KindGuild, KindParty, KindRaid, KindMap, KindProximity, KindSystem}
+	for i, kind := range expected {
+		if kind != ChannelKind(i+1) || !kind.Valid() {
+			t.Fatal("typed channel authority ID was renumbered")
+		}
+	}
+}

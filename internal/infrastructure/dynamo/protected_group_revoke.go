@@ -62,22 +62,14 @@ func (g *GroupRemovalOwner) Revoke(ctx context.Context, member identity.Protecte
 	if ctx.Err() != nil || !time.Now().Before(deadline) {
 		return 0, identity.ErrUnavailable
 	}
-	fields := func() map[string]string {
-		return map[string]string{"#s": "schema", "#t": "tenant", "#w": "world", "#k": "kind", "#c": "channel"}
-	}
-	values := func(schema string) map[string]types.AttributeValue {
-		return map[string]types.AttributeValue{":s": str(schema), ":t": str(g.route.Scope().Tenant().String()),
-			":w": str(g.route.Scope().World().String()), ":k": protectedUint(uint64(g.route.Kind())), ":c": str(g.route.ID().String())}
-	}
-	const exact = "#s=:s AND #t=:t AND #w=:w AND #k=:k AND #c=:c"
 	yes, no := &types.AttributeValueMemberBOOL{Value: true}, &types.AttributeValueMemberBOOL{}
-	writerFields, writerValues := fields(), values(protectedGroupWriterSchema)
+	writerFields, writerValues := groupRouteNames(), groupRouteValues(g.route, protectedGroupWriterSchema)
 	writerFields["#owner"], writerFields["#epoch"], writerFields["#enabled"] = "owner", "epoch", "enabled"
 	writerValues[":owner"], writerValues[":epoch"], writerValues[":yes"] = str(g.writer.String()), protectedUint(g.epoch), yes
-	defFields, defValues := fields(), values(protectedGroupDefinitionSchema)
+	defFields, defValues := groupRouteNames(), groupRouteValues(g.route, protectedGroupDefinitionSchema)
 	defFields["#revision"], defFields["#active"] = "revision", "active"
 	defValues[":definition"], defValues[":yes"] = protectedUint(definition), yes
-	memberFields, memberValues := fields(), values(protectedGroupMemberSchema)
+	memberFields, memberValues := groupRouteNames(), groupRouteValues(g.route, protectedGroupMemberSchema)
 	memberFields["#account"], memberFields["#actor"] = "account", "character"
 	memberFields["#gen"], memberFields["#binding"], memberFields["#definition"] = "generation", "binding_revision", "definition_revision"
 	memberFields["#revision"], memberFields["#present"], memberFields["#subscribe"] = "revision", "present", "subscribe"
@@ -86,26 +78,44 @@ func (g *GroupRemovalOwner) Revoke(ctx context.Context, member identity.Protecte
 	memberValues[":old"], memberValues[":next"], memberValues[":yes"], memberValues[":no"] = protectedUint(revision), protectedUint(revision+1), yes, no
 	out, err := g.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
 		{ConditionCheck: &types.ConditionCheck{TableName: &g.table, Key: protectedGroupWriterKey(g.route, g.writer),
-			ConditionExpression: aws.String(exact + " AND #owner=:owner AND #epoch=:epoch AND #enabled=:yes"), ExpressionAttributeNames: writerFields, ExpressionAttributeValues: writerValues}},
+			ConditionExpression: aws.String(groupRouteExact + " AND #owner=:owner AND #epoch=:epoch AND #enabled=:yes"), ExpressionAttributeNames: writerFields, ExpressionAttributeValues: writerValues}},
 		{ConditionCheck: &types.ConditionCheck{TableName: &g.table, Key: protectedGroupDefinitionKey(g.route),
-			ConditionExpression: aws.String(exact + " AND #active=:yes AND #revision=:definition"), ExpressionAttributeNames: defFields, ExpressionAttributeValues: defValues}},
+			ConditionExpression: aws.String(groupRouteExact + " AND #active=:yes AND #revision=:definition"), ExpressionAttributeNames: defFields, ExpressionAttributeValues: defValues}},
 		{Update: &types.Update{TableName: &g.table, Key: protectedGroupMemberKey(g.route, member.Account),
-			ConditionExpression: aws.String(exact + " AND #account=:account AND #actor=:actor AND #gen=:gen AND #binding=:binding AND #definition=:definition AND #revision=:old AND #present=:yes"),
+			ConditionExpression: aws.String(groupRouteExact + " AND #account=:account AND #actor=:actor AND #gen=:gen AND #binding=:binding AND #definition=:definition AND #revision=:old AND #present=:yes"),
 			UpdateExpression:    aws.String("SET #revision=:next, #present=:no, #subscribe=:no"), ExpressionAttributeNames: memberFields, ExpressionAttributeValues: memberValues}},
 	}}, singleAttempt)
 	if ctx.Err() != nil || !time.Now().Before(deadline) {
 		return 0, identity.ErrUnavailable
 	}
+	if err := groupMutationResult(out, err); err != nil {
+		return 0, err
+	}
+	return revision + 1, nil
+}
+
+const groupRouteExact = "#s=:s AND #t=:t AND #w=:w AND #k=:k AND #c=:c"
+
+func groupRouteNames() map[string]string {
+	return map[string]string{"#s": "schema", "#t": "tenant", "#w": "world", "#k": "kind", "#c": "channel"}
+}
+
+func groupRouteValues(route channel.RoutingKey, schema string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{":s": str(schema), ":t": str(route.Scope().Tenant().String()),
+		":w": str(route.Scope().World().String()), ":k": protectedUint(uint64(route.Kind())), ":c": str(route.ID().String())}
+}
+
+func groupMutationResult(out *dynamodb.TransactWriteItemsOutput, err error) error {
 	var canceled *types.TransactionCanceledException
 	if errors.As(err, &canceled) {
 		for _, reason := range canceled.CancellationReasons {
 			if aws.ToString(reason.Code) == "ConditionalCheckFailed" {
-				return 0, identity.ErrUnauthenticated
+				return identity.ErrUnauthenticated
 			}
 		}
 	}
-	if err != nil || out == nil {
-		return 0, identity.ErrUnavailable
+	if out == nil || err != nil {
+		return identity.ErrUnavailable
 	}
-	return revision + 1, nil
+	return nil
 }
