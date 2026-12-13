@@ -44,16 +44,24 @@ func (f idleAccountFixtures) Authenticate(ctx context.Context, token string) (id
 	return f.second.Authenticate(ctx, token)
 }
 
+type leaseHoldReadKey struct{}
+
 type scopedLeaseReadOutage struct {
 	SessionAuthorityClient
 	partition string
 	offline   atomic.Bool
 	failures  atomic.Int32
+	entered   chan struct{}
 }
 
 func (o *scopedLeaseReadOutage) GetItem(ctx context.Context, input *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	if o.offline.Load() && protectedText(input.Key["pk"]) == o.partition {
 		o.failures.Add(1)
+		if ctx.Value(leaseHoldReadKey{}) != nil {
+			close(o.entered)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		return nil, errors.New("owned generation read unavailable")
 	}
 	return o.SessionAuthorityClient.GetItem(ctx, input, opts...)
@@ -122,9 +130,10 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream, withOutage bool) {
 	remoteClient := SessionAuthorityClient(client)
 	var outage *scopedLeaseReadOutage
 	if withOutage {
-		outage = &scopedLeaseReadOutage{SessionAuthorityClient: client, partition: protectedText(protectedBindingKey(tenant, account)["pk"])}
+		outage = &scopedLeaseReadOutage{SessionAuthorityClient: client, partition: protectedText(protectedBindingKey(tenant, account)["pk"]), entered: make(chan struct{})}
 		remoteClient = outage
 		revocationConfig.Registry.FreshnessLease = 800 * time.Millisecond
+		revocationConfig.Registry.Timeout = 3 * time.Second
 	}
 	remoteRevocations, err := NewLocalProtectedRevocationOwner(table, remoteClient, actor, revocationConfig)
 	if err != nil {
@@ -296,8 +305,24 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream, withOutage bool) {
 			}
 		}
 	}
+	var pendingRead chan struct{}
+	var releaseRead context.CancelFunc
 	if outage != nil {
 		outage.offline.Store(true)
+		pendingRead = make(chan struct{})
+		holdCtx, release := context.WithTimeout(context.WithValue(ctx, leaseHoldReadKey{}, struct{}{}), 2500*time.Millisecond)
+		releaseRead = release
+		defer func() { release(); <-pendingRead }()
+		principal, _ := sessionregistry.NewPrincipal(tenant, account.String())
+		go func() {
+			defer close(pendingRead)
+			_, _ = remoteRevocations.Registry().Reconcile(holdCtx, principal)
+		}()
+		select {
+		case <-outage.entered:
+		case <-holdCtx.Done():
+			t.Fatal("scoped authority read did not enter the test boundary")
+		}
 	} else {
 		// Leave the subscribed socket idle: no new command can trigger revalidation.
 		// 保持已订阅连接空闲：不发送任何会触发重新校验的新命令。
@@ -334,6 +359,13 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream, withOutage bool) {
 	awaitOccupancy(remoteRevocations.Registry(), 1)
 	unaffectedConnections := []*websocket.Conn{localPeer, peer}
 	if outage != nil {
+		select {
+		case <-pendingRead:
+			t.Fatal("physical close did not finish while the fixture read was still pending")
+		default:
+		}
+		releaseRead()
+		<-pendingRead
 		if outage.failures.Load() == 0 {
 			t.Fatal("idle socket closure was not exercised during the scoped read outage")
 		}
@@ -360,7 +392,7 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream, withOutage bool) {
 	awaitOccupancy(revocations.Registry(), 0)
 	awaitOccupancy(remoteRevocations.Registry(), 0)
 	if withOutage {
-		t.Log("An idle target socket lost its freshness lease during a scoped DynamoDB reader outage; the healthy node and peer remained connected, and fresh admission recovered")
+		t.Log("An idle target socket closed while a scoped DynamoDB read was still pending; the healthy node and peer remained connected, and fresh admission recovered")
 	} else if withStream {
 		t.Log("DynamoDB stream and confirmed generation closed both idle target sockets while preserving both same-tenant peer sockets")
 	} else {

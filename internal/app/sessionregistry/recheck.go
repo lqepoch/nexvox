@@ -1,6 +1,9 @@
 package sessionregistry
 
-import "context"
+import (
+	"container/list"
+	"context"
+)
 
 // MaxRecheckBatch bounds the number of principals one periodic pass may attempt.
 // MaxRecheckBatch 限定一次定期复核最多尝试的主体数。
@@ -19,24 +22,40 @@ type RecheckResult struct {
 // An unavailable principal is retried on a later rotation without blocking the rest of this pass.
 // 权威来源暂不可用的主体在后续轮转中重试，不阻塞本轮其余主体。
 func (r *Registry) RecheckNext(ctx context.Context, limit int) (RecheckResult, error) {
+	if r == nil || r.authority == nil {
+		return RecheckResult{}, ErrInvalid
+	}
+	return r.rotate(ctx, limit, &r.rotation, &r.sweeping, r.Reconcile)
+}
+
+// ExpireNext requests local lease closure without consulting generation authority.
+// ExpireNext 无须查询代次权威即可请求关闭本地租约过期连接。
+func (r *Registry) ExpireNext(ctx context.Context, limit int) (RecheckResult, error) {
+	if r == nil || r.cfg.FreshnessLease == 0 {
+		return RecheckResult{}, ErrInvalid
+	}
+	return r.rotate(ctx, limit, &r.expiration, &r.expiring, r.recheckExpired)
+}
+
+func (r *Registry) rotate(ctx context.Context, limit int, rotation *list.List, running *bool, step func(context.Context, Principal) (Reconciliation, error)) (RecheckResult, error) {
 	var result RecheckResult
-	if r == nil || r.authority == nil || ctx == nil || limit < 1 || limit > MaxRecheckBatch {
+	if ctx == nil || limit < 1 || limit > MaxRecheckBatch {
 		return result, ErrInvalid
 	}
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
 	r.mu.Lock()
-	if r.sweeping {
+	if *running {
 		r.mu.Unlock()
 		return result, ErrUnavailable
 	}
-	r.sweeping = true
-	count := min(limit, r.rotation.Len())
+	*running = true
+	count := min(limit, rotation.Len())
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
-		r.sweeping = false
+		*running = false
 		r.mu.Unlock()
 	}()
 
@@ -45,32 +64,20 @@ func (r *Registry) RecheckNext(ctx context.Context, limit int) (RecheckResult, e
 			return result, ctx.Err()
 		}
 		r.mu.Lock()
-		next := r.rotation.Front()
+		next := rotation.Front()
 		if next == nil {
 			r.mu.Unlock()
 			break
 		}
 		p := next.Value.(Principal)
-		r.rotation.MoveToBack(next)
+		rotation.MoveToBack(next)
 		r.mu.Unlock()
 		result.Attempted++
-		var expired Reconciliation
-		var expiryErr error
-		if r.cfg.FreshnessLease != 0 {
-			expired, expiryErr = r.recheckExpired(ctx, p)
-			if ctx.Err() != nil {
-				result.Notified += expired.Notified
-				result.Failed += expired.Failed
-				result.Pending += expired.Pending
-				result.Unavailable++
-				return result, ctx.Err()
-			}
-		}
-		local, err := r.Reconcile(ctx, p)
-		result.Notified += expired.Notified + local.Notified
-		result.Failed += expired.Failed + local.Failed
-		result.Pending += max(expired.Pending, local.Pending)
-		if err != nil || expiryErr != nil {
+		local, err := step(ctx, p)
+		result.Notified += local.Notified
+		result.Failed += local.Failed
+		result.Pending += local.Pending
+		if err != nil {
 			result.Unavailable++
 		}
 	}

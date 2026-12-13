@@ -2,6 +2,7 @@ package protectedruntime
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
@@ -25,36 +26,49 @@ func (c IdleRecheckConfig) valid(drain time.Duration) bool {
 
 func startIdleRecheck(ctx context.Context, registry *sessionregistry.Registry, cfg IdleRecheckConfig, diagnostics httpapi.SendDiagnostics) <-chan struct{} {
 	done := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		runIdleSweep(ctx, cfg, registry.RecheckNext, diagnostics)
+	})
+	if registry.FreshnessLease() != 0 {
+		workers.Go(func() {
+			runIdleSweep(ctx, cfg, registry.ExpireNext, diagnostics)
+		})
+	}
 	go func() {
-		defer close(done)
-		timer := time.NewTimer(cfg.Interval)
-		defer timer.Stop()
-		var degraded bool
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-			}
-			pass, cancel := context.WithTimeout(ctx, cfg.Budget)
-			result, err := registry.RecheckNext(pass, cfg.Batch)
-			cancel()
-			if ctx.Err() != nil {
-				return
-			}
-			failed := err != nil || result.Unavailable != 0
-			if failed != degraded && (failed || result.Attempted != 0) {
-				degraded = failed
-				if diagnostics != nil {
-					if failed {
-						diagnostics.TryLog(logging.Event{Module: logging.Session, Code: logging.DependencyUnavailable, Reason: logging.DependencyFailed})
-					} else {
-						diagnostics.TryLog(logging.Event{Module: logging.Session, Code: logging.WorkCompleted})
-					}
-				}
-			}
-			timer.Reset(cfg.Interval)
-		}
+		workers.Wait()
+		close(done)
 	}()
 	return done
+}
+
+func runIdleSweep(ctx context.Context, cfg IdleRecheckConfig, sweep func(context.Context, int) (sessionregistry.RecheckResult, error), diagnostics httpapi.SendDiagnostics) {
+	timer := time.NewTimer(cfg.Interval)
+	defer timer.Stop()
+	var degraded bool
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		pass, cancel := context.WithTimeout(ctx, cfg.Budget)
+		result, err := sweep(pass, cfg.Batch)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		failed := err != nil || result.Unavailable != 0
+		if failed != degraded && (failed || result.Attempted != 0) {
+			degraded = failed
+			if diagnostics != nil {
+				if failed {
+					diagnostics.TryLog(logging.Event{Module: logging.Session, Code: logging.DependencyUnavailable, Reason: logging.DependencyFailed})
+				} else {
+					diagnostics.TryLog(logging.Event{Module: logging.Session, Code: logging.WorkCompleted})
+				}
+			}
+		}
+		timer.Reset(cfg.Interval)
+	}
 }
