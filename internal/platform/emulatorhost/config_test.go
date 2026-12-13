@@ -121,3 +121,38 @@ func TestGatewayCannotAcquireDispatchOrFixtureCapabilities(t *testing.T) {
 		t.Fatal("unknown World role was accepted")
 	}
 }
+
+func TestLeasedWriterRequiresAnExplicitSourceWithoutOtherFixtures(t *testing.T) {
+	fields := map[string]any{"world_role": servingLeasedWriter}
+	for _, key := range strings.Fields("emulator_directory listen tenant world channel authority_table directory_table messages_table pool client_id scope stream_arn shard certificate_pem private_key_pem broker_endpoint broker_ca_pem broker_namespace broker_username broker_password") {
+		fields[key] = "owned"
+	}
+	read := func() (config, error) {
+		t.Helper()
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readConfig(bytes.NewReader(data))
+	}
+	if got, err := read(); err != nil || got.WorldRole != servingLeasedWriter {
+		t.Fatalf("exact writer role rejected: %v", err)
+	}
+	for _, key := range []string{"stream_arn", "shard", "messages_table"} {
+		delete(fields, key)
+		if got, err := read(); !errors.Is(err, errConfig) || got != (config{}) {
+			t.Fatalf("leased writer accepted missing %s", key)
+		}
+		fields[key] = "owned"
+	}
+	for key, value := range map[string]any{
+		"group_test":   map[string]string{"mode": "single-ephemeral-v1", "kind": "guild", "channel": "owned-guild"},
+		"private_test": map[string]string{"mode": "directory-pairs-v1", "authority_table": "nexvox-private-test-auth", "messages_table": "nexvox-private-test-msg", "writer_id": "owner", "writer_epoch": "1"},
+	} {
+		fields[key] = value
+		if got, err := read(); !errors.Is(err, errConfig) || got != (config{}) {
+			t.Fatalf("leased writer accepted mixed %s", key)
+		}
+		delete(fields, key)
+	}
+}

@@ -17,3 +17,11 @@ type ProtectedDispatch interface {
 // ProtectedPublication returns broker acceptance only, never a peer acknowledgement.
 // ProtectedPublication 仅返回中间件是否接收，绝不返回对端确认。
 type ProtectedPublication func(context.Context, channel.WorldChannelKey, message.Envelope) error
+
+// ProtectedDispatchRun owns the bounded storage and publication work for one intent.
+// ProtectedDispatchRun 管理一条意图的有界存储及发布工作。
+type ProtectedDispatchRun func(context.Context, ProtectedPublication) error
+
+// ProtectedDispatchScope admits the whole dispatch operation under one exact runtime route.
+// ProtectedDispatchScope 在确切运行路由的约束下准入整个投递操作。
+type ProtectedDispatchScope func(context.Context, channel.WorldChannelKey, message.ID, ProtectedDispatchRun) error

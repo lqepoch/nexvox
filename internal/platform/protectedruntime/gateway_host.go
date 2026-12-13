@@ -60,7 +60,7 @@ func StartManaged(ctx context.Context, listener net.Listener, cfg Config, plan p
 func managedReceiverConfig(cfg Config, route channel.WorldChannelKey) bool {
 	w := cfg.WorldAudience
 	return w != nil && w.Route == route && cfg.Session.Tenant == route.Tenant() &&
-		w.Broker == nil && absentOwner(w.Dispatch) && w.Stream == nil && cfg.WorldSend == nil &&
+		w.Broker == nil && absentOwner(w.Dispatch) && w.Stream == nil && w.LeasedStream == nil && cfg.WorldSend == nil &&
 		cfg.PrivateTest == nil && cfg.GroupTest == nil && cfg.DirectTLSName == "" && cfg.AdvertisedHTTPSPort == 0
 }
 

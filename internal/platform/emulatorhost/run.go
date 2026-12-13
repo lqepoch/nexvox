@@ -157,19 +157,35 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	var worldSend *protectedruntime.WorldSendConfig
 	if writer != nil {
 		streamClient := dynamodbstreams.NewFromConfig(source.SDK())
-		audience.Dispatch = writer
-		audience.Stream = func(prepare context.Context, exact channel.WorldChannelKey, dispatch func(context.Context, channel.WorldChannelKey, message.ID, string) error) (func(context.Context) error, error) {
-			shard, err := writer.OpenProtectedWorldShard(prepare, streamClient, c.StreamARN, c.Shard, exact, "formal-emulator-host", "", dispatch)
-			if err != nil {
-				return nil, err
+		if c.WorldRole == servingLeasedWriter {
+			audience.LeasedStream = func(prepare context.Context, exact channel.WorldChannelKey, scope worldruntime.ProtectedDispatchScope) (func(context.Context) error, error) {
+				if prepare.Err() != nil || exact != route || scope == nil {
+					return nil, errRuntime
+				}
+				return func(life context.Context) error {
+					shard, err := writer.OpenOwnedLeasedWorldShard(life, streamClient, client, c.AuthorityTable, c.StreamARN, c.Shard, "formal-emulator-leased-writer", exact, scope)
+					if err != nil {
+						return err
+					}
+					_, err = shard.Run(life, 150*time.Millisecond)
+					return err
+				}, nil
 			}
-			if _, err := shard.RestoreCheckpoint(prepare); err != nil {
-				return nil, err
+		} else {
+			audience.Dispatch = writer
+			audience.Stream = func(prepare context.Context, exact channel.WorldChannelKey, dispatch func(context.Context, channel.WorldChannelKey, message.ID, string) error) (func(context.Context) error, error) {
+				shard, err := writer.OpenProtectedWorldShard(prepare, streamClient, c.StreamARN, c.Shard, exact, "formal-emulator-host", "", dispatch)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := shard.RestoreCheckpoint(prepare); err != nil {
+					return nil, err
+				}
+				return func(life context.Context) error {
+					_, err := shard.Run(life, 150*time.Millisecond)
+					return err
+				}, nil
 			}
-			return func(life context.Context) error {
-				_, err := shard.Run(life, 150*time.Millisecond)
-				return err
-			}, nil
 		}
 		worldSend = &protectedruntime.WorldSendConfig{
 			// The local route policy admits only the exact sealed actor scope; DynamoDB independently checks the current send grant.
