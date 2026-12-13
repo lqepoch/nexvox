@@ -93,3 +93,22 @@ enable history or recovery. Trade and System owners remain composed by their
 corresponding services, not by external fixture registration. Protected
 World rejects any typed subscription registry until protected typed
 membership and revisioned delivery are independently qualified.
+
+## Unmounted durable group admission slice
+
+One exact DynamoDB transaction can read the current sealed actor's binding,
+a versioned group definition, and that account/world/channel-kind's member
+row. The membership key is per account; no scan, secondary index or global
+membership counter is used for admission. A row must have current definition
+and binding versions, explicit presence and subscribe permission, and the
+exact account and character. Guild, Alliance, Party and Raid use the same
+check but distinct typed keys. This is only fresh admission. No mounted
+provider, game writer enrollment, active subscription revocation, fanout,
+history, recovery, or managed AWS approval follows from this evidence.
+
+The narrow removal owner only removes an exact member: it checks a separately
+provisioned immutable writer epoch, the current active definition and both
+expected member and actor versions in a single transaction. Competing removal
+commands cannot both advance the revision. An unconfirmed result does not
+authorize a retry or a successful response. This does not authorize a
+timed game-writer credential or release active WebSocket revocation.
