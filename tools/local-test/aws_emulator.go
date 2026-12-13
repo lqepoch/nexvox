@@ -48,7 +48,8 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, output 
 	// Reuse the existing proven integration cases without adding another suite.
 	// 复用已验证的现有集成测试，不再增加一套测试。
 	steps := [][]string{{"-timeout=80s", "./internal/infrastructure/dynamo", "./internal/app/localchat", "-run",
-		"^(TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions|TestDynamoDBLocalProtectedSessionAuthorityThroughREST|TestAWSEmulatorProtectedWorldSendFencing|TestAWSEmulatorProtectedRESTSend|TestAWSEmulatorProtectedIdleRevocation|TestDynamoDBLocalAuthorizedSendAcceptance)$"}}
+		"^(TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions|TestDynamoDBLocalProtectedSessionAuthorityThroughREST|TestAWSEmulatorProtectedWorldSendFencing|TestAWSEmulatorProtectedRESTSend|TestAWSEmulatorProtectedIdleRevocation|TestDynamoDBLocalAuthorizedSendAcceptance)$"},
+		{"-timeout=25s", "./internal/infrastructure/dynamo", "-run", "^TestAWSEmulatorPrivate(SendFencedAcceptance|BlockFencesBothDirections)$"}}
 	env := append(systemEnv(), "HOME="+work, "USERPROFILE="+work, "TMPDIR="+work, "TMP="+work, "TEMP="+work,
 		"GOCACHE="+caches.GOCACHE, "GOMODCACHE="+caches.GOMODCACHE, "GOTOOLCHAIN=local",
 		"GOPROXY=off", "GOSUMDB=off", "GOWORK=off", "GOENV=off", "AWS_EC2_METADATA_DISABLED=true",

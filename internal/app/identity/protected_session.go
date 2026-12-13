@@ -99,6 +99,8 @@ type SessionConfig struct {
 // ProtectedSessions provides an account-to-session exchange and shared ingress verifier.
 // ProtectedSessions 提供账户到会话的交换及共享入口验证器。
 type ProtectedSessions struct {
+	private *privateSessionIssuer
+
 	accounts CognitoAccount
 	store    ProtectedSessionStore
 	config   SessionConfig
@@ -152,7 +154,14 @@ func (s *ProtectedSessions) Exchange(ctx context.Context, credential string, cha
 	if _, current := s.sample(ctx); !current {
 		return SessionBearer{}, time.Time{}, ErrUnavailable
 	}
-	account, err := s.accounts.Authenticate(ctx, credential)
+	var account Authenticated
+	var directory VerifiedDirectoryBinding
+	var err error
+	if s.private != nil {
+		account, err = s.private.accounts.authenticate(ctx, credential, &directory)
+	} else {
+		account, err = s.accounts.Authenticate(ctx, credential)
+	}
 	now, current := s.sample(ctx)
 	if err != nil || !current {
 		if !current || !errors.Is(err, ErrUnauthenticated) {
@@ -181,7 +190,12 @@ func (s *ProtectedSessions) Exchange(ctx context.Context, credential string, cha
 		return SessionBearer{}, time.Time{}, ErrUnavailable
 	}
 	row := IssuedSession{Actor: binding.Actor, Issuer: s.config.Issuer, Audience: s.config.Audience, ExpiresAt: expires}
-	err = s.store.Issue(ctx, sha256.Sum256(entropy[:]), row, binding)
+	digest := sha256.Sum256(entropy[:])
+	if s.private != nil {
+		err = s.private.store.IssuePrivateAnchor(ctx, digest, row, binding, directory)
+	} else {
+		err = s.store.Issue(ctx, digest, row, binding)
+	}
 	now, current = s.sample(ctx)
 	if err != nil || !current {
 		return SessionBearer{}, time.Time{}, protectedReadError(current, err)

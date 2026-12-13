@@ -62,11 +62,12 @@ type IssuerSubject struct {
 // ObservedAt is when the authority confirmed the mapping, not the current request time for cached data.
 // ObservedAt 是权威来源确认关联的时间，不是缓存数据被读取时的当前请求时间。
 type Binding struct {
-	External   IssuerSubject
-	Tenant     channel.TenantID
-	User       UserID
-	ObservedAt time.Time
-	ValidUntil time.Time
+	External         IssuerSubject
+	Tenant           channel.TenantID
+	User             UserID
+	ObservedAt       time.Time
+	ValidUntil       time.Time
+	DirectoryVersion DirectoryVersion
 }
 
 // Resolver loads a current issuer/subject binding. It must honor context cancellation.
@@ -205,6 +206,10 @@ func (a *Authenticator) refresh(loader refreshPort) error {
 // Authenticate verifies the credential, resolves the authoritative local binding, and rechecks trust before return.
 // Authenticate 验证凭证、解析权威本地关联，并在返回前重新检查可信状态。
 func (a *Authenticator) Authenticate(ctx context.Context, raw string) (Authenticated, error) {
+	return a.authenticate(ctx, raw, nil)
+}
+
+func (a *Authenticator) authenticate(ctx context.Context, raw string, directory *VerifiedDirectoryBinding) (Authenticated, error) {
 	if a == nil || a.owner == nil || ctx == nil || a.owner.Err() != nil {
 		return Authenticated{}, ErrUnavailable
 	}
@@ -258,6 +263,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, raw string) (Authentic
 	finished := a.now()
 	if a.owner.Err() != nil || op.Err() != nil || finished.Before(now) || !finished.Before(validity) {
 		return Authenticated{}, ErrUnavailable
+	}
+	if directory != nil {
+		if !binding.DirectoryVersion.valid() {
+			return Authenticated{}, ErrUnauthenticated
+		}
+		*directory = VerifiedDirectoryBinding{tenant: binding.Tenant, user: binding.User, version: binding.DirectoryVersion}
 	}
 	return Authenticated{Tenant: binding.Tenant, User: binding.User, ExpiresAt: validity.UTC()}, nil
 }

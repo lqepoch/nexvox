@@ -66,6 +66,10 @@ func (s *SessionAuthority) CurrentBinding(ctx context.Context, tenant channel.Te
 // Issue checks the exact binding fields and creates only a previously absent session digest.
 // Issue 校验确切关联字段，并只写入此前不存在的会话摘要。
 func (s *SessionAuthority) Issue(ctx context.Context, digest identity.SessionDigest, row identity.IssuedSession, expected identity.SessionBinding) error {
+	return s.issue(ctx, digest, row, expected, nil)
+}
+
+func (s *SessionAuthority) issue(ctx context.Context, digest identity.SessionDigest, row identity.IssuedSession, expected identity.SessionBinding, additional []types.TransactWriteItem, options ...func(*dynamodb.Options)) error {
 	if !sessionAuthorityContext(ctx) {
 		return identity.ErrUnavailable
 	}
@@ -85,14 +89,16 @@ func (s *SessionAuthority) Issue(ctx context.Context, digest identity.SessionDig
 		":s": protectedS(bindingSchema), ":t": item["tenant"], ":a": item["account"], ":c": item["character"], ":w": item["world"],
 		":g": item["generation"], ":r": item["binding_revision"], ":v": protectedInt(expected.ValidUntil.UnixNano()), ":b": &types.AttributeValueMemberBOOL{Value: true},
 	}
-	out, err := s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+	items := []types.TransactWriteItem{
 		{ConditionCheck: &types.ConditionCheck{
 			TableName: aws.String(s.authorityTable), Key: protectedBindingKey(row.Actor.Tenant, row.Actor.Account),
 			ConditionExpression:      aws.String("#s = :s AND #t = :t AND #a = :a AND #c = :c AND #w = :w AND #g = :g AND #r = :r AND #v = :v AND #b = :b"),
 			ExpressionAttributeNames: names, ExpressionAttributeValues: values,
 		}},
 		{Put: &types.Put{TableName: aws.String(s.authorityTable), Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)")}},
-	}})
+	}
+	items = append(items, additional...)
+	out, err := s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items}, options...)
 	if ctx.Err() != nil || err != nil || out == nil {
 		return identity.ErrUnavailable
 	}
