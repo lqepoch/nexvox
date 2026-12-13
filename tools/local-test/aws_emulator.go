@@ -75,7 +75,7 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, output 
 		steps = append(steps, []string{"-timeout=25s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedNativeCommand$"}, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedRESTSendHostStream$"}, valkeyBaselineArgs(true), []string{"-timeout=20s", "./internal/realtime/centrifuge/valkey",
-			"-run", "^TestOwnedProtectedValkeyProfileRequiresExclusiveTLSAndCredentials$"})
+			"-run", "^TestOwned(ProtectedValkeyProfileRequiresExclusiveTLSAndCredentials|TLSPrimaryDNSFollowsReplacement)$"})
 	}
 	for _, step := range steps {
 		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)

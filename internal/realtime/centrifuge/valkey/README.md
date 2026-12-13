@@ -87,3 +87,16 @@ nonempty authentication, and an independent `protected-world-` namespace.
 It requires active audience and session-freshness owners. It does not enable
 the publisher, ordinary namespace fallback, remote broker addresses,
 production deployment, or a claim about managed ElastiCache behavior.
+
+## Owned named-primary replacement diagnostic
+
+The signed local integration launcher with the pinned Valkey archive also
+runs a Linux amd64 native diagnostic of stock standalone broker behavior.
+Two original app hosts continue running while an isolated child process
+resolver changes one verified TLS name between two literal loopback addresses.
+TLS 1.3 and mutual authentication are required. Publishing during the
+outage must fail. The retained and fresh clients then receive exact new
+messages, with no extra terminal frame inside the bounded observation window.
+No shared resolver files or production defaults change. This is not
+replicated data, managed ElastiCache failover, cluster recovery, scalability,
+or a production downtime guarantee.

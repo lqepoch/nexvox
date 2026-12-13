@@ -94,7 +94,7 @@ type clusterCertificate struct {
 	certPath, keyPath string
 }
 
-func issueClusterCert(t *testing.T, dir string, serial int64, issuer *clusterCertificate) clusterCertificate {
+func issueClusterCert(t *testing.T, dir string, serial int64, issuer *clusterCertificate, names ...string) clusterCertificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -107,6 +107,7 @@ func issueClusterCert(t *testing.T, dir string, serial int64, issuer *clusterCer
 		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
+	template.DNSNames = names
 	parent, signer := template, key
 	if issuer == nil {
 		template.IsCA = true
