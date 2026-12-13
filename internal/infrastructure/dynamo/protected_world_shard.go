@@ -19,6 +19,10 @@ import (
 // ErrProtectedShardClosed 表示提供方已排空并关闭唯一固定分片。
 var ErrProtectedShardClosed = errors.New("protected World stream shard closed")
 
+// ErrProtectedShardHistoryTrimmed requires durable outbox reconciliation, not a cursor rewind.
+// ErrProtectedShardHistoryTrimmed 要求持久发件箱对账，不允许回退游标。
+var ErrProtectedShardHistoryTrimmed = errors.New("protected World stream cursor history trimmed")
+
 const protectedWorldMinPollInterval = 100 * time.Millisecond
 
 type protectedWorldStreamClient interface {
@@ -42,6 +46,7 @@ type ProtectedWorldShard struct {
 	closed           bool
 	started, durable bool
 	checkpointFailed bool
+	historyTrimmed   bool
 	leased           *leasedWorldShard
 	dispatch         func(context.Context, channel.WorldChannelKey, message.ID, string) error
 }
@@ -98,6 +103,9 @@ func (w *ProtectedWorldShard) Poll(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return w.after, err
 	}
+	if w.historyTrimmed {
+		return w.after, ErrProtectedShardHistoryTrimmed
+	}
 	if w.checkpointFailed {
 		return w.after, ErrUnknown
 	}
@@ -128,6 +136,9 @@ func (w *ProtectedWorldShard) Poll(ctx context.Context) (string, error) {
 		if ctx.Err() != nil {
 			return w.after, ctx.Err()
 		}
+		if w.markTrimmed(err) {
+			return w.after, ErrProtectedShardHistoryTrimmed
+		}
 		if err != nil || out == nil || aws.ToString(out.ShardIterator) == "" || read.Err() != nil {
 			return w.after, ErrUnknown
 		}
@@ -139,6 +150,9 @@ func (w *ProtectedWorldShard) Poll(ctx context.Context) (string, error) {
 	if ctx.Err() != nil {
 		w.iterator = ""
 		return w.after, ctx.Err()
+	}
+	if w.markTrimmed(err) {
+		return w.after, ErrProtectedShardHistoryTrimmed
 	}
 	if err != nil || page == nil || read.Err() != nil {
 		w.iterator = ""
@@ -182,6 +196,16 @@ func (w *ProtectedWorldShard) Poll(ctx context.Context) (string, error) {
 		return w.after, ErrProtectedShardClosed
 	}
 	return w.after, nil
+}
+
+func (w *ProtectedWorldShard) markTrimmed(err error) bool {
+	var trimmed *stream.TrimmedDataAccessException
+	if !errors.As(err, &trimmed) {
+		return false
+	}
+	w.historyTrimmed = true
+	w.iterator = ""
+	return true
 }
 
 // Run polls on one caller-owned lifecycle and stops at the first unresolved result.
