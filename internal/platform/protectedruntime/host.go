@@ -23,7 +23,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/send"
-	"github.com/lqepoch/nexvox/internal/app/sessionrevocation"
+	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -67,9 +67,9 @@ type Config struct {
 	Diagnostics         httpapi.SendDiagnostics
 	WorldSend           *WorldSendConfig
 	WorldAudience       *WorldAudienceConfig
-	// LocalRevocations must be backed by the same authority as Sessions. It is local only.
-	// LocalRevocations 须以与 Sessions 相同的权威来源为后端，仅在本进程生效。
-	LocalRevocations *sessionrevocation.Owner
+	// LocalRegistry must read the same authority as Sessions, without needing write capability.
+	// LocalRegistry 须读取与 Sessions 相同的权威来源，无需写入权限。
+	LocalRegistry *sessionregistry.Registry
 	// IdleRecheck enables bounded loopback reconciliation independent of notification delivery.
 	// IdleRecheck 启用不依赖通知投递的有界回环复核。
 	IdleRecheck *IdleRecheckConfig
@@ -134,11 +134,8 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(certificateName(addr, cfg.DirectTLSName), cfg.Certificate, time.Now()) {
 		return nil, ErrConfig
 	}
-	if cfg.LocalRevocations != nil {
-		registry := cfg.LocalRevocations.Registry()
-		if registry == nil {
-			return nil, ErrConfig
-		}
+	if cfg.LocalRegistry != nil {
+		registry := cfg.LocalRegistry
 		if lease := registry.FreshnessLease(); lease != 0 &&
 			(cfg.IdleRecheck == nil || cfg.IdleRecheck.Interval+cfg.IdleRecheck.Budget >= lease) {
 			return nil, ErrConfig
@@ -190,7 +187,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	var phase lifecycle.Lifecycle
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
-			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRevocations.Registry(), Audience: audience, LocalBroker: localBroker,
+			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := phase.Admit()
 				return authority, complete, accepted
@@ -329,7 +326,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	handedOff = true
 	var rechecked <-chan struct{}
 	if cfg.IdleRecheck != nil {
-		rechecked = startIdleRecheck(authority, cfg.LocalRevocations.Registry(), *cfg.IdleRecheck, cfg.Diagnostics)
+		rechecked = startIdleRecheck(authority, cfg.LocalRegistry, *cfg.IdleRecheck, cfg.Diagnostics)
 	}
 	var streamFinished <-chan error
 	if runStream != nil {
@@ -447,11 +444,11 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 }
 
 func validConfig(c Config) bool {
-	if c.IdleRecheck != nil && (c.LocalRevocations == nil || !c.IdleRecheck.valid(c.Drain)) {
+	if c.IdleRecheck != nil && (c.LocalRegistry == nil || !c.IdleRecheck.valid(c.Drain)) {
 		return false
 	}
 	if w := c.WorldAudience; w != nil && (!w.Route.Valid() || w.Route.Tenant() != c.Session.Tenant || w.Read == nil ||
-		c.LocalRevocations == nil || c.LocalRevocations.Registry().FreshnessLease() == 0 || c.IdleRecheck == nil ||
+		c.LocalRegistry == nil || c.LocalRegistry.FreshnessLease() == 0 || c.IdleRecheck == nil ||
 		(!absentOwner(w.Dispatch) && w.Broker == nil) ||
 		(w.Stream != nil && (absentOwner(w.Dispatch) || c.WorldSend == nil))) {
 		return false

@@ -152,7 +152,7 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream, withOutage bool) {
 		host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
 			Accounts: idleAccountFixtures{
 				first: protectedAccountFixture{verifier, tenant, account}, second: protectedAccountFixture{peerVerifier, tenant, peerAccount},
-			}, Sessions: authority, LocalRevocations: owner, IdleRecheck: idleRecheck,
+			}, Sessions: authority, LocalRegistry: owner.Registry(), IdleRecheck: idleRecheck,
 			Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
 			Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
 				if (subject != actor && subject != peerActor) || requested != route {

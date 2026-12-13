@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -82,18 +83,17 @@ func Client(port string) (*dynamodb.Client, func(), error) {
 	}
 	scheme := "http"
 	credentials := aws.Credentials{AccessKeyID: "NEXVOXLOCALTEST", SecretAccessKey: "dummy-local-fixture-only", Source: "synthetic-local"}
-	var tlsConfig *tls.Config
 	if dir, explicit := os.LookupEnv(AWSEmulatorDirEnv); explicit {
-		access, err := localAccess(dir)
+		if !filepath.IsAbs(dir) || filepath.Base(filepath.Clean(dir)) != port {
+			return nil, nil, errors.New("AWS Emulator state port does not match the test endpoint")
+		}
+		emulator, err := OpenAWSEmulator(context.Background(), dir)
 		if err != nil {
 			return nil, nil, err
 		}
-		if access.port != port {
-			return nil, nil, errors.New("AWS Emulator state port does not match the test endpoint")
-		}
-		scheme, credentials, tlsConfig = "https", access.credentials, access.tls
+		return dynamodb.NewFromConfig(emulator.SDK()), emulator.Close, nil
 	}
-	transport := directTransport(host, tlsConfig)
+	transport := directTransport(host, nil)
 	// No credential or endpoint discovery, HTTP proxy, redirects, or TLS fallback.
 	// 不使用凭证或端点发现、HTTP 代理、重定向或 TLS 回退。
 	client := dynamodb.New(dynamodb.Options{
