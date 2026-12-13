@@ -114,22 +114,22 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	liveOwner, err := NewProtectedWorldGrantOwner(authorityTable, route, WorldGrantSubscribe, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendOwner, err := NewProtectedWorldGrantOwner(authorityTable, route, WorldGrantSend, client)
+	if err != nil {
+		t.Fatal(err)
+	}
 	setWorldGrant := func(revision uint64, allow bool) {
 		t.Helper()
-		row := protectedWorldSubscriptionKey(route)
-		row["schema"] = protectedS(protectedWorldSubscriptionSchema)
-		row["tenant"], row["world"], row["channel"] = protectedS(tenant.String()), protectedS(world.String()), protectedS(room.String())
-		row["revision"], row["public_live"] = protectedUint(revision), &types.AttributeValueMemberBOOL{Value: allow}
-		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authorityTable, Item: row}); err != nil {
-			t.Fatal("could not set the owned public World grant", err)
+		if got, err := liveOwner.Set(ctx, revision-1, allow); err != nil || got != revision {
+			t.Fatal("could not advance the owned public World subscription grant", err)
 		}
 	}
 	setSendGrant := func(ctx context.Context, revision uint64, allow bool) error {
-		row := protectedWorldSendGrantKey(route)
-		row["schema"] = protectedS(protectedWorldSendGrantSchema)
-		row["tenant"], row["world"], row["channel"] = protectedS(tenant.String()), protectedS(world.String()), protectedS(room.String())
-		row["revision"], row["public_send"] = protectedUint(revision), &types.AttributeValueMemberBOOL{Value: allow}
-		_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authorityTable, Item: row})
+		_, err := sendOwner.Set(ctx, revision-1, allow)
 		return err
 	}
 	var revokeRevision atomic.Uint64
@@ -276,12 +276,47 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	}
 	setWorldGrant(2, false)
 	subscribe(5, false)
-	setWorldGrant(0, true)
+	if _, err := liveOwner.Set(ctx, 1, true); !errors.Is(err, ErrConflict) {
+		t.Fatal("a stale subscription revision was allowed to overwrite the disabled grant", err)
+	}
 	subscribe(6, false)
-	setWorldGrant(3, true)
+	type grantUpdate struct {
+		revision uint64
+		err      error
+	}
+	updates := make(chan grantUpdate, 2)
+	for _, enable := range []bool{true, false} {
+		go func() {
+			revision, err := liveOwner.Set(ctx, 2, enable)
+			updates <- grantUpdate{revision, err}
+		}()
+	}
+	var advanced, conflicted int
+	for range 2 {
+		update := <-updates
+		switch {
+		case update.revision == 3 && update.err == nil:
+			advanced++
+		case errors.Is(update.err, ErrConflict):
+			conflicted++
+		default:
+			t.Fatal("unexpected concurrent grant result", update.err)
+		}
+	}
+	if advanced != 1 || conflicted != 1 {
+		t.Fatal("concurrent grant owners did not enforce one winning revision")
+	}
+	setWorldGrant(4, true)
 	subscribe(7, true)
 	otherRoom, _ := channel.ParseChannelID("not-allowed")
 	otherRoute, _ := channel.NewWorldChannelKey(tenant, world, otherRoom)
+	malformed := protectedWorldSubscriptionKey(otherRoute)
+	malformed["schema"] = protectedS(protectedWorldSubscriptionSchema)
+	malformed["tenant"], malformed["world"], malformed["channel"] = protectedS(tenant.String()), protectedS(world.String()), protectedS(otherRoom.String())
+	malformed["revision"], malformed["public_live"] = protectedUint(0), &types.AttributeValueMemberBOOL{Value: true}
+	if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authorityTable, Item: malformed}); err != nil {
+		t.Fatal("could not seed the deliberately malformed sibling grant", err)
+	}
 	otherTopic, err := adapter.WorldTopic(otherRoute)
 	if err != nil {
 		t.Fatal(err)
@@ -298,6 +333,9 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	post(path, issued.Token, key, payload, http.StatusForbidden)
 	if err := setSendGrant(ctx, 1, true); err != nil {
 		t.Fatal("could not provision initial send grant", err)
+	}
+	if _, err := sendOwner.Set(ctx, 0, false); !errors.Is(err, ErrConflict) {
+		t.Fatal("a second create overwrote the existing independent send grant", err)
 	}
 	accepted := post(path, issued.Token, key, payload, http.StatusAccepted)
 	var receipt struct {
