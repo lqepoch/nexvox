@@ -15,6 +15,7 @@ import (
 
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
 )
@@ -73,6 +74,9 @@ type ProtectedWorldConfig struct {
 	// Bind 必须校验输入凭据，绝不复用另一连接的引用。
 	Bind      func(context.Context, string) (identity.SessionReference, error)
 	Authorize func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error
+	// LocalRegistry optionally uses the same owner as authoritative generation revocation.
+	// LocalRegistry 可选地使用与权威代次撤销相同的所有者。
+	LocalRegistry *sessionregistry.Registry
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -211,6 +215,15 @@ func New(cfg Config) (*Adapter, error) {
 	})
 	node.OnConnect(func(client *upstream.Client) {
 		connected, verified := client.Context().Value(subjectKey{}).(connectionSubject)
+		if protected.LocalRegistry != nil {
+			if !verified {
+				client.Disconnect(upstream.DisconnectInvalidToken)
+				return
+			}
+			if !registerProtectedClient(client, protected, connected.reference) {
+				return
+			}
+		}
 		subject := connected.subject
 		var subscribeBudget, historyBudget *operationBucket
 		if verified && budgetConfig != nil {

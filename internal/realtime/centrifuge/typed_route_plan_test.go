@@ -167,6 +167,16 @@ func TestProtectedWorldRejectsEachTypedSubscribeSlot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("protected-only configuration rejected: %v", err)
 	}
+	tenant, _ := channel.ParseTenantID("protected-tenant")
+	world, _ := channel.ParseWorldID("protected-world")
+	room, _ := channel.ParseChannelID("protected-room")
+	route, err := channel.NewWorldChannelKey(tenant, world, room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Publish(t.Context(), route, []byte(`{"message":"fixture"}`)); err == nil {
+		t.Fatal("protected server publication must remain disabled without an active-recipient fence")
+	}
 	if err := adapter.Shutdown(t.Context()); err != nil {
 		t.Fatalf("protected-only adapter shutdown: %v", err)
 	}
