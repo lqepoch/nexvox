@@ -171,3 +171,11 @@ admission begins a new local stamp if the old watch expired. An old
 subscription cannot borrow it. The conservative permission-change fence
 is not reopened. This mode does not qualify group production or polling
 capacity.
+
+A proven owned group programmatic publish is explicitly ephemeral. It
+requires a separate current send grant tied to the exact definition,
+membership and protected actor versions, not the subscribe flag. It uses
+the same one-route broker adapter and v2 player envelope with the signed
+server account. There is no client publish, public HTTP ingress, replay
+or durable delivery guarantee in this test profile. A provider failure
+or late outcome does not confer a receipt or automatic retry.

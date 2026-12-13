@@ -93,6 +93,9 @@ type ProtectedWorldConfig struct {
 	// OwnedGroup explicitly enables a single local test route; no executable profile supplies it.
 	// OwnedGroup 显式启用单个本地测试频道；可执行文件配置均未提供它。
 	OwnedGroup *OwnedGroup
+	// AuthorizeOwnedGroupSend permits the one programmatic group publisher only after exact live authorization.
+	// AuthorizeOwnedGroupSend 仅在确切实时授权后允许单个程序内群组发布方。
+	AuthorizeOwnedGroupSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) error
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -123,6 +126,8 @@ type Adapter struct {
 	tradeV2Route    channel.RoutingKey
 	protectedWorld  bool
 	ownedGroup      *OwnedGroup
+	ownedGroupSend  *ProtectedWorldConfig
+	ownedGroupLog   DiagnosticRecorder
 	protectedBroker bool
 	audience        *worldruntime.AudienceOwner
 	handler         http.Handler
@@ -175,6 +180,9 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.Admit == nil || protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
 			cfg.AuthorizeSubscribe != nil || len(cfg.TypedSubscriptions) != 0 || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
+		}
+		if protected.AuthorizeOwnedGroupSend != nil && (protected.OwnedGroup == nil || protected.LocalBroker == nil) {
+			return nil, errors.New("centrifuge: owned group publication requires an exact group and explicit broker")
 		}
 		if protected.LocalBroker != nil && protected.Audience == nil && protected.OwnedGroup == nil {
 			return nil, errors.New("centrifuge: protected broker requires a route audience")
@@ -423,6 +431,10 @@ func New(cfg Config) (*Adapter, error) {
 		}
 		return nil, errors.Join(err, stopErr)
 	}
+	var groupSend *ProtectedWorldConfig
+	if protected.AuthorizeOwnedGroupSend != nil {
+		groupSend = &protected
+	}
 	return &Adapter{
 		node:            node,
 		tradeEnabled:    cfg.TypedSubscriptions[channel.KindTrade] != nil,
@@ -431,6 +443,8 @@ func New(cfg Config) (*Adapter, error) {
 		tradeV2Route:    cfg.TradeV2Route,
 		protectedWorld:  protected.Bind != nil,
 		ownedGroup:      protected.OwnedGroup,
+		ownedGroupSend:  groupSend,
+		ownedGroupLog:   cfg.Diagnostics,
 		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience,
 		release: release,
 		done:    make(chan struct{}),

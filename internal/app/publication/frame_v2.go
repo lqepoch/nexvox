@@ -40,6 +40,25 @@ func EncodeSystemAnnouncementV2(route channel.RoutingKey, sender string, envelop
 	return encodeV2(route, sender, envelope, "system_announcement", "service", "system")
 }
 
+// EncodeGroupPlayerV2 projects only an already-authorized grouped player message.
+// EncodeGroupPlayerV2 只投影已获得授权的群组玩家消息。
+func EncodeGroupPlayerV2(route channel.RoutingKey, sender string, envelope message.Envelope) ([]byte, error) {
+	var name string
+	switch route.Kind() {
+	case channel.KindGuild:
+		name = "guild"
+	case channel.KindAlliance:
+		name = "alliance"
+	case channel.KindParty:
+		name = "party"
+	case channel.KindRaid:
+		name = "raid"
+	default:
+		return nil, ErrPayload
+	}
+	return encodeV2(route, sender, envelope, "player_chat", "player", name)
+}
+
 func encodeV2(route channel.RoutingKey, sender string, envelope message.Envelope, messageType, senderKind, channelKind string) ([]byte, error) {
 	if !route.Valid() || envelope.ID().String() == "" || envelope.AcceptedAt().IsZero() {
 		return nil, ErrPayload

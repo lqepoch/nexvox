@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
@@ -222,6 +223,42 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 	for range nodes {
 		sockets = append(sockets, openOwnedGroupSocket(t, ctx, authority, sessions, login.token, fresh, route, provider, worldAuthority, broker))
 	}
+	denyPlayerSend := func(target channel.RoutingKey) {
+		t.Helper()
+		if got, err := sockets[0].sendPlayer(target, "unauthorized group body"); got.String() != "" || !errors.Is(err, send.ErrDenied) {
+			t.Fatal("group publication without current exact authorization returned success", err)
+		}
+	}
+	if broker != nil {
+		denyPlayerSend(route)
+		setSend := func(memberRevision uint64, allowed bool) {
+			row := groupRow(protectedGroupSendKey(route, fresh.Account), route, protectedGroupSendSchema)
+			row["account"], row["character"] = str(fresh.Account.String()), str(fresh.Character.String())
+			row["generation"], row["binding_revision"] = protectedUint(uint64(fresh.Generation)), protectedUint(fresh.Revision)
+			row["definition_revision"], row["member_revision"], row["revision"] = protectedUint(3), protectedUint(memberRevision), protectedUint(1)
+			row["allowed"] = &types.AttributeValueMemberBOOL{Value: allowed}
+			put(table, row)
+		}
+		setSend(3, true)
+		denyPlayerSend(route)
+		setSend(4, false)
+		denyPlayerSend(route)
+		setSend(4, true)
+		other, valid := channel.NewRoutingKey(channel.KindAlliance, route.Scope(), route.ID())
+		if !valid {
+			t.Fatal("could not construct an independent group route")
+		}
+		denyPlayerSend(other)
+		const body = "authorized player group body"
+		id, err := sockets[0].sendPlayer(route, body)
+		if err != nil || id.String() == "" {
+			t.Fatal("current signed player and group send grant did not publish", err)
+		}
+		for _, socket := range sockets {
+			socket.expectPlayer(id, body)
+		}
+		t.Log("One independent current group-send grant published the same server-attributed v2 player frame to both original native sockets")
+	}
 	const markerBefore = `{"marker":"before-member-removal"}`
 	sockets[0].publish(markerBefore)
 	for _, socket := range sockets {
@@ -277,6 +314,9 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 		t.Fatal("the exact removal transaction did not have one confirmed winner")
 	}
 	deny(fresh, route)
+	if broker != nil {
+		denyPlayerSend(route)
+	}
 	for _, socket := range sockets {
 		socket.waitForRemoval()
 	}
