@@ -107,6 +107,8 @@ type refreshPort interface {
 	Refresh(context.Context) error
 }
 
+type refreshFactory func(context.Context) (refreshPort, error)
+
 type tickSource func(time.Duration) (<-chan time.Time, func())
 
 // Authenticator owns startup and periodic refresh for one explicitly trusted issuer.
@@ -132,11 +134,9 @@ func StartCognito(parent context.Context, cfg Config) (*Authenticator, error) {
 	if err != nil {
 		return nil, ErrInvalidConfig
 	}
-	loader, err := cognito.NewJWKSLoader(verifier)
-	if err != nil {
-		return nil, ErrInvalidConfig
-	}
-	return start(parent, cfg, verifier, loader, time.Now, func(d time.Duration) (<-chan time.Time, func()) {
+	return start(parent, cfg, verifier, func(owner context.Context) (refreshPort, error) {
+		return cognito.NewJWKSLoader(owner, verifier)
+	}, time.Now, func(d time.Duration) (<-chan time.Time, func()) {
 		t := time.NewTicker(d)
 		return t.C, t.Stop
 	})
@@ -152,8 +152,13 @@ func configValid(cfg Config) bool {
 		cfg.MaxBindingAge > 0 && cfg.MaxBindingAge <= maxBindingAge
 }
 
-func start(parent context.Context, cfg Config, verifier verifierPort, loader refreshPort, now func() time.Time, ticks tickSource) (*Authenticator, error) {
+func start(parent context.Context, cfg Config, verifier verifierPort, newLoader refreshFactory, now func() time.Time, ticks tickSource) (*Authenticator, error) {
 	owner, cancel := context.WithCancel(parent)
+	loader, err := newLoader(owner)
+	if err != nil {
+		cancel()
+		return nil, ErrInvalidConfig
+	}
 	a := &Authenticator{cfg: cfg, verify: verifier, now: now, owner: owner, cancel: cancel, done: make(chan struct{})}
 	if err := a.refresh(loader); err != nil {
 		cancel()

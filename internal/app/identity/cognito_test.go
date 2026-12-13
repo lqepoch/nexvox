@@ -115,7 +115,7 @@ func fakeTicks(ch <-chan time.Time, stopped func()) tickSource {
 
 func startFixture(t *testing.T, cfg Config, verifier verifierPort, loader refreshPort, clock *testClock, ticks tickSource) *Authenticator {
 	t.Helper()
-	a, err := start(t.Context(), cfg, verifier, loader, clock.now, ticks)
+	a, err := start(t.Context(), cfg, verifier, func(context.Context) (refreshPort, error) { return loader, nil }, clock.now, ticks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,14 +151,21 @@ func TestStartupFailsClosedAndHonorsDeadline(t *testing.T) {
 		t.Fatal("startup called the verifier")
 		return cognito.Identity{}, nil
 	})
-	if a, err := start(t.Context(), cfg, verify, refreshFunc(func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}), time.Now, func(time.Duration) (<-chan time.Time, func()) {
+	var refreshOwner context.Context
+	if a, err := start(t.Context(), cfg, verify, func(owner context.Context) (refreshPort, error) {
+		refreshOwner = owner
+		return refreshFunc(func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}), nil
+	}, time.Now, func(time.Duration) (<-chan time.Time, func()) {
 		t.Fatal("a refresh failure started an owner")
 		return nil, nil
 	}); a != nil || !errors.Is(err, ErrUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("startup deadline was not enforced: %v", err)
+	}
+	if refreshOwner == nil || !errors.Is(refreshOwner.Err(), context.Canceled) {
+		t.Fatal("failed startup left the physical refresh owner alive")
 	}
 }
 
