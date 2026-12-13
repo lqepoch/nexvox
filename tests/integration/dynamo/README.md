@@ -108,3 +108,9 @@ or public AWS API endpoints. The archive commands above are independent,
 historical DynamoDB Local comparisons, not the AWS integration CI path.
 This verifies a local AWS API simulation, not live AWS, production IAM, or
 deployment readiness.
+
+The protected World write check uses exact issued-session and account binding
+conditions in the same transaction as the message, outbox, and receipt. Failed
+or uncertain writes cannot expose an earlier receipt without a coherent snapshot
+of current authority. The suite covers the storage fence and does not mount a
+public send route, grant channel permission, run Valkey, or prove delivery.

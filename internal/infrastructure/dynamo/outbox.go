@@ -101,14 +101,14 @@ func NewRepositoryWithLayout(client Client, table string, layout OutboxLayout) (
 // Append 提交三个原有条件写入。显式模式还可校验代次并写入历史指针。如写入可能成功，则强一致读取权威回执。
 // 没有读到回执，并不证明尚在途中的写入一定失败。
 func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
-	receipt, err := r.append(ctx, route, actor, idempotencyKey, envelope)
+	receipt, err := r.append(ctx, route, actor, idempotencyKey, envelope, nil)
 	if r.diagnostics != nil {
 		logAppendOutcome(r.diagnostics, err)
 	}
 	return receipt, err
 }
 
-func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope) (Receipt, error) {
+func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope, protected *protectedWorldWrite) (Receipt, error) {
 	body := envelope.Body()
 	accepted, err := envelope.AcceptedAt().MarshalText()
 	if err != nil || !route.Valid() || (r.writeFence != nil && route != r.writeFence.route) || !validID(actor) || !validID(idempotencyKey) ||
@@ -123,7 +123,12 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 
 	tenant, world, topic := route.Tenant().String(), route.World().String(), route.Channel().String()
 	intent := hash(schemaVersion, tenant, world, topic, body)
-	receiptPK := "TENANT#" + tenant + "#SEND#" + hash(actor, idempotencyKey)
+	receiptNS := "#SEND#"
+	if protected != nil {
+		receiptNS = "#PROTECTED-SEND#"
+		intent = hash(intent, protected.issued.Actor.Character.String())
+	}
+	receiptPK := "TENANT#" + tenant + receiptNS + hash(actor, idempotencyKey)
 	messagePK := messagePartitionKey(route.Tenant(), envelope.ID())
 	outboxPK, outboxSchema := r.layout.address(route.Tenant(), envelope.ID())
 	acceptedAt := string(accepted)
@@ -158,15 +163,26 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 			token = r.writeFence.writeToken(token)
 		}
 	}
-	_, writeErr := r.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+	if protected != nil {
+		items = append(protected.conditions(), items...)
+		token = protected.token(token)
+	}
+	writeOut, writeErr := r.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		ClientRequestToken: &token,
 		TransactItems:      items,
 	}, singleAttempt)
-	if writeErr == nil {
+	writeConfirmed := writeErr == nil && (protected == nil || writeOut != nil)
+	if protected != nil && (ctx.Err() != nil || !time.Now().Before(protected.deadline)) {
+		return Receipt{}, ErrUnknown
+	}
+	if writeConfirmed {
 		return Receipt{Route: route, Envelope: envelope}, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, unknown(err)
+	}
+	if protected != nil {
+		return protected.reconcile(ctx, r.table, route, receiptPK, intent, body, writeErr)
 	}
 
 	out, readErr := r.client.GetItem(ctx, &dynamodb.GetItemInput{

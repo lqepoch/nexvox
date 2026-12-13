@@ -203,6 +203,26 @@ func TestSealedSessionReferencePinsExactRowAndDeadline(t *testing.T) {
 	if got, err := ref.Revalidate(t.Context()); err != nil || got != initial || store.reads != before+1 {
 		t.Fatal("renewal extended sealed connection or skipped current authority")
 	}
+	room, _ := channel.ParseChannelID("room")
+	route, _ := channel.NewWorldChannelKey(tenant, world, room)
+	foreignWorld, _ := channel.ParseWorldID("world-b")
+	foreignRoute, _ := channel.NewWorldChannelKey(tenant, foreignWorld, room)
+	beforeFence := store.reads
+	if denied, err := ref.WorldSendFence(t.Context(), foreignRoute); err != ErrUnauthenticated || denied.valid || store.reads != beforeFence {
+		t.Fatal("a foreign-world send must not consult authority or produce a write fence")
+	}
+	fence, err := ref.WorldSendFence(t.Context(), route)
+	lookup, issued, deadline, valid := fence.StorageSnapshot()
+	digest, lookupTenant, lookupAccount := lookup.Keys()
+	if err != nil || !valid || digest != store.digest || lookupTenant != tenant || lookupAccount != account ||
+		issued != store.row || !deadline.Equal(initial.ExpiresAt) || store.reads != beforeFence+1 {
+		t.Fatal("a world send must carry the freshly validated original session and its exclusive deadline")
+	}
+	store.binding.Actor.Generation++
+	if denied, err := ref.WorldSendFence(t.Context(), route); err != ErrUnauthenticated || denied.valid {
+		t.Fatal("a revoked session must not generate a World write fence")
+	}
+	store.binding.Actor = actor
 	old := store.row
 	store.row.ExpiresAt = old.ExpiresAt.Add(time.Second)
 	if _, err := s.Validate(t.Context(), token.Reveal()); err != nil {

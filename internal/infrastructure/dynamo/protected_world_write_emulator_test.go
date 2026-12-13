@@ -1,0 +1,174 @@
+package dynamo
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
+)
+
+type worldReceiptFixture struct {
+	*dynamodb.Client
+	withholdWrite bool
+	coherentReads int
+	pointReads    int
+}
+
+func (f *worldReceiptFixture) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if f.withholdWrite {
+		return nil, errors.New("owned provider transport test")
+	}
+	return f.Client.TransactWriteItems(ctx, in, opts...)
+}
+
+func (f *worldReceiptFixture) TransactGetItems(ctx context.Context, in *dynamodb.TransactGetItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
+	f.coherentReads++
+	return f.Client.TransactGetItems(ctx, in, opts...)
+}
+
+func (f *worldReceiptFixture) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	f.pointReads++
+	return f.Client.GetItem(ctx, in, opts...)
+}
+
+func TestAWSEmulatorProtectedWorldSendFencing(t *testing.T) {
+	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
+		t.Skip("requires the owned AWS Emulator integration runner")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	client, closeTransport, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeTransport)
+	authorityTable := localfixture.Table(t, ctx, client)
+	messagesTable := localfixture.Table(t, ctx, client)
+	tenant, _ := channel.ParseTenantID("send-tenant")
+	world, _ := channel.ParseWorldID("send-world")
+	room, _ := channel.ParseChannelID("send-room")
+	route, _ := channel.NewWorldChannelKey(tenant, world, room)
+	account, _ := identity.ParseUserID("send-account")
+	character, _ := message.ParseID("send-character")
+	issuer, _ := message.ParseID("send-issuer")
+	audience, _ := message.ParseID("send-audience")
+	actor := identity.ProtectedActor{Tenant: tenant, Account: account, Character: character, World: world, Generation: 1, Revision: 1}
+	bindingKey := protectedBindingKey(tenant, account)
+	until := time.Now().Add(time.Minute)
+	seed := func() {
+		t.Helper()
+		item := protectedActorItem(actor)
+		item["pk"], item["sk"], item["schema"] = bindingKey["pk"], bindingKey["sk"], protectedS(bindingSchema)
+		item["active"], item["valid_ns"] = &types.AttributeValueMemberBOOL{Value: true}, protectedInt(until.UnixNano())
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authorityTable, Item: item}); err != nil {
+			t.Fatal("could not provision the owned World session binding")
+		}
+	}
+	seed()
+	authority, err := NewSessionAuthority(authorityTable, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, signed := signedProtectedCredential(t)
+	app, err := identity.NewProtectedSessions(protectedAccountFixture{verifier, tenant, account}, authority, identity.SessionConfig{
+		Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := app.Exchange(ctx, signed, character)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := app.Bind(ctx, token.Reveal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := ref.WorldSendFence(ctx, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := &worldReceiptFixture{Client: client}
+	repo, err := NewRepository(observed, messagesTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := NewProtectedWorldAppender(repo, authorityTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope := func(id, text string) message.Envelope {
+		t.Helper()
+		mid, _ := message.ParseID(id)
+		e, err := message.NewEnvelope(mid, text, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	accepted := envelope("protected-accepted", "first message")
+	r, err := writer.Append(ctx, proof, route, "protected-key", accepted)
+	if err != nil || r.Envelope.ID() != accepted.ID() {
+		t.Fatal("the actual session-fenced transaction did not confirm its original message", err)
+	}
+	legacy := envelope("legacy-same-key", "legacy message")
+	if ordinary, err := repo.Append(ctx, route, account.String(), "protected-key", legacy); err != nil || ordinary.Envelope.ID() != legacy.ID() {
+		t.Fatal("the protected receipt must not occupy the existing legacy receipt namespace", err)
+	}
+	retry := envelope("protected-retry", accepted.Body())
+	if r, err = writer.Append(ctx, proof, route, "protected-key", retry); err != nil || r.Envelope.ID() != accepted.ID() ||
+		observed.coherentReads != 1 || observed.pointReads != 0 {
+		t.Fatal("a current replay must confirm only the exact original receipt with one coherent read", err)
+	}
+	if _, err = writer.Append(ctx, proof, route, "protected-key", envelope("protected-conflict", "different body")); !errors.Is(err, ErrConflict) ||
+		observed.coherentReads != 2 || observed.pointReads != 0 {
+		t.Fatal("a conflicting replay must not become an acceptance", err)
+	}
+	actor.Generation++
+	actor.Revision++
+	seed()
+	rejected := envelope("protected-stale", "stale authority")
+	if r, err = writer.Append(ctx, proof, route, "stale-key", rejected); !errors.Is(err, identity.ErrUnauthenticated) ||
+		r.Envelope.ID().String() != "" || observed.coherentReads != 2 {
+		t.Fatal("a definitive stale generation did not deny before receipt reads", err)
+	}
+	if r, err = writer.Append(ctx, proof, route, "protected-key", retry); !errors.Is(err, identity.ErrUnauthenticated) ||
+		r.Envelope.ID().String() != "" || observed.coherentReads != 2 {
+		t.Fatal("a definitive stale generation disclosed or looked up an earlier receipt", err)
+	}
+	// Exercise a separately ambiguous transport failure: the actual read must still require current authority.
+	// 单独测试传输结果不确定时，实际读取仍必须要求当前权威。
+	observed.withholdWrite = true
+	if r, err = writer.Append(ctx, proof, route, "protected-key", retry); !errors.Is(err, identity.ErrUnauthenticated) ||
+		r.Envelope.ID().String() != "" || observed.coherentReads != 3 || observed.pointReads != 0 {
+		t.Fatal("ambiguous write recovery exposed a receipt under stale authority", err)
+	}
+	for _, sk := range []string{messageSK, outboxSK} {
+		out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
+			TableName: &messagesTable, Key: map[string]types.AttributeValue{
+				"pk": str(messagePartitionKey(tenant, rejected.ID())), "sk": str(sk),
+			}, ConsistentRead: aws.Bool(true),
+		})
+		if err != nil || out == nil || len(out.Item) != 0 {
+			t.Fatal("a rejected protected write left visible message or outbox state")
+		}
+	}
+	out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: &messagesTable, Key: map[string]types.AttributeValue{
+			"pk": str("TENANT#" + tenant.String() + "#PROTECTED-SEND#" + hash(account.String(), "stale-key")), "sk": str(receiptSK),
+		}, ConsistentRead: aws.Bool(true),
+	})
+	if err != nil || out == nil || len(out.Item) != 0 {
+		t.Fatal("a rejected protected write left a visible receipt")
+	}
+}
