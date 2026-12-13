@@ -149,8 +149,25 @@ func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout) 
 		}
 		return row.Item
 	}
-	if row := readRow(protectedMessagePK, messageSK); getString(row, "schema") != protectedWorldMessageSchema || getString(row, "body") != accepted.Body() {
-		t.Fatal("protected append did not persist the original body")
+	acceptedActor := actor
+	verifyAcceptedActor := func() {
+		t.Helper()
+		row := readRow(protectedMessagePK, messageSK)
+		if getString(row, "schema") != protectedWorldMessageSchema || getString(row, "body") != accepted.Body() {
+			t.Fatal("protected append did not persist the original body")
+		}
+		if sender, ok := decodeProtectedActor(row); !ok || sender != acceptedActor {
+			t.Fatal("protected append did not preserve the exact accepted sender")
+		}
+		for _, attr := range []string{"token", "digest", "issuer", "audience", "expires_ns"} {
+			if _, exists := row[attr]; exists {
+				t.Fatal("protected message persisted session credential metadata")
+			}
+		}
+	}
+	verifyAcceptedActor()
+	if row := readRow(messagePartitionKey(tenant, legacy.ID()), messageSK); getString(row, "body") != legacy.Body() || row["generation"] != nil || row["character"] != nil {
+		t.Fatal("the ordinary message no longer retains its existing schema")
 	}
 	if row := readRow(protectedOutboxPK, outboxSK); getString(row, "schema") != protectedWorldOutboxSchema || getString(row, "state") != "pending" {
 		t.Fatal("protected append did not persist a separate unpublished intent")
@@ -219,5 +236,29 @@ func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout) 
 	})
 	if err != nil || out == nil || len(out.Item) != 0 {
 		t.Fatal("a rejected protected write left a visible receipt")
+	}
+	observed.withholdWrite = false
+	renewedToken, _, err := app.Exchange(ctx, signed, character)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewedRef, err := app.Bind(ctx, renewedToken.Reveal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewedProof, err := renewedRef.WorldSendFence(ctx, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, renewed, _, valid := renewedProof.StorageSnapshot(); !valid || renewed.Actor != actor {
+		t.Fatal("renewed proof did not bind successfully")
+	}
+	if r, err = writer.Append(ctx, renewedProof, route, "protected-key", retry); err != nil || r.Envelope.ID() != accepted.ID() {
+		t.Fatal("a currently authorized retry did not recover the original acceptance", err)
+	}
+	verifyAcceptedActor()
+	retryMessagePK, retryOutboxPK := protectedWorldAddresses(tenant, retry.ID())
+	if len(readRow(retryMessagePK, messageSK)) != 0 || len(readRow(retryOutboxPK, outboxSK)) != 0 {
+		t.Fatal("retry under renewed authority left a second message or pending intent")
 	}
 }

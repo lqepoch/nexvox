@@ -148,6 +148,13 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	msg := item(messagePK, messageSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
 	msg["schema"] = str(messageSchema)
 	msg["body"] = str(body)
+	if protected != nil {
+		// Preserve the identity that satisfied the transaction, not a later binding or client payload.
+		// 保留满足事务条件的身份，而不是之后的绑定或客户端载荷。
+		for key, value := range protectedActorItem(protected.issued.Actor) {
+			msg[key] = value
+		}
+	}
 	outbox := item(outboxPK, outboxSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
 	outbox["schema"], outbox["state"] = str(outboxSchema), str("pending")
 	receipt := item(receiptPK, receiptSK, tenant, world, topic, envelope.ID().String(), acceptedAt)

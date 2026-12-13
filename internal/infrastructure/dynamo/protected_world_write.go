@@ -121,7 +121,7 @@ func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
 
 func (p *protectedWorldWrite) token(prior string) string {
 	a := p.issued.Actor
-	return hash("protected-world-v1", prior, p.authority, hex.EncodeToString(p.digest[:]), a.Character.String(),
+	return hash("protected-world-sender-snapshot-v1", prior, p.authority, hex.EncodeToString(p.digest[:]), a.Character.String(),
 		strconv.FormatUint(uint64(a.Generation), 10), strconv.FormatUint(a.Revision, 10), p.issued.Issuer.String(),
 		p.issued.Audience.String(), strconv.FormatInt(p.issued.ExpiresAt.UnixNano(), 10),
 		strconv.FormatInt(p.deadline.UnixNano(), 10))[:32]
