@@ -2,6 +2,7 @@ package centrifuge
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	upstream "github.com/centrifugal/centrifuge"
@@ -58,7 +59,7 @@ func (r *ownedNativeRecovery) supports(topic string) bool {
 }
 
 func (r *ownedNativeRecovery) write(client *upstream.Client, event upstream.TransportWriteEvent) bool {
-	if event.FrameType != protocol.FrameTypeSubscribe {
+	if event.FrameType != protocol.FrameTypeSubscribe && event.FrameType != protocol.FrameTypeHistory {
 		return true
 	}
 	connected, ok := client.Context().Value(subjectKey{}).(connectionSubject)
@@ -71,7 +72,8 @@ func (r *ownedNativeRecovery) write(client *upstream.Client, event upstream.Tran
 		// 未准入恢复命令。此路径也允许原生拒绝响应。
 		return true
 	}
-	if event.Channel == "" || event.Channel != floor.topic {
+	if event.Channel == "" || event.Channel != floor.topic ||
+		(event.FrameType == protocol.FrameTypeHistory && !client.IsSubscribed(event.Channel)) {
 		return false
 	}
 	return r.supports(event.Channel) && connected.delivery.registration.Load().LocallyFresh() &&
@@ -103,4 +105,72 @@ func (a *Adapter) IssueOwnedWorldRecoveryFloor(ctx context.Context, ref identity
 		return "", errWorldRecoveryFloor
 	}
 	return r.floors.mint(ref, witness, top.StreamPosition, time.Now())
+}
+
+// history reads only a forward page inside the admitted per-connection native recovery bound.
+// history 只读取已准入的当前连接原生恢复下界之后的有界正向页。
+func (r *ownedNativeRecovery) history(client *upstream.Client, connected connectionSubject, event upstream.HistoryEvent,
+	budget *operationBucket, read tradeHistoryReader,
+) (upstream.HistoryReply, error) {
+	filter := event.Filter
+	if client == nil || connected.delivery == nil || filter.Since == nil || filter.Reverse ||
+		filter.Limit < 1 || filter.Limit > ownedWorldReplayLimit || !client.IsSubscribed(event.Channel) {
+		return upstream.HistoryReply{}, upstream.ErrorPermissionDenied
+	}
+	floor := connected.delivery.recovery.Load()
+	fresh := func() bool {
+		return floor != nil && connected.delivery.registration.Load().LocallyFresh() &&
+			r.supports(event.Channel) && client.IsSubscribed(event.Channel) &&
+			floor.permits(connected.reference, event.Channel, *filter.Since, time.Now())
+	}
+	if !fresh() {
+		return upstream.HistoryReply{}, upstream.ErrorPermissionDenied
+	}
+	if !budget.take(time.Now) {
+		return upstream.HistoryReply{}, upstream.ErrorTooManyRequests
+	}
+	owner, complete := r.policy.acquire()
+	if owner == nil {
+		return upstream.HistoryReply{}, upstream.ErrorPermissionDenied
+	}
+	defer complete()
+	ctx, stop := context.WithTimeout(client.Context(), policyTimeout)
+	defer stop()
+	sub := upstream.SubscribeEvent{Channel: event.Channel, Type: upstream.SubscriptionTypeStream}
+	authorized := func() bool {
+		return fresh() && authorizeProtectedWorld(ctx, owner, r.policy, connected.reference, sub) == nil && fresh()
+	}
+	if !authorized() {
+		return upstream.HistoryReply{}, upstream.ErrorPermissionDenied
+	}
+	result, err := read(event.Channel, filter)
+	if !authorized() {
+		return upstream.HistoryReply{}, upstream.ErrorPermissionDenied
+	}
+	if errors.Is(err, upstream.ErrorUnrecoverablePosition) {
+		return upstream.HistoryReply{}, upstream.ErrorUnrecoverablePosition
+	}
+	if err != nil {
+		return upstream.HistoryReply{}, upstream.ErrorInternal
+	}
+	if !ownedHistoryContiguous(result, *filter.Since, filter.Limit) {
+		return upstream.HistoryReply{}, upstream.ErrorUnrecoverablePosition
+	}
+	// Supplying a nonnil Result prevents the native handler from performing a second unguarded read.
+	// 提供非空 Result 可阻止原生处理器自行执行第二次未受护栏约束的读取。
+	return upstream.HistoryReply{Result: &result}, nil
+}
+
+func ownedHistoryContiguous(result upstream.HistoryResult, from upstream.StreamPosition, limit int) bool {
+	if result.Epoch != from.Epoch || result.Offset < from.Offset || len(result.Publications) > limit {
+		return false
+	}
+	last := from.Offset
+	for _, publication := range result.Publications {
+		if publication == nil || last == ^uint64(0) || publication.Offset != last+1 || publication.Offset > result.Offset {
+			return false
+		}
+		last = publication.Offset
+	}
+	return last == result.Offset || len(result.Publications) == limit
 }

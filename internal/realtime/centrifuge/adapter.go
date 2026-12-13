@@ -444,7 +444,20 @@ func New(cfg Config) (*Adapter, error) {
 			}
 			reply(tradeV2Reply(cfg.TradeV2Route, event.Channel), nil)
 		})
-		if tradeHistory.Authorize != nil {
+		if recovery != nil {
+			historyBudget := &operationBucket{limit: OperationLimit{Rate: 4, Interval: time.Second}}
+			client.OnHistory(func(event upstream.HistoryEvent, reply upstream.HistoryCallback) {
+				result, err := recovery.history(client, connected, event, historyBudget, func(topic string, filter upstream.HistoryFilter) (upstream.HistoryResult, error) {
+					return node.History(topic, upstream.WithHistoryFilter(filter))
+				})
+				if errors.Is(err, upstream.ErrorTooManyRequests) {
+					recordOperationBudget(cfg.Diagnostics)
+				} else {
+					recordAdmission(cfg.Diagnostics, err == nil)
+				}
+				reply(result, err)
+			})
+		} else if tradeHistory.Authorize != nil {
 			client.OnHistory(func(event upstream.HistoryEvent, reply upstream.HistoryCallback) {
 				if !verified {
 					recordAdmission(cfg.Diagnostics, false)
