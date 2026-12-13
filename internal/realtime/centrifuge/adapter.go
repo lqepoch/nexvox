@@ -176,10 +176,10 @@ func New(cfg Config) (*Adapter, error) {
 			cfg.AuthorizeSubscribe != nil || len(cfg.TypedSubscriptions) != 0 || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
-		if protected.LocalBroker != nil && protected.Audience == nil {
+		if protected.LocalBroker != nil && protected.Audience == nil && protected.OwnedGroup == nil {
 			return nil, errors.New("centrifuge: protected broker requires a route audience")
 		}
-		if protected.OwnedGroup != nil && (protected.OwnedGroup.Topic() == "" || protected.LocalRegistry.FreshnessLease() == 0 || protected.LocalBroker != nil) {
+		if protected.OwnedGroup != nil && (protected.OwnedGroup.Topic() == "" || protected.LocalRegistry.FreshnessLease() == 0 || protected.Audience != nil) {
 			return nil, errors.New("centrifuge: owned group requires local fixture and freshness registry")
 		}
 		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
@@ -237,7 +237,7 @@ func New(cfg Config) (*Adapter, error) {
 					if connected.delivery == nil || !protectedTransportWrite(client, event) {
 						return false
 					}
-					if !protected.OwnedGroup.allows(connected.delivery.group.Load(), time.Now()) {
+					if !protected.OwnedGroup.deliver(connected.delivery.group.Load(), time.Now()) {
 						protected.OwnedGroup.fencedWrites.Add(1)
 						return false
 					}
@@ -373,7 +373,7 @@ func New(cfg Config) (*Adapter, error) {
 				}
 			}
 			if groupProof != nil {
-				if connected.delivery == nil || !protected.OwnedGroup.allows(groupProof, time.Now()) {
+				if connected.delivery == nil || !protected.OwnedGroup.watch(owner, groupProof) {
 					recordAdmission(cfg.Diagnostics, false)
 					reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
 					return
@@ -649,7 +649,11 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 			if a.release != nil {
 				defer a.release()
 			}
-			a.stopErr = a.node.Shutdown(ctx)
+			if a.ownedGroup == nil {
+				a.stopErr = a.node.Shutdown(ctx)
+			} else {
+				a.stopErr = errors.Join(a.ownedGroup.stopWatching(ctx), a.node.Shutdown(ctx))
+			}
 		}()
 	})
 	select {
