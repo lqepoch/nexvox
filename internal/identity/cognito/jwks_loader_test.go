@@ -43,6 +43,11 @@ func loaderConfig() Config {
 
 func startTLSLoader(t *testing.T, cfg Config, clock func() time.Time, handler http.Handler) (*Verifier, *JWKSLoader) {
 	t.Helper()
+	return tlsLoaderWithOwner(t, t.Context(), cfg, clock, handler)
+}
+
+func tlsLoaderWithOwner(t *testing.T, owner context.Context, cfg Config, clock func() time.Time, handler http.Handler) (*Verifier, *JWKSLoader) {
+	t.Helper()
 	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
 	transport := server.Client().Transport.(*http.Transport).Clone()
@@ -57,7 +62,7 @@ func startTLSLoader(t *testing.T, cfg Config, clock func() time.Time, handler ht
 	}
 	t.Cleanup(transport.CloseIdleConnections)
 	v := startVerifier(t, cfg)
-	l, err := newJWKSLoader(v, clock, transport)
+	l, err := newJWKSLoader(owner, v, clock, transport)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,10 +99,10 @@ func TestCognitoFixedJWKSAddress(t *testing.T) {
 		}
 	}
 	v := startVerifier(t, loaderConfig())
-	if _, err := NewJWKSLoader(v); err != nil {
+	if _, err := NewJWKSLoader(t.Context(), v); err != nil {
 		t.Fatalf("valid production config rejected: %v", err)
 	}
-	if _, err := NewJWKSLoader(nil); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := NewJWKSLoader(t.Context(), nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("nil verifier accepted: %v", err)
 	}
 }
@@ -323,6 +328,59 @@ func TestRefreshResponseDeadline(t *testing.T) {
 	case <-requestDone:
 	case <-ctx.Done():
 		t.Fatal("TLS fixture did not observe request cancellation")
+	}
+}
+
+func TestRefreshOwnerCancellationClosesPhysicalTLSRequest(t *testing.T) {
+	owner, stop := context.WithCancel(t.Context())
+	defer stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	started, serverCanceled := make(chan struct{}), make(chan struct{})
+	raw := encodeKeys(t, keyFor("canceled", newRSA(t)))
+	var requests atomic.Int32
+	v, loader := tlsLoaderWithOwner(t, owner, loaderConfig(), time.Now, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if requests.Add(1) != 1 {
+			t.Error("a canceled owner started another physical refresh")
+			return
+		}
+		close(started)
+		select {
+		case <-req.Context().Done():
+			close(serverCanceled)
+		case <-ctx.Done():
+		}
+		w.Header().Set("Content-Type", "application/jwk-set+json")
+		_, _ = w.Write(raw)
+	}))
+	waiter := make(chan error, 1)
+	go func() { waiter <- loader.Refresh(ctx) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("TLS fixture never received the refresh")
+	}
+	loader.mu.Lock()
+	flight := loader.flight
+	loader.mu.Unlock()
+	if flight == nil {
+		t.Fatal("fixture did not witness a physical refresh in flight")
+	}
+	stop()
+	prompt, stopPrompt := context.WithTimeout(ctx, time.Second)
+	defer stopPrompt()
+	for _, done := range []<-chan struct{}{serverCanceled, flight.done} {
+		select {
+		case <-done:
+		case <-prompt.Done():
+			t.Fatal("owner cancellation did not stop the physical TLS fetch before its independent timeout")
+		}
+	}
+	if err := <-waiter; !errors.Is(err, context.Canceled) {
+		t.Fatalf("refresh wait did not observe its owner cancellation: %v", err)
+	}
+	if err := loader.Refresh(ctx); !errors.Is(err, context.Canceled) || v.keys.Load() != nil || requests.Load() != 1 {
+		t.Fatalf("stopped owner refreshed or published a snapshot: %v", err)
 	}
 }
 

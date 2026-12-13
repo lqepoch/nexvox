@@ -3,6 +3,7 @@
 package preflight
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/netip"
@@ -289,7 +290,7 @@ func issuerIndex(bindings []IssuerBinding) (map[string]IssuerBinding, bool) {
 		if err != nil {
 			return nil, false
 		}
-		if _, err := cognito.NewJWKSLoader(v); err != nil {
+		if _, err := cognito.NewJWKSLoader(context.Background(), v); err != nil {
 			return nil, false
 		}
 		u, _ := url.Parse(c.Issuer)

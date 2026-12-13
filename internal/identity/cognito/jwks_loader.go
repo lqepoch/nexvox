@@ -32,6 +32,7 @@ const (
 // JWKSLoader 仅从验证器配置的 Cognito 签发方刷新公钥，绝不根据令牌获取地址。
 type JWKSLoader struct {
 	verifier *Verifier
+	owner    context.Context
 	endpoint string
 	client   *http.Client
 	now      func() time.Time
@@ -51,14 +52,16 @@ type refreshFlight struct {
 
 // NewJWKSLoader binds the verifier's immutable issuer to the documented Cognito JWKS path.
 // NewJWKSLoader 将验证器的不可变签发方绑定到 Cognito 官方 JWKS 路径。
+// The owner context controls physical fetches; each caller controls only its wait.
+// 所有者上下文管理实际获取操作；每个调用方只控制自己的等待。
 // Call Refresh at startup and on a trusted cadence; never from an unknown-kid event.
 // 应在启动及可信定时流程中调用 Refresh，不得由未知 kid 事件触发。
-func NewJWKSLoader(verifier *Verifier) (*JWKSLoader, error) {
-	return newJWKSLoader(verifier, time.Now, nil)
+func NewJWKSLoader(owner context.Context, verifier *Verifier) (*JWKSLoader, error) {
+	return newJWKSLoader(owner, verifier, time.Now, nil)
 }
 
-func newJWKSLoader(verifier *Verifier, clock func() time.Time, rt http.RoundTripper) (*JWKSLoader, error) {
-	if verifier == nil || clock == nil {
+func newJWKSLoader(owner context.Context, verifier *Verifier, clock func() time.Time, rt http.RoundTripper) (*JWKSLoader, error) {
+	if owner == nil || verifier == nil || clock == nil {
 		return nil, ErrInvalidConfig
 	}
 	endpoint, err := cognitoJWKSAddress(verifier.config.Issuer)
@@ -74,7 +77,7 @@ func newJWKSLoader(verifier *Verifier, clock func() time.Time, rt http.RoundTrip
 		rt = trustedJWKSTransport(endpoint.Hostname(), timeout)
 	}
 	return &JWKSLoader{
-		verifier: verifier, endpoint: endpoint.String(), now: clock, timeout: timeout, cooldown: cooldown,
+		verifier: verifier, owner: owner, endpoint: endpoint.String(), now: clock, timeout: timeout, cooldown: cooldown,
 		client: &http.Client{
 			Transport: rt,
 			Timeout:   timeout,
@@ -187,10 +190,14 @@ func publicJWKSAddresses(addresses []netip.Addr) bool {
 // Canceling a caller stops its wait, not the shared operation. Failures never extend key age.
 // 取消单个调用仅停止其等待，不中断共享操作。失败不会延长密钥有效期。
 func (l *JWKSLoader) Refresh(ctx context.Context) error {
-	if l == nil || ctx == nil {
+	if l == nil || l.owner == nil || ctx == nil {
 		return ErrInvalidConfig
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := l.owner.Err(); err != nil {
 		return err
 	}
 
@@ -221,13 +228,18 @@ func (l *JWKSLoader) Refresh(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-l.owner.Done():
+		return l.owner.Err()
 	case <-flight.done:
+		if err := l.owner.Err(); err != nil {
+			return err
+		}
 		return flight.err
 	}
 }
 
 func (l *JWKSLoader) runRefresh(flight *refreshFlight, started time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), l.timeout)
+	ctx, cancel := context.WithTimeout(l.owner, l.timeout)
 	defer cancel()
 	err := l.fetch(ctx, started)
 	l.mu.Lock()
@@ -261,7 +273,7 @@ func (l *JWKSLoader) fetch(ctx context.Context, started time.Time) error {
 	now := l.now().UTC()
 	// Use the trusted start time, not completion or response headers, when ordering snapshots.
 	// 按可信的请求开始时刻排序快照，不使用请求完成时刻或响应头。
-	if now.Before(started) || now.Sub(started) >= l.verifier.config.MaxKeyAge {
+	if ctx.Err() != nil || now.Before(started) || now.Sub(started) >= l.verifier.config.MaxKeyAge {
 		return ErrKeySetUnavailable
 	}
 	return l.verifier.ReplaceJWKS(raw, started)
