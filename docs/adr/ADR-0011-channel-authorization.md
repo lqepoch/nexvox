@@ -162,3 +162,12 @@ A later positive with different versions closes the old grant just like a
 definite denial; a remove-and-rejoin between rechecks cannot make the older
 subscription fresh under the newer grant. This conservative fixture does
 not rebind its fenced account, renew a proof, or implement production rejoin.
+
+An explicitly selected owned renewal mode may extend only the still-current
+membership observation with the exact same revisions. It is bounded by
+each socket's immutable session horizon and independent session freshness.
+An unavailable or late response cannot renew after expiry, and fresh
+admission begins a new local stamp if the old watch expired. An old
+subscription cannot borrow it. The conservative permission-change fence
+is not reopened. This mode does not qualify group production or polling
+capacity.

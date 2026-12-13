@@ -130,3 +130,60 @@ func TestOwnedGroupFencesOnDifferentPositiveMembershipVersion(t *testing.T) {
 		t.Fatal("the non-renewing fixture reopened an observed fence")
 	}
 }
+
+func TestOwnedGroupRenewalCannotReopenAnExpiredOrRotatedWatch(t *testing.T) {
+	route, _ := channel.ParseWorldRoutingKey(channel.KindGuild, "owned-tenant", "world", "group")
+	account, _ := identity.ParseUserID("renew-player")
+	actor := identity.ProtectedActor{Tenant: route.Scope().Tenant(), World: route.Scope().World(), Account: account}
+	version := channel.GroupMembershipVersion{Definition: 1, Member: 2}
+	var g *OwnedGroup
+	var unavailable, expireDuringRead bool
+	observe := func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error) {
+		if unavailable {
+			return channel.GroupMembershipVersion{}, identity.ErrUnavailable
+		}
+		if expireDuringRead {
+			g.mu.Lock()
+			current := g.watched[account]
+			current.until = time.Now().Add(-time.Millisecond)
+			g.watched[account] = current
+			g.mu.Unlock()
+		}
+		return version, nil
+	}
+	if bad, err := NewRenewingOwnedGroup(route, observe, time.Millisecond); bad != nil || err == nil {
+		t.Fatal("an insufficient group renewal lease was accepted")
+	}
+	var err error
+	g, err = NewRenewingOwnedGroup(route, observe, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	original := ownedGroupProof{actor: actor, version: version, until: now.Add(300 * time.Millisecond), sessionUntil: now.Add(500 * time.Millisecond), stamp: 1}
+	g.watched[account], g.lastStamp = original, 1
+	unavailable = true
+	g.checkWatched(t.Context(), now)
+	if !g.watched[account].until.Equal(original.until) {
+		t.Fatal("an unavailable recheck advanced the authority lease")
+	}
+	unavailable = false
+	g.checkWatched(t.Context(), now)
+	if !g.watched[account].until.Equal(original.sessionUntil) ||
+		!g.deliver(&original, original.until) || g.deliver(&original, original.sessionUntil) {
+		t.Fatal("unchanged authority did not extend only group freshness before the hard session expiry")
+	}
+	expireDuringRead = true
+	g.checkWatched(t.Context(), now)
+	if g.deliver(&original, time.Now()) {
+		t.Fatal("a late result revived an expired group watch")
+	}
+	expireDuringRead = false
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rejoined := ownedGroupProof{actor: actor, version: version, until: time.Now().Add(time.Second), sessionUntil: time.Now().Add(time.Second)}
+	if !g.watch(parent, &rejoined) || rejoined.stamp == original.stamp ||
+		g.deliver(&original, time.Now()) || !g.deliver(&rejoined, time.Now()) {
+		t.Fatal("the original subscription borrowed a later watch of the unchanged grant")
+	}
+}
