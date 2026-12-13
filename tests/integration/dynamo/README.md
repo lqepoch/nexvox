@@ -105,6 +105,13 @@ this same command on supported changes and on demand. It pins the signed
 Linux package, uses a private per-job home and does not use AWS credentials
 or public AWS API endpoints. The archive commands above are independent,
 historical DynamoDB Local comparisons, not the AWS integration CI path.
+With the pinned Valkey archive, the same Go runner also verifies a protected
+World audience grant across two native broker nodes. The receiving node uses
+an independent strong DynamoDB observation; stale or expired topic revisions
+are blocked on original TLS 1.3 JSON and Protobuf sockets while ordinary
+traffic still works. The fixture explicitly refreshes the observation, so it
+does not prove automatic propagation or fleet revocation.
+
 This verifies a local AWS API simulation, not live AWS, production IAM, or
 deployment readiness.
 
