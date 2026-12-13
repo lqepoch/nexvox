@@ -211,11 +211,23 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		}
 	}
 	var phase lifecycle.Lifecycle
+	unavailable := func(w http.ResponseWriter) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	processGate, err := transporthost.NewIngressAdmission(ctx, &phase, unavailable)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	authorityGate, err := transporthost.NewIngressAdmission(authority, &phase, unavailable)
+	if err != nil {
+		return nil, ErrConfig
+	}
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
 			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
 			Admit: func() (context.Context, func(), bool) {
-				complete, accepted := phase.Admit()
+				complete, accepted := authorityGate.Acquire()
 				return authority, complete, accepted
 			},
 		},
@@ -232,43 +244,12 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		}
 	}()
 	mux := http.NewServeMux()
-	mux.Handle(httpapi.ProtectedExchangePath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if ctx.Err() != nil {
-			w.Header().Set("Cache-Control", "private, no-store")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		done, ok := phase.Admit()
-		if !ok {
-			w.Header().Set("Cache-Control", "private, no-store")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		defer done()
-		exchange.ServeHTTP(w, r)
-	}))
+	mux.Handle(httpapi.ProtectedExchangePath, processGate.Command(exchange))
 	ownedRequest := func(handler http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		return authorityGate.AuthorityCommand(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "private, no-store")
-			if authority.Err() != nil {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			done, ok := phase.Admit()
-			if !ok {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			defer done()
-			request, cancel := context.WithCancel(r.Context())
-			defer cancel()
-			stop := context.AfterFunc(authority, cancel)
-			defer stop()
-			if authority.Err() != nil {
-				cancel()
-			}
-			handler.ServeHTTP(w, r.WithContext(request))
-		})
+			handler.ServeHTTP(w, r)
+		}))
 	}
 	if sendIngress != nil {
 		mux.Handle(httpapi.SendMessagePath, ownedRequest(sendIngress))
@@ -281,13 +262,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			mux.Handle(httpapi.PrivateTestAcknowledgePath, ownedRequest(privateOperations))
 		}
 	}
-	mux.Handle("GET "+websocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if ctx.Err() != nil || phase.State() != lifecycle.Ready {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		rt.ServeHTTP(w, r)
-	}))
+	mux.Handle("GET "+websocketPath, processGate.Upgrade(rt))
 	server := &http.Server{
 		Handler: localHTTPS(addr, cfg.DirectTLSName, cfg.AdvertisedHTTPSPort, mux), ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
 		WriteTimeout: cfg.Write, IdleTimeout: cfg.Idle, MaxHeaderBytes: 16 * 1024,
@@ -317,7 +292,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			if call == nil || authority.Err() != nil || route != exact || id.String() == "" || audience.Revision(route) == 0 {
 				return ErrConfig
 			}
-			complete, admitted := phase.Admit()
+			complete, admitted := authorityGate.Acquire()
 			if !admitted {
 				return ErrConfig
 			}

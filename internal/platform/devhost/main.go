@@ -441,32 +441,36 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		}
 	}()
 	var phase lifecycle.Lifecycle
+	admission, err := transporthost.NewIngressAdmission(ctx, &phase, unavailable)
+	if err != nil {
+		return errRuntime
+	}
 	mux := http.NewServeMux()
-	mux.Handle("POST "+httpapi.SendMessagePath, commandAdmission(ctx, &phase, chat.SendHandler()))
+	mux.Handle("POST "+httpapi.SendMessagePath, admission.Command(chat.SendHandler()))
 	if handler := chat.WorldHistoryHandler(); handler != nil {
-		mux.Handle("GET "+httpapi.ListMessagesPath, commandAdmission(ctx, &phase, handler))
+		mux.Handle("GET "+httpapi.ListMessagesPath, admission.Command(handler))
 	}
 	if bookmark := chat.WorldBookmarkHandler(); bookmark != nil {
-		mux.Handle(httpapi.WorldBookmarkPath, commandAdmission(ctx, &phase, bookmark))
+		mux.Handle(httpapi.WorldBookmarkPath, admission.Command(bookmark))
 	}
 	if summary := chat.WorldBookmarkSummaryHandler(); summary != nil {
-		mux.Handle(httpapi.WorldBookmarkSummaryPath, commandAdmission(ctx, &phase, summary))
+		mux.Handle(httpapi.WorldBookmarkSummaryPath, admission.Command(summary))
 	}
 	if hide := chat.WorldHistoryHideHandler(); hide != nil {
-		mux.Handle("PUT "+httpapi.WorldHistoryHidePath, commandAdmission(ctx, &phase, hide))
+		mux.Handle("PUT "+httpapi.WorldHistoryHidePath, admission.Command(hide))
 	}
 	if edit := chat.WorldHistoryEditHandler(); edit != nil {
-		mux.Handle(httpapi.WorldHistoryEditPath, commandAdmission(ctx, &phase, edit))
+		mux.Handle(httpapi.WorldHistoryEditPath, admission.Command(edit))
 	}
 
-	mux.Handle("GET "+socketPath, socketAdmission(ctx, &phase, chat.WebSocketHandler()))
+	mux.Handle("GET "+socketPath, admission.Upgrade(chat.WebSocketHandler()))
 	if cfg.trade != nil {
 		tradeHTTP, err := cfg.newTradeHTTP(chat, expiresAt, chatSettings.Send.Timeout, chatSettings.Diagnostics)
 		if err != nil {
 			return errRuntime
 		}
 		for _, path := range []string{httpapi.TradeBroadcastPath, httpapi.TradeCreatePath, httpapi.TradeArchivePath} {
-			mux.Handle("POST "+path, commandAdmission(ctx, &phase, tradeHTTP))
+			mux.Handle("POST "+path, admission.Command(tradeHTTP))
 		}
 	}
 	if cfg.worldDirectQuota > 0 {
@@ -474,7 +478,7 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		if err != nil {
 			return errRuntime
 		}
-		mux.Handle("POST "+httpapi.WorldBroadcastPath, commandAdmission(ctx, &phase, handler))
+		mux.Handle("POST "+httpapi.WorldBroadcastPath, admission.Command(handler))
 	}
 	if cfg.system != nil {
 		edge := systemHTTP{fixture: cfg.system, expires: expiresAt, owner: chat.System()}
@@ -485,36 +489,36 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		if err != nil {
 			return errRuntime
 		}
-		mux.Handle("POST "+httpapi.SystemAnnouncementPath, commandAdmission(ctx, &phase, handler))
+		mux.Handle("POST "+httpapi.SystemAnnouncementPath, admission.Command(handler))
 	}
 	if ownBlocksHTTP != nil {
-		mux.Handle("GET "+httpapi.OwnBlocksPath, commandAdmission(ctx, &phase, ownBlocksHTTP))
-		mux.Handle("POST "+httpapi.OwnBlocksPath, commandAdmission(ctx, &phase, ownBlocksHTTP))
+		mux.Handle("GET "+httpapi.OwnBlocksPath, admission.Command(ownBlocksHTTP))
+		mux.Handle("POST "+httpapi.OwnBlocksPath, admission.Command(ownBlocksHTTP))
 	}
 	if guildHTTP != nil {
-		mux.Handle("POST "+httpapi.GuildMembershipPath, commandAdmission(ctx, &phase, guildHTTP))
+		mux.Handle("POST "+httpapi.GuildMembershipPath, admission.Command(guildHTTP))
 	}
 	if partyHTTP != nil {
-		mux.Handle("POST "+httpapi.PartyMembershipPath, commandAdmission(ctx, &phase, partyHTTP))
+		mux.Handle("POST "+httpapi.PartyMembershipPath, admission.Command(partyHTTP))
 	}
 	if raidHTTP != nil {
-		mux.Handle("POST "+httpapi.RaidMembershipPath, commandAdmission(ctx, &phase, raidHTTP))
+		mux.Handle("POST "+httpapi.RaidMembershipPath, admission.Command(raidHTTP))
 	}
 	if mapHTTP != nil {
-		mux.Handle("POST "+httpapi.MapAssignmentPath, commandAdmission(ctx, &phase, mapHTTP))
+		mux.Handle("POST "+httpapi.MapAssignmentPath, admission.Command(mapHTTP))
 	}
 	if proximityHTTP != nil {
-		mux.Handle("POST "+httpapi.ProximityAssignmentPath, commandAdmission(ctx, &phase, proximityHTTP))
+		mux.Handle("POST "+httpapi.ProximityAssignmentPath, admission.Command(proximityHTTP))
 	}
 	if locationHTTP != nil {
-		mux.Handle(httpapi.LocationSelfPath, commandAdmission(ctx, &phase, locationHTTP))
+		mux.Handle(httpapi.LocationSelfPath, admission.Command(locationHTTP))
 	}
 	if worldMuteHTTP != nil {
-		mux.Handle("POST "+httpapi.WorldMutePath, commandAdmission(ctx, &phase, worldMuteHTTP))
-		mux.Handle("POST "+httpapi.WorldUnmutePath, commandAdmission(ctx, &phase, worldUnmuteHTTP))
+		mux.Handle("POST "+httpapi.WorldMutePath, admission.Command(worldMuteHTTP))
+		mux.Handle("POST "+httpapi.WorldUnmutePath, admission.Command(worldUnmuteHTTP))
 	}
 	if allianceHTTP != nil {
-		mux.Handle("POST "+httpapi.AllianceMembershipPath, commandAdmission(ctx, &phase, allianceHTTP))
+		mux.Handle("POST "+httpapi.AllianceMembershipPath, admission.Command(allianceHTTP))
 	}
 	// Build all address-independent owners and routes before binding the socket.
 	// 在绑定套接字之前组装所有不依赖监听地址的所有者和路由。
@@ -627,36 +631,6 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStopped})
 	return nil
-}
-
-func commandAdmission(owner context.Context, phase *lifecycle.Lifecycle, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		done, ok := phase.Admit()
-		if !ok {
-			unavailable(w)
-			return
-		}
-		defer done()
-		// The owner can cancel before the main goroutine starts draining.
-		// 所有者可能先于主协程开始排空而取消。
-		if owner.Err() != nil {
-			unavailable(w)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func socketAdmission(owner context.Context, phase *lifecycle.Lifecycle, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The app closes upgraded sockets; never hold a CLI work lease for their whole lifetime.
-		// 应用负责关闭已升级的套接字；CLI 不对全连接生命周期持有工作租约。
-		if phase.State() != lifecycle.Ready || owner.Err() != nil {
-			unavailable(w)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func unavailable(w http.ResponseWriter) {
