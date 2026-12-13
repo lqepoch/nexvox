@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
 
+	"github.com/lqepoch/nexvox/internal/app/durablehistory"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
@@ -28,6 +29,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
+	"github.com/lqepoch/nexvox/internal/service/history"
 )
 
 const localSessionLifetime = 30 * time.Second
@@ -86,6 +88,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	var directory *dynamo.CognitoBindingResolver
 	var subs *dynamo.ProtectedWorldSubscription
 	var writer *dynamo.ProtectedWorldAppender
+	dueOnly := c.WorldRole == servingDueWriter || c.WorldRole == servingSnapshotWriter
 	if c.WorldRole == servingGateway {
 		tables, err := dynamo.NewGatewayTables(client, c.AuthorityTable, directoryConfig)
 		if err != nil {
@@ -98,7 +101,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 			return errConfig
 		}
 		authority = tables.Authority
-		if c.WorldRole == servingDueWriter {
+		if dueOnly {
 			writer, err = dynamo.NewAudienceFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
 		} else {
 			writer, err = dynamo.NewRouteFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
@@ -161,10 +164,10 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	var worldSend *protectedruntime.WorldSendConfig
 	if writer != nil {
 		var streamClient *dynamodbstreams.Client
-		if c.WorldRole != servingDueWriter {
+		if !dueOnly {
 			streamClient = dynamodbstreams.NewFromConfig(source.SDK())
 		}
-		if c.WorldRole == servingDueWriter {
+		if dueOnly {
 			audience.DueRepair = func(prepare context.Context, exact channel.WorldChannelKey, scope worldruntime.ProtectedAudienceDispatchScope) (func(context.Context) error, error) {
 				if prepare.Err() != nil || exact != route || scope == nil {
 					return nil, errRuntime
@@ -215,6 +218,33 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 			},
 		}
 	}
+	var worldBootstrap *protectedruntime.WorldBootstrapConfig
+	if c.WorldRole == servingSnapshotWriter {
+		from, err := time.Parse(time.RFC3339Nano, c.SnapshotFrom)
+		now := time.Now()
+		if err != nil || !from.Before(now) || now.Sub(from) > time.Hour {
+			_ = listener.Close()
+			return errConfig
+		}
+		worldBootstrap = &protectedruntime.WorldBootstrapConfig{
+			Timeout: 4 * time.Second,
+			Load: func(call context.Context, ref identity.SessionReference, exact channel.WorldChannelKey, revision uint64, through time.Time) (durablehistory.Page, error) {
+				empty := durablehistory.Page{}
+				active, valid := ref.Initial()
+				if !valid || call.Err() != nil || exact != route || revision == 0 || through.Before(from) || through.Sub(from) > time.Hour {
+					return empty, history.ErrNotFound
+				}
+				layout := dynamo.HistoryLayout{Route: exact, Epoch: 1, Shards: 4, AudienceRevision: revision}
+				window := dynamo.HistoryWindow{From: from, Through: through}
+				reader, err := dynamo.NewOwnedWorldSnapshotReader(client, c.AuthorityTable, c.MessagesTable, ref, layout, window)
+				if err != nil {
+					return empty, err
+				}
+				return reader.Read(call, durablehistory.Request{Actor: history.Actor{Tenant: active.Actor.Tenant, Subject: active.Actor.Character.String()},
+					Route: exact, Window: history.Filter(window), PageSize: 24})
+			},
+		}
+	}
 	host, err := protectedruntime.Start(owner, listener, protectedruntime.Config{
 		Accounts: auth, Sessions: authority, Authorize: subs.Authorize, Certificate: cert, LocalRegistry: registry,
 		Session:  identity.SessionConfig{Tenant: tenant, Issuer: sessionIssuer, Audience: sessionAudience, Lifetime: localSessionLifetime, Timeout: time.Second},
@@ -222,7 +252,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
 		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
 		PrivateTest: privateTest, GroupTest: group,
-		WorldAudience: audience, WorldSend: worldSend,
+		WorldAudience: audience, WorldSend: worldSend, WorldBootstrap: worldBootstrap,
 	})
 	if err != nil {
 		return errRuntime

@@ -56,9 +56,14 @@ func TestAWSEmulatorProtectedNativeDueWriter(t *testing.T) {
 	testOwnedNativeCommand(t, "due")
 }
 
+func TestAWSEmulatorProtectedNativeSnapshotWriter(t *testing.T) {
+	testOwnedNativeCommand(t, "snapshot")
+}
+
 func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
-	dynamic, leased, due := mode == "directory", mode == "leased", mode == "due"
+	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot"
+	due := mode == "due" || snapshot
 	if runtime.GOOS == "windows" {
 		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
 	}
@@ -77,6 +82,9 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	budget := 22 * time.Second
 	if due {
 		budget = 29 * time.Second
+	}
+	if snapshot {
+		budget = 35 * time.Second
 	}
 	switch calibration {
 	case "":
@@ -100,6 +108,7 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	} else {
 		messages = localfixture.TableWithGenerationStream(t, ctx, client)
 	}
+	coverageStart := time.Now().UTC()
 	tenant, _ := channel.ParseTenantID("command-tenant")
 	world, _ := channel.ParseWorldID("command-world")
 	room, _ := channel.ParseChannelID("command-room")
@@ -179,6 +188,10 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		settings["world_role"] = "leased-writer-v1"
 	} else if due {
 		settings["world_role"] = "owned-due-writer-v1"
+		if snapshot {
+			settings["world_role"] = "owned-snapshot-writer-v1"
+			settings["snapshot_from"] = coverageStart.Format(time.RFC3339Nano)
+		}
 		delete(settings, "stream_arn")
 		delete(settings, "shard")
 	} else {
@@ -309,6 +322,23 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	}
 	if due {
 		verifyOwnedDueNativeDelivery(t, ctx, client, authority, messages, route, oldDue, id, audienceRev)
+		if snapshot {
+			verifyFormalOwnedSnapshotBootstrap(t, ctx, client, authority, route, token, external.token, topic, id, oldDue, post, dialer, address, read)
+		} else {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+address+httpapi.ProtectedWorldBootstrapPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatal("normal owned writer unexpectedly mounted the bootstrap endpoint")
+			}
+		}
 		if s := command(&protocol.Command{Id: 91, Subscribe: &protocol.SubscribeRequest{Channel: "foreign"}}); s.Error == nil {
 			t.Fatal("retained socket did not keep its original protected admission")
 		}
@@ -845,4 +875,76 @@ func verifyOwnedDueNativeDelivery(t *testing.T, ctx context.Context, client *dyn
 	if err != nil || table == nil || table.Table == nil || aws.ToString(table.Table.LatestStreamArn) != "" {
 		t.Fatal("the owned due-only delivery unexpectedly depended on a message Stream", err)
 	}
+}
+
+func verifyFormalOwnedSnapshotBootstrap(t *testing.T, ctx context.Context, client *dynamodb.Client,
+	authority string, route channel.WorldChannelKey, bearer, external, topic, accepted string, predecessor message.ID,
+	post func(string, string, string, string, int) map[string]any, dialer websocket.Dialer, address string, read func() *protocol.Reply,
+) {
+	t.Helper()
+	post(httpapi.ProtectedWorldBootstrapPath, external, "", "", http.StatusUnauthorized)
+	post(httpapi.ProtectedWorldBootstrapPath, bearer, "", "", http.StatusNotFound)
+	readGrant, err := NewProtectedWorldGrantOwner(authority, route, WorldGrantHistory, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readGrant.Set(ctx, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	boot := post(httpapi.ProtectedWorldBootstrapPath, bearer, "", "", http.StatusOK)
+	epoch, epochOK := boot["epoch"].(string)
+	offset, offsetOK := boot["offset"].(float64)
+	ticket, ticketOK := boot["subscriptionToken"].(string)
+	rows, rowsOK := boot["messages"].([]any)
+	if boot["channel"] != topic || !epochOK || epoch == "" || !offsetOK || offset < 1 || !ticketOK || ticket == "" ||
+		!rowsOK || len(rows) != 1 {
+		t.Fatal("the owned formal endpoint did not produce the exact authorized bootstrap shape")
+	}
+	data, ok := rows[0].(map[string]any)
+	if !ok || data["messageId"] != accepted || data["messageId"] == predecessor.String() || data["body"] != "native command exact body" {
+		t.Fatal("formal bootstrap crossed its previous viewer revision or lost the exact current body")
+	}
+	const sendPath = "/v1/tenants/command-tenant/worlds/command-world/channels/command-room/messages"
+	later, _ := post(sendPath, bearer, "owned-formal-snapshot-overlap", `{"body":"accepted after formal bootstrap"}`, http.StatusAccepted)["messageId"].(string)
+	old := read()
+	if later == "" || old.Push == nil || old.Push.Channel != topic || old.Push.Pub == nil || !bytes.Contains(old.Push.Pub.Data, []byte(later)) {
+		t.Fatal("the original socket missed the exact post-bootstrap message")
+	}
+	fresh, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	exchange := func(cmd *protocol.Command) *protocol.Reply {
+		t.Helper()
+		data, err := protocol.NewJSONCommandEncoder().Encode(cmd)
+		if err != nil || fresh.WriteMessage(websocket.TextMessage, data) != nil {
+			t.Fatal("could not write the formal bootstrap recovery command")
+		}
+		_ = fresh.SetReadDeadline(time.Now().Add(3 * time.Second))
+		kind, incoming, err := fresh.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("could not read the formal bootstrap recovery reply", err)
+		}
+		reply, err := protocol.NewJSONReplyDecoder(incoming).Decode()
+		if err != nil || reply == nil || reply.Id != cmd.Id || reply.Error != nil {
+			t.Fatal("formal bootstrap recovery reply did not match its authorized command")
+		}
+		return reply
+	}
+	if exchange(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: bearer}}).Connect == nil {
+		t.Fatal("formal bootstrap bearer did not connect")
+	}
+	recovered := exchange(&protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{
+		Channel: topic, Token: ticket, Recover: true, Epoch: epoch, Offset: uint64(offset),
+	}})
+	if recovered.Subscribe == nil || !recovered.Subscribe.Recovered || len(recovered.Subscribe.Publications) != 1 ||
+		!bytes.Contains(recovered.Subscribe.Publications[0].Data, []byte(later)) {
+		t.Fatal("formal bootstrap did not recover the exact post-snapshot message")
+	}
+	if _, err := readGrant.Set(ctx, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	post(httpapi.ProtectedWorldBootstrapPath, bearer, "", "", http.StatusNotFound)
+	t.Log("Formal signed World bootstrap returned one authorized durable snapshot and recovered the next native WSS publication")
 }

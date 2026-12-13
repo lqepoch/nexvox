@@ -7,13 +7,15 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"time"
 )
 
 const (
-	maxConfigBytes      = 160 * 1024
-	servingGateway      = "gateway-v1"
-	servingLeasedWriter = "leased-writer-v1"
-	servingDueWriter    = "owned-due-writer-v1"
+	maxConfigBytes        = 160 * 1024
+	servingGateway        = "gateway-v1"
+	servingLeasedWriter   = "leased-writer-v1"
+	servingDueWriter      = "owned-due-writer-v1"
+	servingSnapshotWriter = "owned-snapshot-writer-v1"
 )
 
 var errConfig = errors.New("invalid protected emulator configuration")
@@ -26,6 +28,7 @@ type config struct {
 	AuthorityTable, DirectoryTable, MessagesTable string
 	Pool, ClientID, Scope                         string
 	StreamARN, Shard, WorldRole                   string
+	SnapshotFrom                                  string
 	Certificate, PrivateKey                       string
 	BrokerEndpoint, BrokerCA, BrokerNamespace     string
 	BrokerUsername, BrokerPassword                string
@@ -45,7 +48,7 @@ func readConfig(input io.Reader) (config, error) {
 		"tenant": &c.Tenant, "world": &c.World, "channel": &c.Channel,
 		"authority_table": &c.AuthorityTable, "directory_table": &c.DirectoryTable, "messages_table": &c.MessagesTable,
 		"pool": &c.Pool, "client_id": &c.ClientID, "scope": &c.Scope,
-		"stream_arn": &c.StreamARN, "shard": &c.Shard, "world_role": &c.WorldRole,
+		"stream_arn": &c.StreamARN, "shard": &c.Shard, "world_role": &c.WorldRole, "snapshot_from": &c.SnapshotFrom,
 		"certificate_pem": &c.Certificate, "private_key_pem": &c.PrivateKey,
 		"broker_endpoint": &c.BrokerEndpoint, "broker_ca_pem": &c.BrokerCA, "broker_namespace": &c.BrokerNamespace,
 		"broker_username": &c.BrokerUsername, "broker_password": &c.BrokerPassword,
@@ -100,6 +103,12 @@ func readConfig(input io.Reader) (config, error) {
 	if err != nil || close != json.Delim('}') {
 		return empty, errConfig
 	}
+	if c.WorldRole != servingSnapshotWriter {
+		if c.SnapshotFrom != "" {
+			return empty, errConfig
+		}
+		delete(fields, "snapshot_from")
+	}
 	switch c.WorldRole {
 	case "":
 		delete(fields, "world_role")
@@ -107,7 +116,13 @@ func readConfig(input io.Reader) (config, error) {
 		if c.StreamARN == "" || c.Shard == "" || c.MessagesTable == "" || c.Group != nil || c.Private != nil {
 			return empty, errConfig
 		}
-	case servingDueWriter:
+	case servingDueWriter, servingSnapshotWriter:
+		if c.WorldRole == servingSnapshotWriter {
+			from, err := time.Parse(time.RFC3339Nano, c.SnapshotFrom)
+			if err != nil || from.IsZero() || c.SnapshotFrom != from.UTC().Format(time.RFC3339Nano) {
+				return empty, errConfig
+			}
+		}
 		if c.StreamARN != "" || c.Shard != "" || c.MessagesTable == "" || c.Group != nil || c.Private != nil {
 			return empty, errConfig
 		}
