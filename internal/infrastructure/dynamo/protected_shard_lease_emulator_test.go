@@ -10,6 +10,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
+	stream "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
 
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -124,6 +126,7 @@ func TestAWSEmulatorProtectedShardLeaseHandoff(t *testing.T) {
 	if err != nil || restored.sequence != successor || restored.epoch != takeover.epoch {
 		t.Fatalf("new strong read did not observe the applied checkpoint: %v", err)
 	}
+	ownedShardCompletionContract(t, ctx, fresh, client)
 }
 
 func verifyProtectedShardPublishHandoff(t *testing.T, ctx context.Context, client *dynamodb.Client, controlTable, sourceTable string, appender *ProtectedWorldAppender, route channel.WorldChannelKey, first, second message.ID) {
@@ -183,4 +186,101 @@ func verifyProtectedShardPublishHandoff(t *testing.T, ctx context.Context, clien
 		t.Fatalf("current reader did not complete a single callback: %v", err)
 	}
 	t.Log("A retired shard reader was fenced in claim and publishing; the current reader dispatched once")
+}
+
+func ownedShardCompletionContract(t *testing.T, ctx context.Context, r *protectedShardLeases, client *dynamodb.Client) {
+	t.Helper()
+	const parent, child, other = "terminal-parent", "terminal-child", "independent-reader"
+	const end, term = "10", 12 * time.Second
+	l, err := r.acquire(ctx, parent, "prior-reader", term)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err = r.checkpoint(ctx, l, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	independent, err := r.acquire(ctx, other, "separate-reader", term)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := 0
+	fixture := ownedStreamContract{
+		describe: func(_ *dynamodbstreams.DescribeStreamInput) *dynamodbstreams.DescribeStreamOutput {
+			return ownedTopologyPage(r, nil, ownedTopologyShard(parent, "", end), ownedTopologyShard(child, parent, ""))
+		},
+		record: func() *dynamodbstreams.GetRecordsOutput {
+			pages++
+			switch pages {
+			case 1:
+				return &dynamodbstreams.GetRecordsOutput{NextShardIterator: aws.String("next")}
+			case 2:
+				return &dynamodbstreams.GetRecordsOutput{Records: []stream.Record{{}}}
+			default:
+				return &dynamodbstreams.GetRecordsOutput{}
+			}
+		},
+	}
+	topology, err := r.discoverProtectedStream(ctx, fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &ProtectedWorldShard{appender: &ProtectedWorldAppender{}, client: fixture, shardID: parent,
+		streamARN: r.streamARN, after: end, leased: &leasedWorldShard{lease: l}}
+	checkHeld := func() {
+		t.Helper()
+		if yes, err := r.parentComplete(ctx, topology, child); err != nil || yes {
+			t.Fatalf("provider ending range alone released the child: %v", err)
+		}
+	}
+	checkHeld()
+	if at, err := w.Poll(ctx); at != end || err != nil {
+		t.Fatalf("empty nonterminal page did not remain open: %v", err)
+	}
+	checkHeld()
+	if at, err := w.Poll(ctx); at != end || !errors.Is(err, ErrInvalidWorldWake) {
+		t.Fatalf("unresolved terminal did not hold: %v", err)
+	}
+	checkHeld()
+	if next, err := r.checkpoint(ctx, independent, "7"); err != nil || next.sequence != "7" {
+		t.Fatalf("blocked parent prevented advancement on independent shard: %v", err)
+	}
+	permit := &protectedShardPermit{lease: l}
+	if _, err := client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{permit.condition()},
+	}, singleAttempt); err != nil {
+		t.Fatalf("live pre-closure epoch did not authorize a transaction: %v", err)
+	}
+	if at, err := w.Poll(ctx); at != end || !errors.Is(err, ErrProtectedShardClosed) {
+		t.Fatalf("empty clean terminal did not durably complete the parent: %v", err)
+	}
+	restart, err := newProtectedShardLeases(r.client, r.controlTable, r.sourceTable, r.streamARN, r.clockSkew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if yes, err := restart.parentComplete(ctx, topology, child); err != nil || !yes {
+		t.Fatalf("fresh worker could not confirm parent completion: %v", err)
+	}
+	trimmed := protectedStreamTopology{child: {parent: parent}}
+	if yes, err := restart.parentComplete(ctx, trimmed, child); err != nil || !yes {
+		t.Fatalf("trimmed topology lost the durable parent proof: %v", err)
+	}
+	trimmed[child] = protectedStreamShard{parent: "unrecorded-parent"}
+	if yes, err := restart.parentComplete(ctx, trimmed, child); err != nil || yes {
+		t.Fatalf("unrecorded trimmed parent was treated as complete: %v", err)
+	}
+	_, err = client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{permit.condition()},
+	}, singleAttempt)
+	var denied *types.TransactionCanceledException
+	if !errors.As(err, &denied) {
+		t.Fatalf("pre-closure epoch still authorized a transaction: %v", err)
+	}
+	if _, err := restart.acquire(ctx, parent, "replacement", term); !errors.Is(err, ErrProtectedShardClosed) {
+		t.Fatalf("terminal parent could be reclaimed: %v", err)
+	}
+	if _, err := r.checkpoint(ctx, l, "11"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("pre-closure capability could overwrite a terminal row: %v", err)
+	}
+	t.Log("Signed control storage retained the closed parent after an injected terminal iterator and held unconfirmed lineage")
 }
