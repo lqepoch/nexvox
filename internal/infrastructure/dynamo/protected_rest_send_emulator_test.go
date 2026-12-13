@@ -256,7 +256,7 @@ func exerciseOwnedProtectedRESTSend(t *testing.T, hostOwnsStream bool) {
 	if hostOwnsStream {
 		ownedAuth, err := identity.StartCognitoLocal(hostCtx, identity.Config{
 			Cognito: cognitoConfigForLocalHost(cognito, external.Issuer), Tenant: tenant, Resolver: directory,
-			RefreshInterval: 30 * time.Second, RefreshTimeout: time.Second, BindingTimeout: time.Second, MaxBindingAge: time.Second,
+			RefreshInterval: 30 * time.Second, RefreshTimeout: time.Second, BindingTimeout: time.Second, MaxBindingAge: 30 * time.Second,
 		}, cognito.emulator)
 		if err != nil {
 			t.Fatal("the local host could not start the shared Cognito authenticator", err)
@@ -343,10 +343,15 @@ func exerciseOwnedProtectedRESTSend(t *testing.T, hostOwnsStream bool) {
 		return data
 	}
 	var issued struct {
-		Token string `json:"sessionToken"`
+		Token  string    `json:"sessionToken"`
+		Expiry time.Time `json:"expiresAt"`
 	}
+	exchanged := time.Now()
 	if err := json.Unmarshal(post(httpapi.ProtectedExchangePath, cognito.token, "", `{"characterId":"protected-character"}`, http.StatusCreated), &issued); err != nil || issued.Token == "" {
 		t.Fatal("the Cognito-to-protected-session exchange did not issue a bearer")
+	}
+	if hostOwnsStream && (issued.Expiry.Before(exchanged.Add(20*time.Second)) || issued.Expiry.After(time.Now().Add(30*time.Second))) {
+		t.Fatal("the formal stream host did not issue its bounded session lifetime")
 	}
 	topic, err := worldruntime.AudienceTopic(route, 1)
 	if err != nil {
