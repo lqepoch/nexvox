@@ -42,7 +42,7 @@ func runAWSEmulator(ctx context.Context, root, directory string, output io.Write
 	// 复用已验证的现有集成测试，不再增加一套测试。
 	cmd := exec.Command(goPath, "test", "-mod=readonly", "-race", "-count=1", "-v", "-timeout=80s",
 		"./internal/infrastructure/dynamo", "./internal/app/localchat", "-run",
-		"^(TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions|TestDynamoDBLocalProtectedSessionAuthorityThroughREST|TestAWSEmulatorProtectedWorldSendFencing|TestDynamoDBLocalAuthorizedSendAcceptance)$")
+		"^(TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions|TestDynamoDBLocalProtectedSessionAuthorityThroughREST|TestAWSEmulatorProtectedWorldSendFencing|TestAWSEmulatorProtectedRESTSend|TestDynamoDBLocalAuthorizedSendAcceptance)$")
 	cmd.Dir, cmd.Stdout, cmd.Stderr = root, output, output
 	cmd.Env = append(systemEnv(), "HOME="+work, "USERPROFILE="+work, "TMPDIR="+work, "TMP="+work, "TEMP="+work,
 		"GOCACHE="+caches.GOCACHE, "GOMODCACHE="+caches.GOMODCACHE, "GOTOOLCHAIN=local",

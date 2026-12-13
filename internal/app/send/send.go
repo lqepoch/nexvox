@@ -104,6 +104,7 @@ type Service struct {
 	authorize Authorizer
 	append    Appender
 	config    Config
+	protected bool
 }
 
 // New requires explicit policy, storage, and a bounded time/ID configuration.
@@ -170,6 +171,9 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 		return Result{}, errors.Join(ErrUnavailable, err)
 	}
 	if policyErr != nil {
+		if s.protected && errors.Is(policyErr, ErrUnavailable) {
+			return Result{}, ErrUnavailable
+		}
 		// Upstream details may contain credential or authority data.
 		// 上游错误细节可能包含凭证或权限数据。
 		return Result{}, ErrDenied
@@ -199,6 +203,8 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 		return Result{}, limited
 	case errors.Is(appendErr, ErrConflict):
 		return Result{}, ErrConflict
+	case errors.Is(appendErr, ErrDenied) && s.protected:
+		return Result{}, ErrDenied
 	case appendErr != nil:
 		return Result{}, ErrUnavailable
 	}

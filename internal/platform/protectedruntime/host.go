@@ -22,6 +22,8 @@ import (
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/send"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
@@ -61,12 +63,22 @@ type Config struct {
 	// 零值保留监听端口；显式 443 时 Host 和 Origin 不带端口。
 	AdvertisedHTTPSPort uint16
 	Diagnostics         httpapi.SendDiagnostics
+	WorldSend           *WorldSendConfig
 	Exchange            time.Duration
 	ReadHeader          time.Duration
 	ReadRequest         time.Duration
 	Write               time.Duration
 	Idle                time.Duration
 	Drain               time.Duration
+}
+
+// WorldSendConfig opts into local protected REST send; it never enables direct realtime publishing.
+// WorldSendConfig 显式启用本地受保护 REST 发送；不启用直接实时发布。
+type WorldSendConfig struct {
+	Authorize send.ProtectedAuthorizer
+	Append    send.ProtectedAppender
+	Settings  send.Config
+	Timeout   time.Duration
 }
 
 // Host owns one local protected ingress listener; it never offers fanout or recovery.
@@ -109,6 +121,17 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if err != nil {
 		return nil, ErrConfig
 	}
+	var sendIngress http.Handler
+	if cfg.WorldSend != nil {
+		w := cfg.WorldSend
+		if absentOwner(w.Authorize) || absentOwner(w.Append) || w.Timeout <= 0 || w.Timeout >= cfg.Write {
+			return nil, ErrConfig
+		}
+		sendIngress, err = worldruntime.NewProtectedIngress(sessions, w.Authorize, w.Append, w.Settings, w.Timeout, cfg.Diagnostics)
+		if err != nil {
+			return nil, ErrConfig
+		}
+	}
 	var phase lifecycle.Lifecycle
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
@@ -146,6 +169,29 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		defer done()
 		exchange.ServeHTTP(w, r)
 	}))
+	if sendIngress != nil {
+		mux.Handle(httpapi.SendMessagePath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			if authority.Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			done, ok := phase.Admit()
+			if !ok {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			defer done()
+			request, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stop := context.AfterFunc(authority, cancel)
+			defer stop()
+			if authority.Err() != nil {
+				cancel()
+			}
+			sendIngress.ServeHTTP(w, r.WithContext(request))
+		}))
+	}
 	mux.Handle("GET "+websocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil || phase.State() != lifecycle.Ready {
 			w.WriteHeader(http.StatusServiceUnavailable)

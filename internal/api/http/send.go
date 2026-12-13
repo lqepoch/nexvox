@@ -109,9 +109,16 @@ type SendDiagnostics interface {
 	TryLog(logging.Event)
 }
 
+// SendBinder authenticates a caller and returns a sender bound to that request's authority.
+// SendBinder 认证调用方并返回与该请求权威绑定的发送器。
+type SendBinder interface {
+	BindSend(context.Context, string) (Actor, Sender, error)
+}
+
+type bindSend func(context.Context, string) (Actor, Sender, error)
+
 type sendHandler struct {
-	auth        Authenticator
-	sender      Sender
+	bind        bindSend
 	timeout     time.Duration
 	diagnostics SendDiagnostics
 }
@@ -132,7 +139,22 @@ func NewSendHandlerWithDiagnostics(auth Authenticator, sender Sender, timeout ti
 	if auth == nil || sender == nil || timeout <= 0 {
 		return nil, ErrUnavailable
 	}
-	return &sendHandler{auth: auth, sender: sender, timeout: timeout, diagnostics: recorder}, nil
+	return &sendHandler{
+		bind: func(ctx context.Context, bearer string) (Actor, Sender, error) {
+			actor, err := auth.Authenticate(ctx, bearer)
+			return actor, sender, err
+		},
+		timeout: timeout, diagnostics: recorder,
+	}, nil
+}
+
+// NewBoundSendHandler preserves the v1 POST contract with request-bound authority.
+// NewBoundSendHandler 用请求绑定的权威保留 v1 POST 契约。
+func NewBoundSendHandler(binder SendBinder, timeout time.Duration, recorder SendDiagnostics) (http.Handler, error) {
+	if binder == nil || timeout <= 0 {
+		return nil, ErrUnavailable
+	}
+	return &sendHandler{bind: binder.BindSend, timeout: timeout, diagnostics: recorder}, nil
 }
 
 func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +172,7 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
 	defer cancel()
-	actor, err := h.auth.Authenticate(ctx, raw)
+	actor, sender, err := h.bind(ctx, raw)
 	if ctx.Err() != nil {
 		h.writeFailure(w, ErrUnavailable)
 		return
@@ -163,7 +185,7 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if actor.Tenant.String() == "" || strings.TrimSpace(actor.Subject) == "" {
+	if actor.Tenant.String() == "" || strings.TrimSpace(actor.Subject) == "" || sender == nil {
 		h.writeFailure(w, ErrUnauthenticated)
 		return
 	}
@@ -191,7 +213,7 @@ func (h *sendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeFailure(w, ErrUnavailable)
 		return
 	}
-	receipt, err := h.sender.SendMessage(ctx, SendCommand{Actor: actor, Channel: key, IdempotencyKey: id, Body: body})
+	receipt, err := sender.SendMessage(ctx, SendCommand{Actor: actor, Channel: key, IdempotencyKey: id, Body: body})
 	// Suppress the late response, not a possible commit. Only a later caller
 	// retry with the same logical request and key can recover that receipt.
 	// 隐藏迟到的响应，不撤销可能已提交的接收；调用方随后使用相同逻辑请求和键才可恢复回执。
