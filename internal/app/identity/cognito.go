@@ -136,10 +136,7 @@ func StartCognito(parent context.Context, cfg Config) (*Authenticator, error) {
 	}
 	return start(parent, cfg, verifier, func(owner context.Context) (refreshPort, error) {
 		return cognito.NewJWKSLoader(owner, verifier)
-	}, time.Now, func(d time.Duration) (<-chan time.Time, func()) {
-		t := time.NewTicker(d)
-		return t.C, t.Stop
-	})
+	}, time.Now, realCognitoTicks)
 }
 
 func configValid(cfg Config) bool {

@@ -33,6 +33,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/identity/cognito"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
 	adapter "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
@@ -180,11 +181,20 @@ func exerciseOwnedProtectedRESTSend(t *testing.T, hostOwnsStream bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	revocationOwner, err := NewLocalProtectedRevocationOwner(authorityTable, client, actor, sessionrevocation.Config{
-		AuthorityTimeout: time.Second, ReconcileTimeout: time.Second,
-		Registry: sessionregistry.Config{GlobalLimit: 4, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second,
-			RetryDelay: time.Second, FreshnessLease: 3 * time.Second, Now: time.Now},
-	})
+	registryConfig := sessionregistry.Config{GlobalLimit: 4, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second,
+		RetryDelay: time.Second, FreshnessLease: 3 * time.Second, Now: time.Now}
+	var registry *sessionregistry.Registry
+	if hostOwnsStream {
+		registry, err = authority.NewReadOnlyLocalRegistry(tenant, registryConfig)
+	} else {
+		var mutationOwner *sessionrevocation.Owner
+		mutationOwner, err = NewLocalProtectedRevocationOwner(authorityTable, client, actor, sessionrevocation.Config{
+			AuthorityTimeout: time.Second, ReconcileTimeout: time.Second, Registry: registryConfig,
+		})
+		if err == nil {
+			registry = mutationOwner.Registry()
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,16 +252,34 @@ func exerciseOwnedProtectedRESTSend(t *testing.T, hostOwnsStream bool) {
 			}, nil
 		}
 	}
+	var accountAuth identity.CognitoAccount = durableProtectedAccountFixture{cognito.verifier, directory}
+	if hostOwnsStream {
+		ownedAuth, err := identity.StartCognitoLocal(hostCtx, identity.Config{
+			Cognito: cognitoConfigForLocalHost(cognito, external.Issuer), Tenant: tenant, Resolver: directory,
+			RefreshInterval: 30 * time.Second, RefreshTimeout: time.Second, BindingTimeout: time.Second, MaxBindingAge: time.Second,
+		}, cognito.emulator)
+		if err != nil {
+			t.Fatal("the local host could not start the shared Cognito authenticator", err)
+		}
+		t.Cleanup(func() {
+			drain, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			if err := ownedAuth.Close(drain); err != nil {
+				t.Error(err)
+			}
+		})
+		accountAuth = ownedAuth
+	}
 	host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
-		Accounts: durableProtectedAccountFixture{cognito.verifier, directory}, Sessions: authority,
+		Accounts: accountAuth, Sessions: authority,
 		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
 		// Subscription permission alone must never authorize a send.
 		// 仅凭订阅权限绝不能获得发送资格。
 		Authorize:   worldSubs.Authorize,
 		Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
-		LocalRevocations: revocationOwner,
-		IdleRecheck:      &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 4},
+		LocalRegistry: registry,
+		IdleRecheck:   &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 4},
 		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience, Broker: broker, Dispatch: dispatch, Stream: prepareStream,
 			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond}},
 		WorldSend: &protectedruntime.WorldSendConfig{
@@ -1068,4 +1096,8 @@ func exerciseOwnedProtectedRESTSend(t *testing.T, hostOwnsStream bool) {
 		t.Fatal("host Wait returned before the owned reader exited")
 	}
 	t.Log("Cognito PKCE identity exchanged to an opaque session, with revisioned WSS and independent fenced REST")
+}
+
+func cognitoConfigForLocalHost(token *emulatorAccessToken, issuer string) cognito.Config {
+	return cognito.Config{Issuer: issuer, ClientID: token.clientID, RequiredScopes: []string{testCognitoScope}, MaxKeyAge: 2 * time.Minute}
 }

@@ -33,6 +33,8 @@ type emulatorAccessToken struct {
 	verifier *cognito.Verifier
 	token    string
 	identity cognito.Identity
+	clientID string
+	emulator *localfixture.AWSEmulator
 }
 
 func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
@@ -131,7 +133,7 @@ func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
 		t.Fatal("Cognito verifier accepted an ID token for application admission")
 	}
 	t.Log("Verified the unchanged AWS Emulator Cognito PKCE access token and required chat scope")
-	return &emulatorAccessToken{verifier: verifier, token: token, identity: external}
+	return &emulatorAccessToken{verifier: verifier, token: token, identity: external, clientID: clientID, emulator: emulator}
 }
 
 type fixturePKCETokens struct {

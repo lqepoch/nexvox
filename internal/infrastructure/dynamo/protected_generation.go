@@ -116,6 +116,15 @@ func NewLocalProtectedRevocationOwner(table string, client SessionAuthorityClien
 	return sessionrevocation.NewWithGenerationReader(writer, reader, cfg)
 }
 
+// NewReadOnlyLocalRegistry builds the serving registry without a generation mutation capability.
+// NewReadOnlyLocalRegistry 构建不具备会话代次修改权限的服务注册表。
+func (s *SessionAuthority) NewReadOnlyLocalRegistry(tenant channel.TenantID, cfg sessionregistry.Config) (*sessionregistry.Registry, error) {
+	if s == nil || tenant.String() == "" {
+		return nil, identity.ErrInvalidConfig
+	}
+	return sessionregistry.New(protectedTenantGenerationReader{authority: s, tenant: tenant}, cfg)
+}
+
 type protectedTenantGenerationReader struct {
 	authority *SessionAuthority
 	tenant    channel.TenantID
