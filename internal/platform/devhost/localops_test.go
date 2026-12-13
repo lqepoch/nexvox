@@ -29,7 +29,7 @@ import (
 func TestLocalCommandAdmissionClosesBeforeDrainCompletes(t *testing.T) {
 	var phase lifecycle.Lifecycle
 	started, release, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	handler := commandAdmission(&phase, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := commandAdmission(t.Context(), &phase, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		close(started)
 		<-release
 	}))
@@ -52,7 +52,7 @@ func TestLocalCommandAdmissionClosesBeforeDrainCompletes(t *testing.T) {
 		t.Fatal("draining command still admitted a new request")
 	}
 	socket := httptest.NewRecorder()
-	socketAdmission(&phase, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	socketAdmission(t.Context(), &phase, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("draining command delegated a socket upgrade")
 	})).ServeHTTP(socket, httptest.NewRequest(http.MethodGet, socketPath, nil))
 	if socket.Code != http.StatusServiceUnavailable {
