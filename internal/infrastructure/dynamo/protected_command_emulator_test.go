@@ -1,0 +1,223 @@
+package dynamo
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/centrifugal/protocol"
+	"github.com/gorilla/websocket"
+
+	httpapi "github.com/lqepoch/nexvox/internal/api/http"
+	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
+)
+
+func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
+	}
+	binary := os.Getenv("NEXVOX_PROTECTED_COMMAND")
+	brokerBinary := os.Getenv("NEXVOX_DYNAMO_VALKEY_SERVER")
+	if binary == "" || brokerBinary == "" || os.Getenv(localfixture.AWSEmulatorDirEnv) == "" {
+		t.Skip("requires signed local AWS Emulator, TLS Valkey and the locally built formal executable")
+	}
+	if !filepath.IsAbs(binary) {
+		t.Fatal("formal executable is not an owned absolute path")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 22*time.Second)
+	defer cancel()
+	external := ownedEmulatorAccessToken(t)
+	client, closeDynamo, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeDynamo)
+	authority, directory, messages := localfixture.Table(t, ctx, client), localfixture.Table(t, ctx, client), localfixture.TableWithGenerationStream(t, ctx, client)
+	tenant, _ := channel.ParseTenantID("command-tenant")
+	world, _ := channel.ParseWorldID("command-world")
+	room, _ := channel.ParseChannelID("command-room")
+	route, _ := channel.NewWorldChannelKey(tenant, world, room)
+	account, _ := identity.ParseUserID("command-account")
+	character, _ := message.ParseID("command-character")
+	actor := identity.ProtectedActor{Tenant: tenant, World: world, Account: account, Character: character, Generation: 1, Revision: 1}
+	expires := protectedInt(time.Now().Add(time.Minute).UnixNano())
+	active := &types.AttributeValueMemberBOOL{Value: true}
+	actorKey := protectedBindingKey(tenant, account)
+	actorRow := protectedActorItem(actor)
+	actorRow["pk"], actorRow["sk"], actorRow["schema"], actorRow["active"], actorRow["valid_ns"] = actorKey["pk"], actorKey["sk"], str(bindingSchema), active, expires
+	subject := identity.IssuerSubject{Issuer: external.identity.Issuer, Subject: external.identity.Subject}
+	dirKey := cognitoBindingKey(subject)
+	dirRow := map[string]types.AttributeValue{"pk": dirKey["pk"], "sk": dirKey["sk"], "schema": str(cognitoBindingSchema),
+		"issuer": str(subject.Issuer), "subject": str(subject.Subject), "tenant": str(tenant.String()), "account": str(account.String()), "active": active, "valid_ns": expires}
+	for table, row := range map[string]map[string]types.AttributeValue{authority: actorRow, directory: dirRow} {
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, kind := range []WorldGrantAction{WorldGrantSubscribe, WorldGrantSend} {
+		grant, err := NewProtectedWorldGrantOwner(authority, route, kind, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := grant.Set(ctx, 0, true); err != nil || got != 1 {
+			t.Fatal("owned grant was not provisioned", err)
+		}
+	}
+	_, arn, shard, closeStreams := openOwnedTableStream(t, ctx, messages)
+	defer closeStreams()
+	valkey := launchOwnedProtectedClaimBroker(t, ctx, brokerBinary)
+	cert, trust := ownedProtectedTLS(t)
+	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := subject.Issuer[strings.LastIndex(subject.Issuer, "/")+1:]
+	cfg, err := json.Marshal(map[string]string{
+		"emulator_directory": os.Getenv(localfixture.AWSEmulatorDirEnv), "listen": "127.0.0.1:0",
+		"tenant": tenant.String(), "world": world.String(), "channel": room.String(),
+		"authority_table": authority, "directory_table": directory, "messages_table": messages,
+		"pool": pool, "client_id": external.clientID, "scope": testCognitoScope, "stream_arn": arn, "shard": shard,
+		"certificate_pem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})),
+		"private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})),
+		"broker_endpoint": valkey.endpoint, "broker_ca_pem": valkey.ca, "broker_namespace": "protected-world-command",
+		"broker_username": "default", "broker_password": valkey.password,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errOut bytes.Buffer
+	cmd := exec.CommandContext(ctx, binary, "--mode", "protected-emulator", "--stdin-config")
+	cmd.Stdin, cmd.Stderr = bytes.NewReader(cfg), &errOut
+	stdout, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		t.Fatal("could not start the actual command")
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	const marker = "protected emulator listening on https://"
+	address, ok := strings.CutPrefix(strings.TrimSpace(line), marker)
+	if err != nil || !ok || !strings.HasPrefix(address, "127.0.0.1:") {
+		t.Fatal("actual protected command did not bind the required local profile", err)
+	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: trust, MinVersion: tls.VersionTLS13},
+		DialContext: func(ctx context.Context, n, target string) (net.Conn, error) {
+			if n != "tcp" || target != address {
+				return nil, errors.New("non-owned test address")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp4", address)
+		}}
+	t.Cleanup(transport.CloseIdleConnections)
+	httpClient := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	post := func(path, token, idem, content string, expect int) map[string]any {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+address+path, strings.NewReader(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		if idem != "" {
+			req.Header.Set("Idempotency-Key", idem)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != expect {
+			t.Fatalf("the real command returned %d, wanted %d", resp.StatusCode, expect)
+		}
+		out := make(map[string]any)
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	started := time.Now()
+	exchange := post(httpapi.ProtectedExchangePath, external.token, "", `{"characterId":"command-character"}`, http.StatusCreated)
+	token, _ := exchange["sessionToken"].(string)
+	expiryText, _ := exchange["expiresAt"].(string)
+	expiry, err := time.Parse(time.RFC3339Nano, expiryText)
+	if token == "" || err != nil || expiry.Before(started.Add(20*time.Second)) || expiry.After(time.Now().Add(30*time.Second)) {
+		t.Fatal("actual command did not exchange the Cognito credential within the bounded local session lifetime")
+	}
+	dialer := websocket.Dialer{TLSClientConfig: transport.TLSClientConfig.Clone(), NetDialContext: transport.DialContext, Subprotocols: []string{"centrifuge-json"}}
+	socket, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	_ = socket.SetReadDeadline(time.Now().Add(6 * time.Second))
+	read := func() *protocol.Reply {
+		t.Helper()
+		kind, data, err := socket.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("native command wire did not respond", err)
+		}
+		reply, err := protocol.NewJSONReplyDecoder(data).Decode()
+		if err != nil || reply == nil {
+			t.Fatal("invalid native reply", err)
+		}
+		return reply
+	}
+	command := func(x *protocol.Command) *protocol.Reply {
+		t.Helper()
+		data, err := protocol.NewJSONCommandEncoder().Encode(x)
+		if err != nil || socket.WriteMessage(websocket.TextMessage, data) != nil {
+			t.Fatal("native command could not be written")
+		}
+		reply := read()
+		if reply.Id != x.Id {
+			t.Fatal("native reply id mismatch")
+		}
+		return reply
+	}
+	if c := command(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: token}}); c.Connect == nil || c.Error != nil {
+		t.Fatal("formal command rejected its protected session")
+	}
+	topic, _ := worldruntime.AudienceTopic(route, 1)
+	if s := command(&protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topic}}); s.Subscribe == nil || s.Error != nil {
+		t.Fatal("formal command rejected its exact audience grant")
+	}
+	if s := command(&protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: "foreign"}}); s.Error == nil {
+		t.Fatal("formal command admitted an unrelated topic")
+	}
+	id, _ := post("/v1/tenants/command-tenant/worlds/command-world/channels/command-room/messages", token, "owned-command-delivery", `{"body":"native command exact body"}`, http.StatusAccepted)["messageId"].(string)
+	frame := read()
+	if id == "" || frame.Push == nil || frame.Push.Channel != topic || frame.Push.Pub == nil ||
+		!bytes.Contains(frame.Push.Pub.Data, []byte(id)) || !bytes.Contains(frame.Push.Pub.Data, []byte("native command exact body")) {
+		t.Fatal("formal command did not deliver the accepted receipt")
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = socket.ReadMessage()
+	var closed *websocket.CloseError
+	if !errors.As(err, &closed) || closed.Code != 3001 {
+		t.Fatal("formal command did not perform native graceful closure", err)
+	}
+	if err := cmd.Wait(); err != nil || errOut.Len() != 0 {
+		t.Fatal("formal command did not terminate cleanly", err)
+	}
+	t.Log("Built formal executable served and drained the owned Cognito, DynamoDB Streams, TLS Valkey and WebSocket profile")
+}

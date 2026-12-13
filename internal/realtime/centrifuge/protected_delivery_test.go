@@ -122,6 +122,13 @@ func TestProtectedTransportWriteFiltersFencedNativeSocket(t *testing.T) {
 				c := &ownedWriteSocket{conn: socket, wire: wire}
 				c.command(t, &protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: token}})
 				c.command(t, &protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topic}})
+				// A later command on this same reader witnesses release of the
+				// subscription buffer before the fixture publishes once.
+				// 同一读取器的后续命令证明订阅缓冲区已释放，随后夹具仅发布一次。
+				denied := c.exchange(t, &protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: "non-member"}})
+				if denied.Error == nil || denied.Subscribe != nil {
+					t.Fatal("the native readiness witness unexpectedly subscribed")
+				}
 				return c
 			}
 			fenced, unaffected := open("target-fixture"), open("peer-fixture")
@@ -142,7 +149,7 @@ func TestProtectedTransportWriteFiltersFencedNativeSocket(t *testing.T) {
 			publish(`{"event":"after-2"}`)
 			unaffected.publication(t, topic, `{"event":"after-1"}`)
 			unaffected.publication(t, topic, `{"event":"after-2"}`)
-			fenced.command(t, &protocol.Command{Id: 3, Unsubscribe: &protocol.UnsubscribeRequest{Channel: topic}})
+			fenced.command(t, &protocol.Command{Id: 4, Unsubscribe: &protocol.UnsubscribeRequest{Channel: topic}})
 			if blocked.Load() != 2 || registry.Stats().Occupancy != 2 {
 				t.Fatal("expected both publications to be filtered at the writer while the socket stayed open")
 			}
@@ -158,6 +165,14 @@ type ownedWriteSocket struct {
 
 func (s *ownedWriteSocket) command(t *testing.T, command *protocol.Command) {
 	t.Helper()
+	reply := s.exchange(t, command)
+	if reply.Error != nil || reply.Push != nil {
+		t.Fatal("expected a successful response without a stale publication")
+	}
+}
+
+func (s *ownedWriteSocket) exchange(t *testing.T, command *protocol.Command) *protocol.Reply {
+	t.Helper()
 	if err := s.conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -170,9 +185,10 @@ func (s *ownedWriteSocket) command(t *testing.T, command *protocol.Command) {
 		t.Fatal("could not send the native command")
 	}
 	reply := s.reply(t)
-	if reply.Id != command.Id || reply.Error != nil || reply.Push != nil {
-		t.Fatal("expected a successful response without a stale publication")
+	if reply.Id != command.Id || reply.Push != nil {
+		t.Fatal("expected the exact command response without a stale publication")
 	}
+	return reply
 }
 
 func (s *ownedWriteSocket) publication(t *testing.T, topic, body string) {

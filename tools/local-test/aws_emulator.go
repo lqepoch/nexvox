@@ -61,7 +61,18 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, output 
 		// 正式宿主用例现在也完成自有 TLS 中间件往返。
 		steps[0][0] = "-timeout=90s"
 		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath, "NEXVOX_VALKEY_TLS_CLUSTER_SERVER="+valkeyPath)
-		steps = append(steps, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
+		formalBinary := filepath.Join(work, "nexvox-protected-emulator")
+		if runtime.GOOS == "windows" {
+			formalBinary += ".exe"
+		}
+		build := exec.Command(goPath, "build", "-mod=readonly", "-o", formalBinary, "./cmd/nexvox")
+		build.Dir, build.Env, build.Stdout, build.Stderr = root, env, output, output
+		if err := runOwned(ctx, build); err != nil {
+			return errors.New("could not build the actual protected emulator command")
+		}
+		env = append(env, "NEXVOX_PROTECTED_COMMAND="+formalBinary)
+		steps = append(steps, []string{"-timeout=25s", "./internal/infrastructure/dynamo",
+			"-run", "^TestAWSEmulatorProtectedNativeCommand$"}, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedRESTSendHostStream$"}, valkeyBaselineArgs(true), []string{"-timeout=20s", "./internal/realtime/centrifuge/valkey",
 			"-run", "^TestOwnedProtectedValkeyProfileRequiresExclusiveTLSAndCredentials$"})
 	}

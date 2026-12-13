@@ -44,4 +44,5 @@ NexVox.
 - [ADR index](docs/adr/README.md)
 - [Development](docs/development/workflow.md)
 - [Local development demo](docs/development/local-demo.md)
+- [Run the protected service with local AWS Emulator](docs/development/protected-emulator.md)
 - [Roadmap and workstreams](https://github.com/lqepoch/nexvox/issues/1)

@@ -102,10 +102,14 @@ func checkSource(path string, source []byte) ([]string, error) {
 				}
 				if len(n.Args) == 2 && sel(n.Fun, "fmt", "Fprintln") {
 					switch {
-					case path == "cmd/nexvox/main.go" && f.Name.Name == "run" && isName(n.Args[0], "errOut"):
+					case path == "cmd/nexvox/main.go" && f.Name.Name == "runInput" && isParameter(n.Args[0], f, "errOut"):
+						// The command owns fixed protocol statuses, not arbitrary diagnostics.
+						// 该命令只拥有固定协议状态，不负责输出任意诊断。
 						switch {
 						case isLiteral(n.Args[1], token.STRING, `"use --mode local --fixture <owner-only JSON file> [--bind <literal loopback>]"`),
-							isLiteral(n.Args[1], token.STRING, `"runtime mode unavailable; currently supported: local"`):
+							isLiteral(n.Args[1], token.STRING, `"runtime mode unavailable; currently supported: local, protected-emulator"`),
+							isLiteral(n.Args[1], token.STRING, `"use --mode protected-emulator --stdin-config"`),
+							isLiteral(n.Args[1], token.STRING, `"protected emulator startup or runtime failed"`):
 							exempt[n.Fun] = true
 						}
 					case path == "cmd/nexvox/main.go" && f.Name.Name == "verifyDeployment":
@@ -288,5 +292,24 @@ func ` + tc.function + `() { _ = &http.Server{` + tc.field + `: log.New(` + tc.w
 				t.Fatalf("unexpected discard exception: %v %v", err, problems)
 			}
 		})
+	}
+}
+
+func TestProtectedEmulatorCommandGuardAllowsOnlyFixedProtocolStatus(t *testing.T) {
+	for _, tc := range []struct {
+		statement string
+		want      int
+	}{
+		{`fmt.Fprintln(errOut, "protected emulator startup or runtime failed")`, 0},
+		{`fmt.Fprintln(errOut, detail)`, 1},
+		{`fmt.Fprintln(out, "protected emulator startup or runtime failed")`, 1},
+		{`fmt.Fprintln(errOut, "a different startup detail")`, 1},
+	} {
+		src := "package main\nimport (\"io\"; \"fmt\")\nfunc runInput(errOut, out io.Writer, detail string) {" +
+			tc.statement + "}"
+		got, err := checkSource("cmd/nexvox/main.go", []byte(src))
+		if err != nil || len(got) != tc.want {
+			t.Fatalf("guard returned %d diagnostics, want %d: %v", len(got), tc.want, err)
+		}
 	}
 }
