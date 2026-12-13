@@ -16,6 +16,8 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
@@ -50,13 +52,16 @@ type Config struct {
 	Session     identity.SessionConfig
 	Authorize   func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error
 	Certificate tls.Certificate
-	Diagnostics httpapi.SendDiagnostics
-	Exchange    time.Duration
-	ReadHeader  time.Duration
-	ReadRequest time.Duration
-	Write       time.Duration
-	Idle        time.Duration
-	Drain       time.Duration
+	// DirectTLSName opts the owned loopback listener into exact DNS Host and SNI.
+	// DirectTLSName 让自有回环监听器显式使用确切的 DNS Host 与 SNI。
+	DirectTLSName string
+	Diagnostics   httpapi.SendDiagnostics
+	Exchange      time.Duration
+	ReadHeader    time.Duration
+	ReadRequest   time.Duration
+	Write         time.Duration
+	Idle          time.Duration
+	Drain         time.Duration
 }
 
 // Host owns one local protected ingress listener; it never offers fanout or recovery.
@@ -82,7 +87,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		}
 	}()
 	addr, ok := exactLoopback(listener.Addr())
-	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(addr, cfg.Certificate, time.Now()) {
+	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(certificateName(addr, cfg.DirectTLSName), cfg.Certificate, time.Now()) {
 		return nil, ErrConfig
 	}
 	sessions, err := identity.NewProtectedSessions(cfg.Accounts, cfg.Sessions, cfg.Session)
@@ -144,7 +149,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		rt.ServeHTTP(w, r)
 	}))
 	server := &http.Server{
-		Handler: localHTTPS(addr, mux), ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
+		Handler: localHTTPS(addr, cfg.DirectTLSName, mux), ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
 		WriteTimeout: cfg.Write, IdleTimeout: cfg.Idle, MaxHeaderBytes: 16 * 1024,
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
@@ -154,9 +159,18 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	for i, der := range cert.Certificate {
 		cert.Certificate[i] = slices.Clone(der)
 	}
-	ownedTLS := tls.NewListener(listener, &tls.Config{
+	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
-	})
+	}
+	if name := cfg.DirectTLSName; name != "" {
+		tlsConfig.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if hello.ServerName != name {
+				return nil, ErrConfig
+			}
+			return nil, nil
+		}
+	}
+	ownedTLS := tls.NewListener(listener, tlsConfig)
 	if ctx.Err() != nil || !phase.MarkReady() {
 		return nil, ErrConfig
 	}
@@ -235,7 +249,8 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 func validConfig(c Config) bool {
 	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
 		absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
-		c.Exchange > 5*time.Second || c.Exchange > c.Write || c.ReadHeader > c.ReadRequest {
+		c.Exchange > 5*time.Second || c.Exchange > c.Write || c.ReadHeader > c.ReadRequest ||
+		c.DirectTLSName != "" && !validDirectTLSName(c.DirectTLSName) {
 		return false
 	}
 	for _, budget := range []time.Duration{c.Exchange, c.ReadHeader, c.ReadRequest, c.Write, c.Idle, c.Drain} {
@@ -266,7 +281,35 @@ func absentOwner(owner any) bool {
 	}
 }
 
-func validCertificate(addr netip.AddrPort, cfg tls.Certificate, now time.Time) bool {
+func certificateName(addr netip.AddrPort, directName string) string {
+	if directName != "" {
+		return directName
+	}
+	return addr.Addr().String()
+}
+
+func validDirectTLSName(name string) bool {
+	if len(name) < 3 || len(name) > 253 || !strings.Contains(name, ".") {
+		return false
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validCertificate(name string, cfg tls.Certificate, now time.Time) bool {
 	key, ok := cfg.PrivateKey.(crypto.Signer)
 	if !ok || absentOwner(key) {
 		return false
@@ -281,7 +324,7 @@ func validCertificate(addr netip.AddrPort, cfg tls.Certificate, now time.Time) b
 			leaf = cert
 		}
 	}
-	if leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.VerifyHostname(addr.Addr().String()) != nil {
+	if leaf == nil || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.VerifyHostname(name) != nil {
 		return false
 	}
 	actual, err := x509.MarshalPKIXPublicKey(key.Public())
@@ -289,12 +332,17 @@ func validCertificate(addr netip.AddrPort, cfg tls.Certificate, now time.Time) b
 	return err == nil && certErr == nil && bytes.Equal(actual, wanted)
 }
 
-func localHTTPS(addr netip.AddrPort, next http.Handler) http.Handler {
-	host, origin := addr.String(), "https://"+addr.String()
+func localHTTPS(addr netip.AddrPort, name string, next http.Handler) http.Handler {
+	host := addr.String()
+	if name != "" {
+		host = net.JoinHostPort(name, strconv.Itoa(int(addr.Port())))
+	}
+	origin := "https://" + host
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer, err := netip.ParseAddrPort(r.RemoteAddr)
 		origins := r.Header.Values("Origin")
-		if err != nil || !peer.Addr().IsLoopback() || r.TLS == nil || !transporthost.MatchesDirectAuthority(r, host) ||
+		if err != nil || !peer.Addr().IsLoopback() || r.TLS == nil || name != "" && r.TLS.ServerName != name ||
+			!transporthost.MatchesDirectAuthority(r, host) ||
 			len(origins) > 1 || len(origins) == 1 && origins[0] != origin {
 			w.Header().Set("Cache-Control", "private, no-store")
 			w.WriteHeader(http.StatusForbidden)
