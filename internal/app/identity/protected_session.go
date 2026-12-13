@@ -245,6 +245,12 @@ func (s *ProtectedSessions) Validate(ctx context.Context, token string) (ActiveS
 	return active, nil
 }
 
+// OwnsReference reports exact issuer-instance provenance; it is not a freshness decision.
+// OwnsReference 判断引用是否来自同一个签发实例，不代表凭据仍然有效。
+func (s *ProtectedSessions) OwnsReference(ref SessionReference) bool {
+	return s != nil && ref.owner == s
+}
+
 // Bind validates the bearer once and seals the exact issued row and ingress deadline.
 // Bind 校验一次凭据，并封存确切签发行及入口时限。
 func (s *ProtectedSessions) Bind(ctx context.Context, token string) (SessionReference, error) {

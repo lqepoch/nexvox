@@ -79,15 +79,12 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	defer source.Close()
 	client := dynamodb.NewFromConfig(source.SDK())
 	streamClient := dynamodbstreams.NewFromConfig(source.SDK())
-	authority, err := dynamo.NewSessionAuthority(c.AuthorityTable, client)
+	tables, err := dynamo.NewRuntimeTables(client, c.AuthorityTable, c.MessagesTable)
 	if err != nil {
 		return errConfig
 	}
-	messageRepo, err := dynamo.NewRepository(client, c.MessagesTable)
-	if err != nil {
-		return errConfig
-	}
-	writer, err := dynamo.NewRouteFencedProtectedWorldAppender(messageRepo, c.AuthorityTable)
+	authority := tables.Authority
+	writer, err := dynamo.NewRouteFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
 	if err != nil {
 		return errConfig
 	}

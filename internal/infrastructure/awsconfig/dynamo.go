@@ -28,10 +28,7 @@ var ErrConfiguration = errors.New("DynamoDB workload configuration unavailable")
 
 // Dynamo contains table-bound adapters. Construction is not a readiness or identity check.
 // Dynamo 包含固定表名的适配器。构建不代表就绪或身份验证。
-type Dynamo struct {
-	Authority *dynamo.SessionAuthority
-	Messages  *dynamo.Repository
-}
+type Dynamo = dynamo.RuntimeTables
 
 type loadConfig func(context.Context, ...func(*config.LoadOptions) error) (aws.Config, error)
 
@@ -78,15 +75,11 @@ func buildDynamo(ctx context.Context, target preflight.DynamoTarget, load loadCo
 	}
 
 	client := dynamoClient(sdk, target.Region)
-	auth, err := dynamo.NewSessionAuthority(target.AuthorityTable, client)
+	adapters, err := dynamo.NewRuntimeTables(client, target.AuthorityTable, target.MessageTable)
 	if err != nil {
 		return Dynamo{}, nil, ErrConfiguration
 	}
-	messages, err := dynamo.NewRepository(client, target.MessageTable)
-	if err != nil {
-		return Dynamo{}, nil, ErrConfiguration
-	}
-	return Dynamo{Authority: auth, Messages: messages}, client, nil
+	return adapters, client, nil
 }
 
 func dynamoClient(sdk aws.Config, region string) *dynamodb.Client {

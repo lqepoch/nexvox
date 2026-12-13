@@ -4,9 +4,18 @@ Phase 1 established the modular monolith, standalone local path, pinned
 providers and boundary tests. See the [repo audit](repository-audit.md) for
 the distinction between a verified component and a mounted runtime.
 
-## Phase 3 production runtime and platform integration
+## Current production convergence and release qualification
 
-The current priority and completion criteria are tracked by [#244](https://github.com/lqepoch/nexvox/issues/244) and the [shared composition decision](../adr/ADR-0019-shared-production-composition.md). Work in parallel only across reviewed, disjoint ownership:
+Follow the [#380 closure plan](https://github.com/lqepoch/nexvox/issues/380)
+and its seven acceptance packages, starting with
+[#381 shared runtime](https://github.com/lqepoch/nexvox/issues/381).
+The [#244 implementation evidence](https://github.com/lqepoch/nexvox/issues/244)
+and [shared composition decision](../adr/ADR-0019-shared-production-composition.md)
+still apply. Use the main thread and one dedicated worktree. A held gate
+does not authorize expanding emulator-only features or launching parallel
+implementation owners.
+
+The dependency order is:
 
 1. **P0-01:** extract production and devhost shared application composition; keep formal lifecycle and no fallback.
 2. **P0-02:** retained-instance Valkey recovery ([#147](https://github.com/lqepoch/nexvox/issues/147)), in parallel with composition; changed topology, intact old sockets and fresh routes have distinct evidence.
