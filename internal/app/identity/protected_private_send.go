@@ -27,7 +27,7 @@ func (r SessionReference) PrivatePairFence(ctx context.Context, pair channel.Pri
 	if _, present := pair.Other(sender); err != nil || !present {
 		return PrivatePairSession{}, ErrUnauthenticated
 	}
-	sealed, err := r.sealCurrentSend(ctx)
+	sealed, err := r.sealCurrentSession(ctx)
 	if err != nil {
 		return PrivatePairSession{}, err
 	}
@@ -63,7 +63,7 @@ func (r SessionReference) PrivateDiscoveryFence(ctx context.Context) (PrivateDis
 	if ctx == nil || r.owner == nil || r.owner.private == nil {
 		return PrivateDiscoverySession{}, ErrUnauthenticated
 	}
-	sealed, err := r.sealCurrentSend(ctx)
+	sealed, err := r.sealCurrentSession(ctx)
 	if err != nil {
 		return PrivateDiscoverySession{}, err
 	}

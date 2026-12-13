@@ -31,14 +31,14 @@ func (r SessionReference) WorldSendFence(ctx context.Context, route channel.Worl
 	if r.owner == nil || route.Tenant() != r.issued.Actor.Tenant || route.World() != r.issued.Actor.World {
 		return WorldSendSession{}, ErrUnauthenticated
 	}
-	sealed, err := r.sealCurrentSend(ctx)
+	sealed, err := r.sealCurrentSession(ctx)
 	if err != nil {
 		return WorldSendSession{}, err
 	}
 	return WorldSendSession{sealed: sealed}, nil
 }
 
-func (r SessionReference) sealCurrentSend(ctx context.Context) (sealedSendSession, error) {
+func (r SessionReference) sealCurrentSession(ctx context.Context) (sealedSendSession, error) {
 	active, err := r.Revalidate(ctx)
 	if err != nil {
 		return sealedSendSession{}, err

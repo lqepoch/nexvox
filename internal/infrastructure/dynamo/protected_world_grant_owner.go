@@ -13,8 +13,8 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 )
 
-// WorldGrantAction separates the two independently provisioned World grants.
-// WorldGrantAction 区分两项独立配置的世界频道授权。
+// WorldGrantAction separates independently provisioned World permissions.
+// WorldGrantAction 区分独立配置的世界频道权限。
 type WorldGrantAction uint8
 
 const (
@@ -24,6 +24,9 @@ const (
 	// WorldGrantSend authorizes only the route fence for message acceptance.
 	// WorldGrantSend 仅授权消息接收事务的路由栅栏。
 	WorldGrantSend
+	// WorldGrantHistory permits scoped historical visibility, not a live subscription.
+	// WorldGrantHistory 仅允许有界历史可见性，不授予实时订阅权限。
+	WorldGrantHistory
 )
 
 type worldGrantWriter interface {
@@ -42,7 +45,7 @@ type ProtectedWorldGrantOwner struct {
 // NewProtectedWorldGrantOwner takes an independently authorized operator client, not a player credential.
 // NewProtectedWorldGrantOwner 使用独立授权的运营方客户端，不接收玩家凭据。
 func NewProtectedWorldGrantOwner(table string, route channel.WorldChannelKey, action WorldGrantAction, client worldGrantWriter) (*ProtectedWorldGrantOwner, error) {
-	if !validSessionAuthorityTable(table) || !route.Valid() || client == nil || (action != WorldGrantSubscribe && action != WorldGrantSend) {
+	if !validSessionAuthorityTable(table) || !route.Valid() || client == nil || (action != WorldGrantSubscribe && action != WorldGrantSend && action != WorldGrantHistory) {
 		return nil, ErrInvalid
 	}
 	return &ProtectedWorldGrantOwner{table: table, route: route, action: action, client: client}, nil
@@ -64,9 +67,13 @@ func (o *ProtectedWorldGrantOwner) Set(ctx context.Context, expected uint64, ena
 	}
 	row := protectedWorldSubscriptionKey(o.route)
 	schema, permission := protectedWorldSubscriptionSchema, "public_live"
-	if o.action == WorldGrantSend {
+	switch o.action {
+	case WorldGrantSend:
 		row = protectedWorldSendGrantKey(o.route)
 		schema, permission = protectedWorldSendGrantSchema, "public_send"
+	case WorldGrantHistory:
+		row = protectedWorldHistoryGrantKey(o.route)
+		schema, permission = protectedWorldHistoryGrantSchema, "allow_history"
 	}
 	next := expected + 1
 	row["schema"] = protectedS(schema)
