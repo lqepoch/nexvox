@@ -93,10 +93,13 @@ verified TLS and the emulator's simulated STS account before it runs tests.
 It uses only the generated temporary credential pair, waits for synthetic test
 tables to become ACTIVE, and runs the existing protected-session, REST acceptance
 and JSON/Protobuf WSS tests. In the protected WSS suite, the same emulator also
-issues a real Cognito access token from a temporary test user pool. The unmodified
-token and the pool's loopback-served JWKS drive the existing DynamoDB identity
-binding and protected subscription tests. The test-only admin flow does not cover
-the game login flow, custom OAuth scopes or production JWKS networking. It does not start or install the emulator, read
+issues a real Cognito access token from a temporary test user pool, using a public
+app client and authorization code with S256 PKCE. The existing verifier checks the
+exact issuer, app client and required custom chat scope, and the suite rejects an
+ID token and a reused authorization code. The unchanged access token and the
+pool's loopback JWKS drive the DynamoDB identity binding and protected WSS cases.
+The test does not cover a real browser UI, public DNS, MFA or deployed AWS.
+The Go launcher does not start or install the emulator, read
 ambient AWS profiles, use a Valkey archive, or replace the DynamoDB Local
 comparison. The [AWS Emulator workflow](../../../.github/workflows/aws-emulator.yml) runs
 this same command on supported changes and on demand. It pins the signed

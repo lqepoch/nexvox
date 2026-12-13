@@ -1,7 +1,12 @@
 package localfixture
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/http"
+	"net/url"
+	"sync/atomic"
 	"testing"
 )
 
@@ -44,5 +49,41 @@ func TestAWSEmulatorOnlyAcceptsOneEmulatedCredentialProfile(t *testing.T) {
 				t.Fatal("unexpected credential shape accepted")
 			}
 		})
+	}
+}
+
+func TestHostedCognitoRejectsAnUnauthorizedDestinationWithoutDialing(t *testing.T) {
+	var dials atomic.Int64
+	emulator := &AWSEmulator{
+		host: "127.0.0.1:9297",
+		transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			return nil, errors.New("unexpected dial")
+		}},
+	}
+	for _, tc := range []struct {
+		method, endpoint string
+		form             url.Values
+	}{
+		{http.MethodGet, "http://127.0.0.1:9297/oauth2/authorize", nil},
+		{http.MethodGet, "https://fixture.invalid/oauth2/authorize", nil},
+		{http.MethodGet, "https://127.0.0.1:9298/oauth2/authorize", nil},
+		{http.MethodGet, "https://user@127.0.0.1:9297/oauth2/authorize", nil},
+		{http.MethodGet, "https://127.0.0.1:9297/oauth2/authorize#fragment", nil},
+		{http.MethodGet, "https://127.0.0.1:9297/oauth2%2fauthorize", nil},
+		{http.MethodGet, "https://127.0.0.1:9297/oauth2/token", nil},
+		{http.MethodPost, "https://127.0.0.1:9297/oauth2/authorize", url.Values{"fixture": {"value"}}},
+		{http.MethodPost, "https://127.0.0.1:9297/login", nil},
+	} {
+		endpoint, err := url.Parse(tc.endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := emulator.CognitoHostedRequest(t.Context(), tc.method, endpoint, tc.form); err == nil || result != nil {
+			t.Fatal("unauthorized hosted request was not refused")
+		}
+	}
+	if dials.Load() != 0 {
+		t.Fatal("unauthorized hosted request reached the network dialer")
 	}
 }
