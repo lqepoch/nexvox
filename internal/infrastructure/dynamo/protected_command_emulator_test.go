@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -49,6 +51,10 @@ func TestAWSEmulatorProtectedNativePrivateDirectoryCommand(t *testing.T) {
 	testOwnedNativeCommand(t, "directory")
 }
 
+func TestAWSEmulatorProtectedNativePrivateInbox(t *testing.T) {
+	testOwnedNativeCommand(t, "inbox")
+}
+
 func TestAWSEmulatorProtectedNativeLeasedWriter(t *testing.T) {
 	testOwnedNativeCommand(t, "leased")
 }
@@ -68,6 +74,7 @@ func TestAWSEmulatorProtectedNativeSnapshotSharedPosition(t *testing.T) {
 func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
 	position := mode == "position"
+	inbox := mode == "inbox"
 	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position
 	due := mode == "due" || snapshot
 	if runtime.GOOS == "windows" {
@@ -82,14 +89,14 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		t.Fatal("formal executable is not an owned absolute path")
 	}
 	var calibration string
-	if !dynamic && !leased && !due {
+	if !inbox && !dynamic && !leased && !due {
 		calibration = os.Getenv("NEXVOX_PROTECTED_NATIVE_WORLD_CALIBRATION")
 	}
 	budget := 22 * time.Second
 	if due {
 		budget = 29 * time.Second
 	}
-	if snapshot {
+	if snapshot || inbox {
 		budget = 35 * time.Second
 	}
 	switch calibration {
@@ -167,18 +174,45 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	var pairConfig map[string]any
 	var addReceiver, addSecond func() *emulatorAccessToken
 	if !leased && !due {
-		privateAuthority, privateMessages = localfixture.PrivateTestTable(t, ctx, client), localfixture.PrivateTestTable(t, ctx, client)
+		privateAuthority = localfixture.PrivateTestTable(t, ctx, client)
+		if inbox {
+			privateMessages = localfixture.PrivateInboxTable(t, ctx, client, PrivateInboxIndex, inboxIndexPK, inboxIndexSK)
+		} else {
+			privateMessages = localfixture.PrivateTestTable(t, ctx, client)
+		}
 		pairConfig, addReceiver = seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "receiver")
 	}
 	var groupTest map[string]string
 	var groupTopic string
 	var permitGroup, removeGroup func()
-	if dynamic {
+	if dynamic || inbox {
 		_, addSecond = seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "other")
 		pairConfig["mode"] = "directory-pairs-v1"
 		delete(pairConfig, "first")
 		delete(pairConfig, "second")
-		groupTest, groupTopic, permitGroup, removeGroup = seedFormalGroup(t, ctx, client, authority, actor)
+		if dynamic {
+			groupTest, groupTopic, permitGroup, removeGroup = seedFormalGroup(t, ctx, client, authority, actor)
+		} else {
+			var key [32]byte
+			if _, err := rand.Read(key[:]); err != nil {
+				t.Fatal(err)
+			}
+			pairConfig["mode"] = "conversation-inbox-v1"
+			pairConfig["cursor_key"] = base64.RawURLEncoding.EncodeToString(key[:])
+			pairConfig["indexed_since"] = coverageStart.Format(time.RFC3339Nano)
+			for _, name := range []string{"receiver", "other"} {
+				sender, _ := channel.NewPrivateParticipant(tenant, actor.Account.String())
+				peer, _ := channel.NewPrivateParticipant(tenant, "command-"+name)
+				senderInc, _ := message.ParseID("command-sender-incarnation")
+				peerInc, _ := message.ParseID("command-" + name + "-incarnation")
+				row := privateHistoryGrantKey(sender, peer)
+				row["schema"], row["tenant"], row["viewer"], row["peer"] = str(privateHistoryGrantSchema), str(tenant.String()), str(sender.Account()), str(peer.Account())
+				row["viewer_incarnation"], row["peer_incarnation"], row["revision"], row["allowed"] = str(senderInc.String()), str(peerInc.String()), protectedUint(1), active
+				if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &privateAuthority, Item: row}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
 	settings := map[string]any{
 		"emulator_directory": os.Getenv(localfixture.AWSEmulatorDirEnv), "listen": "127.0.0.1:0",
@@ -203,6 +237,8 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		}
 		delete(settings, "stream_arn")
 		delete(settings, "shard")
+	} else if inbox {
+		settings["private_inbox"] = pairConfig
 	} else {
 		settings["private_test"] = pairConfig
 	}
@@ -244,6 +280,17 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		}
 		return out
 	}
+	if inbox {
+		verifyFormalPrivateInbox(t, ctx, client, privateAuthority, privateMessages, actor, cert.Certificate[0], address, post, external, addReceiver, addSecond)
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil || errOut.Len() != 0 {
+			t.Fatal("formal inbox executable did not terminate cleanly", err)
+		}
+		return
+	}
+
 	started := time.Now()
 	exchange := post(httpapi.ProtectedExchangePath, external.token, "", `{"characterId":"command-character"}`, http.StatusCreated)
 	token, _ := exchange["sessionToken"].(string)

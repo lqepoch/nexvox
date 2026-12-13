@@ -58,7 +58,13 @@ func (h *PrivateHistory) advancePrivateMarker(ctx context.Context, proof private
 		return privatemessage.ErrDenied
 	}
 	conditions := protectedSessionConditions(table, req.digest, req.issued, until)
-	conditions = append(conditions, facts.peer.conditions(table)...)
+	if req.locator.String() == "" {
+		conditions = append(conditions, facts.peer.conditions(table)...)
+	} else {
+		// Locator-based marker writes still check both current canonical accounts; the exact reverse locator is fenced below.
+		// 定位引用更新标记时仍校验双方当前规范账户；下方还会约束确切反向定位记录。
+		conditions = append(conditions, facts.peer.account.condition(table))
+	}
 	conditions = append(conditions, facts.anchor.conditions(table, facts.viewer)...)
 	conditions = append(conditions, facts.blocks.checks(table)...)
 	conditions = append(conditions, privateExactCondition(table, privateHistoryGrantKey(req.viewer, req.other), map[string]types.AttributeValue{

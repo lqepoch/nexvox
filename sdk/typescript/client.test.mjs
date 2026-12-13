@@ -286,3 +286,43 @@ test("does not reinterpret partial inventory or a false disconnect acceptance", 
   await assert.rejects(make({scope: "observed-chat-nodes", connections: [], next: own, partial: true}).listSelfConnections(), ProtocolError);
   await assert.rejects(make({accepted: false}, 202).disconnectSelfConnection(own), ProtocolError);
 });
+
+test("private inbox operations use only their explicit credential and preserve full-width read ordinals", async () => {
+  const iso = "2026-12-13T10:00:00.000000007Z";
+  const calls = [];
+  const worldToken = () => assert.fail("private request consulted the World credential");
+  const client = new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: worldToken,
+    privateBearerToken: () => "private.synthetic.token",
+    fetch: async (url, options) => {
+      const path = new URL(url).pathname;
+      calls.push({path, auth: options.headers.get("Authorization"), body: JSON.parse(options.body)});
+      switch (path.split("/").at(-1)) {
+        case "exchange": return json({sessionToken: "private.synthetic.token", expiresAt: iso}, 201);
+        case "send": return json({messageId: "message-1"}, 200);
+        case "conversations":
+          return json({conversations: [{conversationId: "cc1", activity: iso, preview: "私信", unread: true}], indexedSince: iso}, 200);
+        case "history":
+          return json({messages: [{messageId: "message-1", body: "私信", ordinal: "18446744073709551615"}]}, 200);
+        case "read": return json({marked: true}, 200);
+        default: return assert.fail("unexpected private route");
+      }
+    },
+  });
+  assert.equal((await client.exchangePrivateSession("character", () => "cognito.synthetic.token")).sessionToken, "private.synthetic.token");
+  assert.equal(await client.sendPrivateMessage("peer-ref", "retry-1", "私信"), "message-1");
+  const inbox = await client.listPrivateConversations();
+  assert.equal(inbox.conversations[0].unread, true);
+  const [row] = await client.readPrivateHistory(inbox.conversations[0].conversationId);
+  await client.acknowledgePrivateMessage("cc1", row.messageId, row.ordinal);
+  assert.equal(calls[0].auth, "Bearer cognito.synthetic.token");
+  assert.ok(calls.slice(1).every((call) => call.auth === "Bearer private.synthetic.token"));
+  assert.deepEqual(calls.at(-1).body, {conversationId: "cc1", messageId: "message-1", ordinal: "18446744073709551615"});
+
+  const noPrivate = new NexVoxRestClient({origin: "https://api.example.invalid", bearerToken: worldToken});
+  await assert.rejects(noPrivate.listPrivateConversations(), TypeError);
+  await assert.rejects(client.acknowledgePrivateMessage("cc1", "message-1", "18446744073709551616"), TypeError);
+  await assert.rejects(client.acknowledgePrivateMessage("cc1", "message-1", "01"), TypeError);
+  assert.equal(calls.length, 5);
+});

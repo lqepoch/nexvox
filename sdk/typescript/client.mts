@@ -43,6 +43,7 @@ export interface ClientOptions {
   readonly origin: string;
   readonly bearerToken: (signal?: AbortSignal) => string | Promise<string>;
   readonly fetch?: typeof globalThis.fetch;
+  readonly privateBearerToken?: (signal?: AbortSignal) => string | Promise<string>;
 }
 
 /** Per-call controls for reading a history page.
@@ -75,6 +76,41 @@ export interface SelfConnectionOptions {
   readonly pageSize?: number;
   readonly after?: string;
   readonly signal?: AbortSignal;
+}
+
+/** Current authorized conversation row; unread is a flag, not a count.
+ * 当前授权的会话条目；未读为标记，不代表数量。 */
+export interface PrivateConversation {
+  readonly conversationId: string;
+  readonly activity: string;
+  readonly preview: string;
+  readonly unread: boolean;
+}
+
+export interface PrivateConversationPage {
+  readonly conversations: readonly PrivateConversation[];
+  readonly indexedSince: string;
+  readonly next?: string;
+}
+
+export interface PrivateMessage {
+  readonly messageId: string;
+  readonly body: string;
+  readonly ordinal: string;
+}
+
+function isPrivateCursor(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 384 && !/[^A-Za-z0-9_-]/.test(value);
+}
+
+function isPrivateOrdinal(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value) &&
+    !/[^0-9]/.test(value) && BigInt(value) <= 18446744073709551615n;
+}
+
+function isUTCInstant(value: unknown): value is string {
+  return typeof value === "string" && value.endsWith("Z") &&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value) && Number.isFinite(Date.parse(value));
 }
 
 const statuses = {
@@ -313,11 +349,13 @@ async function jsonResponse(response: Response, maxBytes: number): Promise<unkno
 export class NexVoxRestClient {
   readonly #origin: string;
   readonly #token: ClientOptions["bearerToken"];
+  readonly #privateToken: ClientOptions["privateBearerToken"];
   readonly #fetch: typeof globalThis.fetch;
 
   constructor(options: ClientOptions) {
     this.#origin = originURL(options.origin);
     this.#token = options.bearerToken;
+    this.#privateToken = options.privateBearerToken;
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -381,9 +419,83 @@ export class NexVoxRestClient {
     if (!isObject(result) || !exactShape(result, ["accepted"]) || result.accepted !== true) throw new ProtocolError();
   }
 
-  async #request(url: string, init: RequestInit, expected: number, limit: number, signal?: AbortSignal): Promise<unknown> {
+  /** Exchange a Cognito access token for a separate, anchored private session.
+   * 将 Cognito 访问令牌交换为单独的带锚点私信会话。 */
+  async exchangePrivateSession(characterId: string, cognito: ClientOptions["bearerToken"], signal?: AbortSignal):
+      Promise<{readonly sessionToken: string; readonly expiresAt: string}> {
+    if (!isID(characterId)) throw new TypeError("Invalid character ID.");
+    const value = await this.#postPrivate("/session/exchange", {characterId}, 201, 4096, signal, cognito);
+    if (!isObject(value) || !exactShape(value, ["sessionToken", "expiresAt"]) ||
+        typeof value.sessionToken !== "string" || !isBearer(value.sessionToken) || !isUTCInstant(value.expiresAt)) throw new ProtocolError();
+    return {sessionToken: value.sessionToken, expiresAt: value.expiresAt};
+  }
+
+  /** Send a durable private message using the selected peer reference.
+   * 使用所选对端引用发送持久私信。 */
+  async sendPrivateMessage(peer: string, retryKey: string, body: string, signal?: AbortSignal): Promise<string> {
+    if (!isID(peer) || !isID(retryKey) || !body || encoder.encode(body).byteLength > 4096) throw new TypeError("Invalid private message.");
+    const value = await this.#postPrivate("/send", {peer, retryKey, body}, 200, 256, signal);
+    if (!isObject(value) || !exactShape(value, ["messageId"]) || !isID(value.messageId)) throw new ProtocolError();
+    return value.messageId;
+  }
+
+  /** Read one eventually indexed page; no cursor implies only the end of the observed index.
+   * 读取一页最终一致索引；无后续游标只表示已到所观测索引末尾。 */
+  async listPrivateConversations(limit = 6, after = "", signal?: AbortSignal): Promise<PrivateConversationPage> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 6 || !isPrivateCursor(after)) throw new TypeError("Invalid private inbox query.");
+    const page = await this.#postPrivate("/conversations", {limit, after}, 200, 16_384, signal);
+    if (!isObject(page) || !exactShape(page, ["conversations", "indexedSince"], ["next"]) || !isUTCInstant(page.indexedSince) ||
+        !Array.isArray(page.conversations) || page.conversations.length > limit ||
+        (page.next !== undefined && (!isPrivateCursor(page.next) || page.next === "" || page.next === after))) throw new ProtocolError();
+    const seen = new Set<string>();
+    const conversations = page.conversations.map((item: unknown): PrivateConversation => {
+      if (!isObject(item) || !exactShape(item, ["conversationId", "activity", "preview", "unread"]) ||
+          !isID(item.conversationId) || seen.has(item.conversationId) || !isUTCInstant(item.activity) ||
+          typeof item.preview !== "string" || !item.preview || encoder.encode(item.preview).byteLength > 256 ||
+          typeof item.unread !== "boolean") throw new ProtocolError();
+      seen.add(item.conversationId);
+      return {conversationId: item.conversationId, activity: item.activity, preview: item.preview, unread: item.unread};
+    });
+    const result = {conversations, indexedSince: page.indexedSince};
+    return page.next === undefined ? result : {...result, next: page.next};
+  }
+
+  /** Resolve one opaque conversation locator; keep ordinals as decimal strings.
+   * 使用不透明会话定位引用查询；序号保持十进制字符串。 */
+  async readPrivateHistory(conversationId: string, limit = 8, signal?: AbortSignal): Promise<readonly PrivateMessage[]> {
+    if (!isID(conversationId) || !Number.isInteger(limit) || limit < 1 || limit > 8) throw new TypeError("Invalid private history query.");
+    const value = await this.#postPrivate("/history", {conversationId, limit}, 200, 200_000, signal);
+    if (!isObject(value) || !exactShape(value, ["messages"]) || !Array.isArray(value.messages) ||
+        value.messages.length === 0 || value.messages.length > limit) throw new ProtocolError();
+    let previous: bigint | undefined;
+    return value.messages.map((row: unknown): PrivateMessage => {
+      if (!isObject(row) || !exactShape(row, ["messageId", "body", "ordinal"]) || !isID(row.messageId) ||
+          typeof row.body !== "string" || !row.body || encoder.encode(row.body).byteLength > 4096 ||
+          !isPrivateOrdinal(row.ordinal) || (previous !== undefined && BigInt(row.ordinal) !== previous - 1n)) throw new ProtocolError();
+      previous = BigInt(row.ordinal);
+      return {messageId: row.messageId, body: row.body, ordinal: row.ordinal};
+    });
+  }
+
+  /** Advance only this account's read state for an observed message.
+   * 仅推进此账户对已观测消息的阅读状态。 */
+  async acknowledgePrivateMessage(conversationId: string, messageId: string, ordinal: string, signal?: AbortSignal): Promise<void> {
+    if (!isID(conversationId) || !isID(messageId) || !isPrivateOrdinal(ordinal)) throw new TypeError("Invalid private read marker.");
+    const value = await this.#postPrivate("/read", {conversationId, messageId, ordinal}, 200, 256, signal);
+    if (!isObject(value) || !exactShape(value, ["marked"]) || value.marked !== true) throw new ProtocolError();
+  }
+
+  #postPrivate(path: string, body: object, status: number, limit: number, signal?: AbortSignal,
+      token: ClientOptions["privateBearerToken"] = this.#privateToken): Promise<unknown> {
+    if (token === undefined) throw new TypeError("A separate private session provider is required.");
+    return this.#request(this.#origin + "/v1/chat/private" + path, {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+    }, status, limit, signal, token);
+  }
+
+  async #request(url: string, init: RequestInit, expected: number, limit: number, signal?: AbortSignal, provider = this.#token): Promise<unknown> {
     signal?.throwIfAborted();
-    const token = await this.#token(signal);
+    const token = await provider(signal);
     signal?.throwIfAborted();
     if (!isBearer(token)) throw new TypeError("Invalid bearer credential.");
     const headers = new Headers(init.headers);

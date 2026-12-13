@@ -236,6 +236,411 @@
           }
         }
       }
+    },
+    "/v1/chat/private/session/exchange": {
+      "post": {
+        "operationId": "ExchangePrivateSession",
+        "summary": "Exchange a Cognito access token\n交换 Cognito 访问令牌",
+        "description": "Available only when the runtime explicitly enables the private inbox.\n仅在运行时显式启用私信收件箱时可用。",
+        "security": [
+          {
+            "CognitoAccessToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "characterId"
+                ],
+                "properties": {
+                  "characterId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Verified response.\n已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "sessionToken",
+                    "expiresAt"
+                  ],
+                  "properties": {
+                    "sessionToken": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048
+                    },
+                    "expiresAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/chat/private/send": {
+      "post": {
+        "operationId": "SendPrivateMessage",
+        "summary": "Accept a durable private message\n接收持久私信",
+        "description": "Supply a peer reference and an idempotent retry key. Acceptance is not a delivery or remote read receipt. The body is capped at 4096 UTF-8 bytes.\n提供对端引用与幂等重试键。已接收不等于已送达或对端已读。正文上限为 4096 UTF-8 字节。",
+        "security": [
+          {
+            "PrivateSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "peer",
+                  "retryKey",
+                  "body"
+                ],
+                "properties": {
+                  "peer": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  },
+                  "retryKey": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  },
+                  "body": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified response.\n已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "messageId"
+                  ],
+                  "properties": {
+                    "messageId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z0-9_-]+$"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/v1/chat/private/conversations": {
+      "post": {
+        "operationId": "ListPrivateConversations",
+        "summary": "List visible conversations\n列出可见会话",
+        "description": "Eventually indexed, bounded coverage from indexedSince; empty does not establish complete history. The opaque continuation is bound to this session. Unread is a flag, not a count.\n从 indexedSince 起最终一致、有界索引；空列表不代表完整历史。不透明游标与本会话绑定。未读是标记，不是数量。",
+        "security": [
+          {
+            "PrivateSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "limit"
+                ],
+                "properties": {
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 6
+                  },
+                  "after": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 384,
+                    "pattern": "^[A-Za-z0-9_-]*$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified response.\n已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrivateInboxPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/chat/private/history": {
+      "post": {
+        "operationId": "ReadPrivateHistory",
+        "summary": "Open a visible conversation\n打开可见会话",
+        "description": "Opaque locators grant no access. Returns coherent current visibility, newest first.\n不透明会话引用并不授权。返回符合当前可见性的历史，最新消息在前。",
+        "security": [
+          {
+            "PrivateSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "conversationId",
+                  "limit"
+                ],
+                "properties": {
+                  "conversationId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified response.\n已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "messages"
+                  ],
+                  "properties": {
+                    "messages": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 8,
+                      "items": {
+                        "$ref": "#/components/schemas/PrivateHistoryMessage"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/chat/private/read": {
+      "post": {
+        "operationId": "AcknowledgePrivateMessage",
+        "summary": "Advance only the caller's read marker\n仅推进调用方的阅读标记",
+        "description": "The exact visible ID and ordinal are required. This is not a remote delivery receipt.\n必须提供确切可见的消息 ID 和序号；这不是对端投递回执。",
+        "security": [
+          {
+            "PrivateSession": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "conversationId",
+                  "messageId",
+                  "ordinal"
+                ],
+                "properties": {
+                  "conversationId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  },
+                  "messageId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  },
+                  "ordinal": {
+                    "$ref": "#/components/schemas/PrivateOrdinal"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified response.\n已验证的响应。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "marked"
+                  ],
+                  "properties": {
+                    "marked": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -245,6 +650,17 @@
         "scheme": "bearer",
         "bearerFormat": "JWT",
         "description": "Supply a valid NexVox bearer credential. An actor ID or tenant selector does not replace authentication.\n使用有效的 NexVox Bearer 凭据。主体标识或租户参数不能替代身份验证。"
+      },
+      "CognitoAccessToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Verified Cognito access token; an ID token is not accepted.\n使用经验证的 Cognito 访问令牌，不接受 ID 令牌。"
+      },
+      "PrivateSession": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Private anchored session from ExchangePrivateSession, not a World session.\n使用 ExchangePrivateSession 签发的私信锚点会话，不接受世界会话。"
       }
     },
     "headers": {
@@ -539,6 +955,96 @@
         "properties": {
           "accepted": {
             "const": true
+          }
+        }
+      },
+      "PrivateOrdinal": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 20,
+        "pattern": "^[1-9][0-9]{0,19}$",
+        "description": "Canonical positive uint64 as decimal text; maximum 18446744073709551615.\n使用十进制字符串表示正 uint64，最大为 18446744073709551615。"
+      },
+      "PrivateConversation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "conversationId",
+          "activity",
+          "preview",
+          "unread"
+        ],
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "activity": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "preview": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "unread": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PrivateHistoryMessage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId",
+          "body",
+          "ordinal"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "ordinal": {
+            "$ref": "#/components/schemas/PrivateOrdinal"
+          }
+        }
+      },
+      "PrivateInboxPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "conversations",
+          "indexedSince"
+        ],
+        "properties": {
+          "conversations": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 6,
+            "items": {
+              "$ref": "#/components/schemas/PrivateConversation"
+            }
+          },
+          "next": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 384,
+            "pattern": "^[A-Za-z0-9_-]*$"
+          },
+          "indexedSince": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       }

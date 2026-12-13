@@ -30,11 +30,12 @@ const (
 // PrivateSend accepts owned durable private messages but does not expose routing or delivery.
 // PrivateSend 接收持久私信，不公开路由或投递。
 type PrivateSend struct {
-	authority *SessionAuthority
-	messages  string
-	tenant    channel.TenantID
-	writer    message.ID
-	epoch     uint64
+	authority       *SessionAuthority
+	messages        string
+	tenant          channel.TenantID
+	writer          message.ID
+	epoch           uint64
+	inboxProjection bool
 }
 
 // NewPrivateSend binds an independently provisioned authority and separate message table.
@@ -286,6 +287,17 @@ func (a *privateSendAttempt) AppendPrivate(ctx context.Context, record privateme
 	visibility := [2]uint64{a.blocks.directions[0].revision, a.blocks.directions[1].revision}
 	for _, access := range a.privateHistoryViews(ordinal, a.id, a.locator.id) {
 		write = append(write, privateSendCreate(table, access.row(visibility)))
+	}
+	if a.owner.inboxProjection {
+		view := inboxProjection{viewer: scope.Actor, peer: scope.Peer, viewerInc: a.anchor.incarnation,
+			peerInc: a.peer.alias.incarnation, locator: a.locator.id, ordinal: ordinal, blocks: visibility,
+			acceptedAt: a.grant.ObservedAt.UTC()}
+		if !view.valid() {
+			return privatemessage.Receipt{}, privatemessage.ErrUnconfirmed
+		}
+		write = append(write, inboxProjectionWrite(table, view, false))
+		view.viewer, view.peer, view.viewerInc, view.peerInc = view.peer, view.viewer, view.peerInc, view.viewerInc
+		write = append(write, inboxProjectionWrite(table, view, true))
 	}
 	out, err := s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: write}, singleAttempt)
 	if ctx.Err() != nil || !time.Now().Before(a.grant.ValidUntil) {

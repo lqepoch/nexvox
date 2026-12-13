@@ -2,9 +2,12 @@ package emulatorhost
 
 import (
 	"context"
+	"encoding/base64"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
@@ -19,6 +22,7 @@ import (
 const (
 	privateFixedPairs     = "fixed-pair-v1"
 	privateDirectoryPairs = "directory-pairs-v1"
+	privateProductInbox   = "conversation-inbox-v1"
 )
 
 type privateOperations interface {
@@ -27,13 +31,15 @@ type privateOperations interface {
 }
 
 type privateConfig struct {
-	Mode      string             `json:"mode"`
-	Authority string             `json:"authority_table"`
-	Messages  string             `json:"messages_table"`
-	Writer    string             `json:"writer_id"`
-	Epoch     string             `json:"writer_epoch"`
-	First     *privateMemberJSON `json:"first"`
-	Second    *privateMemberJSON `json:"second"`
+	Mode       string             `json:"mode"`
+	Authority  string             `json:"authority_table"`
+	Messages   string             `json:"messages_table"`
+	Writer     string             `json:"writer_id"`
+	Epoch      string             `json:"writer_epoch"`
+	First      *privateMemberJSON `json:"first"`
+	Second     *privateMemberJSON `json:"second"`
+	InboxKey   string             `json:"cursor_key"`
+	InboxSince string             `json:"indexed_since"`
 }
 
 type privateMemberJSON struct {
@@ -49,6 +55,9 @@ func (c privateConfig) complete() bool {
 		c.Writer == "" || c.Epoch == "" {
 		return false
 	}
+	if c.Mode != privateProductInbox && (c.InboxKey != "" || c.InboxSince != "") {
+		return false
+	}
 	switch c.Mode {
 	case privateFixedPairs:
 		return c.First != nil && c.Second != nil &&
@@ -56,6 +65,8 @@ func (c privateConfig) complete() bool {
 			c.First.Incarnation != "" && c.Second.Incarnation != ""
 	case privateDirectoryPairs:
 		return c.First == nil && c.Second == nil
+	case privateProductInbox:
+		return c.First == nil && c.Second == nil && c.InboxKey != "" && c.InboxSince != ""
 	default:
 		return false
 	}
@@ -71,10 +82,15 @@ func (p privateMemberJSON) parse(tenant channel.TenantID) (dynamo.PrivateRouteMe
 	return dynamo.PrivateRouteMember{Participant: account, Reference: reference, Incarnation: incarnation}, nil
 }
 
-func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityClient, cfg identity.Config, keys identity.LocalCognitoKeys) (*protectedruntime.PrivateTestConfig, func(), error) {
+type privateMount struct {
+	test  *protectedruntime.PrivateTestConfig
+	inbox *protectedruntime.PrivateInboxConfig
+}
+
+func (c config) privateMount(ctx context.Context, client *dynamodb.Client, cfg identity.Config, keys identity.LocalCognitoKeys) (*privateMount, func(), error) {
 	p := c.Private
 	if p == nil {
-		return nil, func() {}, nil
+		return &privateMount{}, func() {}, nil
 	}
 	for _, table := range []string{c.AuthorityTable, c.DirectoryTable, c.MessagesTable} {
 		if table == p.Authority || table == p.Messages {
@@ -100,6 +116,7 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 	}
 	var route privateOperations
 	var markers *dynamo.OwnedPrivateMarkerReferences
+	var inbox *dynamo.PrivateInbox
 	var audienceName string
 	switch p.Mode {
 	case privateFixedPairs:
@@ -110,14 +127,27 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 		}
 		route, err = dynamo.NewFixedPrivateRoute(sender, history, first, second)
 		audienceName = "nexvox-local-private-v1"
-	case privateDirectoryPairs:
+	case privateDirectoryPairs, privateProductInbox:
 		dynamic, selectionErr := dynamo.NewAuthoritativePrivateRoute(sender, history)
 		if selectionErr != nil {
 			return nil, nil, errConfig
 		}
-		markers, err = dynamo.NewOwnedPrivateMarkerReferences(dynamic)
-		route = dynamic
-		audienceName = "nexvox-local-private-directory-v1"
+		if p.Mode == privateProductInbox {
+			key, ke := base64.RawURLEncoding.Strict().DecodeString(p.InboxKey)
+			defer clear(key)
+			since, te := time.Parse(time.RFC3339Nano, p.InboxSince)
+			if ke != nil || len(key) != 32 || base64.RawURLEncoding.EncodeToString(key) != p.InboxKey ||
+				te != nil || p.InboxSince != since.UTC().Format(time.RFC3339Nano) {
+				return nil, nil, errConfig
+			}
+			inbox, err = dynamo.NewPrivateInbox(ctx, dynamic, client, key, since)
+			route = inbox.Route()
+			audienceName = "nexvox-local-private-inbox-v1"
+		} else {
+			markers, err = dynamo.NewOwnedPrivateMarkerReferences(dynamic)
+			route = dynamic
+			audienceName = "nexvox-local-private-directory-v1"
+		}
 	}
 	if err != nil || route == nil {
 		return nil, nil, errConfig
@@ -181,5 +211,36 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 			return markers.Acknowledge(ctx, ref, p.Peer, token)
 		}
 	}
-	return &protectedruntime.PrivateTestConfig{Sessions: sessions, Timeout: 3 * time.Second, Operations: operations}, release, nil
+	if inbox != nil {
+		product := httpapi.PrivateInboxOperations{
+			Send: func(ctx context.Context, ref identity.SessionReference, peer privatepolicy.PeerReference, retry message.ID, body string) (message.ID, error) {
+				receipt, err := route.Send(ctx, ref, peer, retry, body)
+				return receipt.ID, err
+			},
+			List: func(ctx context.Context, ref identity.SessionReference, limit int, cursor string) (httpapi.PrivateInboxResponse, error) {
+				page, err := inbox.List(ctx, ref, limit, cursor)
+				result := httpapi.PrivateInboxResponse{
+					Conversations: make([]httpapi.PrivateInboxConversation, 0, len(page.Entries)),
+					Next:          page.Next, IndexedSince: page.Since,
+				}
+				for _, entry := range page.Entries {
+					result.Conversations = append(result.Conversations, httpapi.PrivateInboxConversation{
+						ID: entry.Conversation.String(), Activity: entry.Activity, Preview: entry.Preview, Unread: entry.Unread,
+					})
+				}
+				return result, err
+			},
+			History: func(ctx context.Context, ref identity.SessionReference, locator message.ID, limit int) ([]httpapi.PrivateInboxMessage, error) {
+				rows, err := inbox.Read(ctx, ref, locator, limit)
+				result := make([]httpapi.PrivateInboxMessage, 0, len(rows))
+				for _, row := range rows {
+					result = append(result, httpapi.PrivateInboxMessage{ID: row.ID.String(), Body: row.Body, Ordinal: strconv.FormatUint(row.Ordinal, 10)})
+				}
+				return result, err
+			},
+			Acknowledge: inbox.Acknowledge,
+		}
+		return &privateMount{inbox: &protectedruntime.PrivateInboxConfig{Sessions: sessions, Timeout: 3 * time.Second, Operations: product}}, release, nil
+	}
+	return &privateMount{test: &protectedruntime.PrivateTestConfig{Sessions: sessions, Timeout: 3 * time.Second, Operations: operations}}, release, nil
 }

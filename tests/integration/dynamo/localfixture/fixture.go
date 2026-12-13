@@ -126,6 +126,24 @@ func PrivateTestTable(t *testing.T, ctx context.Context, client *dynamodb.Client
 	return tableWithStream(t, ctx, client, "nexvox-private-test-", nil)
 }
 
+// PrivateInboxTable provisions a disposable table and its keys-only conversation index.
+// PrivateInboxTable 配置一次性数据表及其仅包含键的会话索引。
+func PrivateInboxTable(t *testing.T, ctx context.Context, client *dynamodb.Client, name, partition, order string) string {
+	t.Helper()
+	if os.Getenv(AWSEmulatorDirEnv) == "" || name == "" || partition == "" || order == "" {
+		t.Fatal("the inbox index requires an explicitly owned AWS Emulator table")
+	}
+	index := types.GlobalSecondaryIndex{
+		IndexName: &name,
+		KeySchema: []types.KeySchemaElement{
+			{AttributeName: &partition, KeyType: types.KeyTypeHash},
+			{AttributeName: &order, KeyType: types.KeyTypeRange},
+		},
+		Projection: &types.Projection{ProjectionType: types.ProjectionTypeKeysOnly},
+	}
+	return tableWithStream(t, ctx, client, "nexvox-private-test-", nil, index)
+}
+
 // TableWithGenerationStream owns one emulator table with both stream images enabled.
 // TableWithGenerationStream 管理一张开启流旧镜像及新镜像的模拟器数据表。
 func TableWithGenerationStream(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
@@ -138,14 +156,14 @@ func TableWithGenerationStream(t *testing.T, ctx context.Context, client *dynamo
 	})
 }
 
-func tableWithStream(t *testing.T, ctx context.Context, client *dynamodb.Client, prefix string, stream *types.StreamSpecification) string {
+func tableWithStream(t *testing.T, ctx context.Context, client *dynamodb.Client, prefix string, stream *types.StreamSpecification, indexes ...types.GlobalSecondaryIndex) string {
 	t.Helper()
 	random := make([]byte, 8)
 	if _, err := rand.Read(random); err != nil {
 		t.Fatal(err)
 	}
 	table := prefix + hex.EncodeToString(random)
-	_, err := client.CreateTable(ctx, &dynamodb.CreateTableInput{
+	input := &dynamodb.CreateTableInput{
 		TableName: &table,
 		AttributeDefinitions: []types.AttributeDefinition{
 			{AttributeName: aws.String("pk"), AttributeType: types.ScalarAttributeTypeS},
@@ -155,8 +173,16 @@ func tableWithStream(t *testing.T, ctx context.Context, client *dynamodb.Client,
 			{AttributeName: aws.String("pk"), KeyType: types.KeyTypeHash},
 			{AttributeName: aws.String("sk"), KeyType: types.KeyTypeRange},
 		},
-		BillingMode: types.BillingModePayPerRequest, StreamSpecification: stream,
-	})
+		BillingMode: types.BillingModePayPerRequest, StreamSpecification: stream, GlobalSecondaryIndexes: indexes,
+	}
+	for _, index := range indexes {
+		for _, key := range index.KeySchema {
+			input.AttributeDefinitions = append(input.AttributeDefinitions, types.AttributeDefinition{
+				AttributeName: key.AttributeName, AttributeType: types.ScalarAttributeTypeS,
+			})
+		}
+	}
+	_, err := client.CreateTable(ctx, input)
 	if err != nil {
 		t.Fatal(err)
 	}
