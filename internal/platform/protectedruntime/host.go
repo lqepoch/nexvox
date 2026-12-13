@@ -139,6 +139,10 @@ type Host struct {
 // The caller retains provider ownership and must coordinate provider release.
 // 调用方保留提供方所有权，并须协调其释放。
 func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error) {
+	return start(ctx, listener, cfg, nil)
+}
+
+func start(ctx context.Context, listener net.Listener, cfg Config, managed *managedIngress) (*Host, error) {
 	if absentOwner(listener) {
 		return nil, ErrConfig
 	}
@@ -148,9 +152,19 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			_ = listener.Close()
 		}
 	}()
-	addr, ok := exactLoopback(listener.Addr())
-	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(certificateName(addr, cfg.DirectTLSName), cfg.Certificate, time.Now()) {
+	if ctx == nil || ctx.Err() != nil || !validConfig(cfg) {
 		return nil, ErrConfig
+	}
+	addr, ok := exactLoopback(listener.Addr())
+	if managed == nil {
+		if !ok || !validCertificate(certificateName(addr, cfg.DirectTLSName), cfg.Certificate, time.Now()) {
+			return nil, ErrConfig
+		}
+	} else {
+		addr, ok = literalTCPAddress(listener.Addr())
+		if !ok || addr != managed.policy.Listen || !managed.stillValid() {
+			return nil, ErrConfig
+		}
 	}
 	if p := cfg.PrivateTest; p != nil {
 		if cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
@@ -257,10 +271,16 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if err != nil {
 		return nil, ErrConfig
 	}
+	var managedBroker *valkey.ProtectedManagedGateway
+	var originCheck func(*http.Request) bool
+	if managed != nil {
+		managedBroker = managed.broker
+		originCheck = gatewayOriginPolicy(managed.policy.BrowserOrigins)
+	}
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
 			Bind: application.Bind, Authorize: application.AuthorizeSubscription, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
-			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend,
+			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend, ManagedGatewayBroker: managedBroker, GatewayOriginCheck: originCheck,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := authorityGate.Acquire()
 				return authority, complete, accepted
@@ -305,28 +325,31 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		}
 	}
 	mux.Handle("GET "+websocketPath, processGate.Upgrade(rt))
+	if managed != nil {
+		mux.HandleFunc("GET /healthz/ready", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			if phase.State() != lifecycle.Ready || authority.Err() != nil || audience.Revision(cfg.WorldAudience.Route) == 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	handler := localHTTPS(addr, cfg.DirectTLSName, cfg.AdvertisedHTTPSPort, mux)
+	tlsConfig := localTLS(cfg)
+	if managed != nil {
+		handler, err = gatewayHTTPS(managed.policy, mux)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig = managed.tls
+	}
 	server := &http.Server{
-		Handler: localHTTPS(addr, cfg.DirectTLSName, cfg.AdvertisedHTTPSPort, mux), ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
+		Handler: handler, ReadHeaderTimeout: cfg.ReadHeader, ReadTimeout: cfg.ReadRequest,
 		WriteTimeout: cfg.Write, IdleTimeout: cfg.Idle, MaxHeaderBytes: 16 * 1024,
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
-	cert := cfg.Certificate
-	cert.Leaf = nil
-	cert.Certificate = slices.Clone(cert.Certificate)
-	for i, der := range cert.Certificate {
-		cert.Certificate[i] = slices.Clone(der)
-	}
-	tlsConfig := &tls.Config{
-		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
-	}
-	if name := cfg.DirectTLSName; name != "" {
-		tlsConfig.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if hello.ServerName != name {
-				return nil, ErrConfig
-			}
-			return nil, nil
-		}
-	}
+
 	h := &Host{addr: addr, done: make(chan struct{})}
 	if w := cfg.WorldAudience; w != nil && !absentOwner(w.Dispatch) {
 		trusted, exact := w.Dispatch, w.Route
@@ -368,6 +391,9 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		if !valid || prepareErr != nil || runStream == nil {
 			return nil, ErrWorldStream
 		}
+	}
+	if managed != nil && (awaitGatewayAudience(authority, audience, cfg.WorldAudience.Route, cfg.Exchange) != nil || !managed.stillValid()) {
+		return nil, ErrConfig
 	}
 	ownedTLS := tls.NewListener(listener, tlsConfig)
 	if ctx.Err() != nil || !phase.MarkReady() {
@@ -596,6 +622,30 @@ func directHTTPSAuthority(addr netip.AddrPort, name string, advertisedPort uint1
 		advertisedPort = addr.Port()
 	}
 	return net.JoinHostPort(name, strconv.Itoa(int(advertisedPort)))
+}
+
+func detachedServerCertificate(cert tls.Certificate) tls.Certificate {
+	cert.Leaf = nil
+	cert.Certificate = slices.Clone(cert.Certificate)
+	for i, der := range cert.Certificate {
+		cert.Certificate[i] = slices.Clone(der)
+	}
+	return cert
+}
+
+func localTLS(cfg Config) *tls.Config {
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{detachedServerCertificate(cfg.Certificate)}, SessionTicketsDisabled: true,
+	}
+	if name := cfg.DirectTLSName; name != "" {
+		tlsConfig.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if hello.ServerName != name {
+				return nil, ErrConfig
+			}
+			return nil, nil
+		}
+	}
+	return tlsConfig
 }
 
 func localHTTPS(addr netip.AddrPort, name string, advertisedPort uint16, next http.Handler) http.Handler {

@@ -93,6 +93,9 @@ type ProtectedWorldConfig struct {
 	// ManagedGatewayBroker binds a separately approved receive-only gateway.
 	// ManagedGatewayBroker 绑定单独获准的只接收网关。
 	ManagedGatewayBroker *valkey.ProtectedManagedGateway
+	// GatewayOriginCheck applies only after the dedicated gateway validates its edge.
+	// GatewayOriginCheck 仅在专用网关已验证边缘连接后应用。
+	GatewayOriginCheck func(*http.Request) bool
 	// OwnedGroup explicitly enables a single local test route; no executable profile supplies it.
 	// OwnedGroup 显式启用单个本地测试频道；可执行文件配置均未提供它。
 	OwnedGroup *OwnedGroup
@@ -183,6 +186,9 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.Admit == nil || protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
 			cfg.AuthorizeSubscribe != nil || len(cfg.TypedSubscriptions) != 0 || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
+		}
+		if protected.GatewayOriginCheck != nil && protected.ManagedGatewayBroker == nil {
+			return nil, errors.New("centrifuge: managed origin policy requires a managed gateway broker")
 		}
 		if protected.ManagedGatewayBroker != nil && (protected.LocalBroker != nil || protected.Audience == nil || protected.OwnedGroup != nil ||
 			protected.AuthorizeOwnedGroupSend != nil) {
@@ -458,6 +464,7 @@ func New(cfg Config) (*Adapter, error) {
 		release: release,
 		done:    make(chan struct{}),
 		handler: upstream.NewWebsocketHandler(node, upstream.WebsocketConfig{
+			CheckOrigin:      protected.GatewayOriginCheck,
 			MessageSizeLimit: maxMessageSize,
 		}),
 	}, nil

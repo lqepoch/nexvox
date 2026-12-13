@@ -107,7 +107,9 @@ func checkSource(path string, source []byte) ([]string, error) {
 						// 该命令只拥有固定协议状态，不负责输出任意诊断。
 						switch {
 						case isLiteral(n.Args[1], token.STRING, `"use --mode local --fixture <owner-only JSON file> [--bind <literal loopback>]"`),
-							isLiteral(n.Args[1], token.STRING, `"runtime mode unavailable; currently supported: local, protected-emulator"`),
+							isLiteral(n.Args[1], token.STRING, `"runtime mode unavailable; currently supported: local, protected-emulator, receiver-gateway"`),
+							isLiteral(n.Args[1], token.STRING, `"use --mode receiver-gateway <candidate-file> <approval-manifest> <detached-signature> <certificate> <private-key> <edge-client-ca>"`),
+							isLiteral(n.Args[1], token.STRING, `"approved receiver gateway unavailable"`),
 							isLiteral(n.Args[1], token.STRING, `"use --mode protected-emulator --stdin-config"`),
 							isLiteral(n.Args[1], token.STRING, `"protected emulator startup or runtime failed"`):
 							exempt[n.Fun] = true
@@ -140,7 +142,7 @@ func checkSource(path string, source []byte) ([]string, error) {
 				}
 			case *ast.CompositeLit:
 				devHTTP := path == "internal/platform/devhost/main.go" && f.Name.Name == "run"
-				protectedHTTP := path == "internal/platform/protectedruntime/host.go" && f.Name.Name == "Start"
+				protectedHTTP := path == "internal/platform/protectedruntime/host.go" && f.Name.Name == "start"
 				if !sel(n.Type, "net/http", "Server") || (!devHTTP && !protectedHTTP) {
 					break
 				}
@@ -277,11 +279,11 @@ func TestProtectedHostDiscardsOnlyNativeHTTPDiagnostics(t *testing.T) {
 		name, path, function, field, writer string
 		allowed                             bool
 	}{
-		{"exact discard", owner, "Start", "ErrorLog", "io.Discard", true},
-		{"different writer", owner, "Start", "ErrorLog", "other", false},
-		{"different field", owner, "Start", "different", "io.Discard", false},
-		{"different function", owner, "other", "ErrorLog", "io.Discard", false},
-		{"different path", "internal/platform/protectedruntime/other.go", "Start", "ErrorLog", "io.Discard", false},
+		{"exact discard", owner, "start", "ErrorLog", "io.Discard", true},
+		{"different writer", owner, "start", "ErrorLog", "other", false},
+		{"different field", owner, "start", "different", "io.Discard", false},
+		{"old function", owner, "Start", "ErrorLog", "io.Discard", false},
+		{"different path", "internal/platform/protectedruntime/other.go", "start", "ErrorLog", "io.Discard", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := []byte(`package fixture
@@ -295,12 +297,18 @@ func ` + tc.function + `() { _ = &http.Server{` + tc.field + `: log.New(` + tc.w
 	}
 }
 
-func TestProtectedEmulatorCommandGuardAllowsOnlyFixedProtocolStatus(t *testing.T) {
+func TestProtectedCommandGuardAllowsOnlyFixedProtocolStatus(t *testing.T) {
 	for _, tc := range []struct {
 		statement string
 		want      int
 	}{
 		{`fmt.Fprintln(errOut, "protected emulator startup or runtime failed")`, 0},
+		{`fmt.Fprintln(errOut, "approved receiver gateway unavailable")`, 0},
+		{`fmt.Fprintln(errOut, "use --mode receiver-gateway <candidate-file> <approval-manifest> <detached-signature> <certificate> <private-key> <edge-client-ca>")`, 0},
+		{`fmt.Fprintln(errOut, "runtime mode unavailable; currently supported: local, protected-emulator, receiver-gateway")`, 0},
+		{`fmt.Fprintln(errOut, "approved receiver gateway unavailable"+detail)`, 1},
+		{`fmt.Fprintln(out, "approved receiver gateway unavailable")`, 1},
+		{`{ errOut := out; fmt.Fprintln(errOut, "approved receiver gateway unavailable") }`, 1},
 		{`fmt.Fprintln(errOut, detail)`, 1},
 		{`fmt.Fprintln(out, "protected emulator startup or runtime failed")`, 1},
 		{`fmt.Fprintln(errOut, "a different startup detail")`, 1},

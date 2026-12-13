@@ -12,6 +12,7 @@ import (
 
 	"github.com/lqepoch/nexvox/internal/platform/devhost"
 	"github.com/lqepoch/nexvox/internal/platform/emulatorhost"
+	"github.com/lqepoch/nexvox/internal/platform/gatewayhost"
 	"github.com/lqepoch/nexvox/internal/platform/preflight"
 )
 
@@ -50,10 +51,21 @@ func runInput(ctx context.Context, args []string, input io.Reader, out, errOut i
 		}
 		return 0
 	}
+	if args[1] == "receiver-gateway" {
+		if len(args) != 8 {
+			_, _ = fmt.Fprintln(errOut, "use --mode receiver-gateway <candidate-file> <approval-manifest> <detached-signature> <certificate> <private-key> <edge-client-ca>")
+			return 2
+		}
+		if err := gatewayhost.Run(ctx, args[2], args[3], args[4], args[5], args[6], args[7]); err != nil {
+			_, _ = fmt.Fprintln(errOut, "approved receiver gateway unavailable")
+			return 1
+		}
+		return 0
+	}
 	if args[1] != "local" {
 		// Reject unsupported modes before acquiring any listener, credentials or fixture.
 		// 获取监听器、凭证或测试数据前即拒绝尚未集成的模式。
-		_, _ = fmt.Fprintln(errOut, "runtime mode unavailable; currently supported: local, protected-emulator")
+		_, _ = fmt.Fprintln(errOut, "runtime mode unavailable; currently supported: local, protected-emulator, receiver-gateway")
 		return 2
 	}
 	if err := devhost.Run(ctx, args[2:], out, errOut, os.LookupEnv); err != nil {
