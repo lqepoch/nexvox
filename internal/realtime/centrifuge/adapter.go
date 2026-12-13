@@ -126,6 +126,7 @@ type subjectKey struct{}
 type connectionSubject struct {
 	subject   Subject
 	reference identity.SessionReference
+	delivery  *protectedDelivery
 }
 
 // New starts an authorized transport with its selected broker or returns a startup error.
@@ -181,6 +182,9 @@ func New(cfg Config) (*Adapter, error) {
 			return nil, errors.New("centrifuge: attached broker did not provide a release function")
 		}
 	}
+	if protected.Bind != nil {
+		node.OnTransportWrite(protectedTransportWrite)
+	}
 	node.OnConnecting(func(ctx context.Context, event upstream.ConnectEvent) (upstream.ConnectReply, error) {
 		if event.Token == "" {
 			recordAdmission(cfg.Diagnostics, false)
@@ -204,6 +208,9 @@ func New(cfg Config) (*Adapter, error) {
 			recordAdmission(cfg.Diagnostics, false)
 			return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
 		}
+		if protected.Bind != nil && protected.LocalRegistry.FreshnessLease() != 0 {
+			connected.delivery = &protectedDelivery{}
+		}
 		recordAdmission(cfg.Diagnostics, true)
 		return upstream.ConnectReply{
 			Context: context.WithValue(ctx, subjectKey{}, connected),
@@ -224,6 +231,9 @@ func New(cfg Config) (*Adapter, error) {
 			registration = registerProtectedClient(client, protected, connected.reference)
 			if registration == nil {
 				return
+			}
+			if connected.delivery != nil {
+				connected.delivery.registration.Store(registration)
 			}
 		}
 		subject := connected.subject
