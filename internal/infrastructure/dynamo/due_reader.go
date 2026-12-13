@@ -29,9 +29,10 @@ type dueReader struct {
 }
 
 type dueHint struct {
-	id       message.ID
-	when     time.Time
-	revision uint64
+	id               message.ID
+	when             time.Time
+	revision         uint64
+	audienceRevision uint64
 }
 
 type dueBatchPage struct {
@@ -111,8 +112,9 @@ func (r *dueReader) readPage(parent context.Context, p duePage) (dueBatchPage, e
 }
 
 type dueProjection struct {
-	revision string
-	schema   string
+	revision      string
+	schema        string
+	audienceBound bool
 }
 
 // readDuePage owns the provider query and its exact continuation witness for both outbox domains.
@@ -138,6 +140,11 @@ func readDuePage(parent context.Context, client dueQueryClient, table string, p 
 		input.ExpressionAttributeNames["#schema"] = "schema"
 		input.ProjectionExpression = aws.String("#pk, #sk, #id, #rev, #schema")
 	}
+	if fields.audienceBound {
+		expectedFields++
+		input.ExpressionAttributeNames["#aud"] = "audience_revision"
+		input.ProjectionExpression = aws.String(aws.ToString(input.ProjectionExpression) + ", #aud")
+	}
 	if p.after != "" {
 		input.ExclusiveStartKey = map[string]types.AttributeValue{"pk": str(p.partition), "sk": str(p.after)}
 	}
@@ -160,7 +167,14 @@ func readDuePage(parent context.Context, client dueQueryClient, table string, p 
 		}
 		id, _ := message.ParseID(sk[dueTimeWidth+1:])
 		ns, _ := strconv.ParseInt(sk[:dueTimeWidth], 10, 64)
-		out.hints = append(out.hints, dueHint{id, time.Unix(0, ns).UTC(), n})
+		hint := dueHint{id: id, when: time.Unix(0, ns).UTC(), revision: n}
+		if fields.audienceBound {
+			hint.audienceRevision = protectedReadUint(row["audience_revision"])
+			if hint.audienceRevision == 0 {
+				return dueBatchPage{}, errDueUnavailable
+			}
+		}
+		out.hints = append(out.hints, hint)
 		base.after = checkpoint.after
 	}
 	if key := result.LastEvaluatedKey; len(key) != 0 {

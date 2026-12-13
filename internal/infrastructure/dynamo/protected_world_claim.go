@@ -22,13 +22,20 @@ type ProtectedWorldClaim struct {
 	state *protectedClaimState
 }
 
+// A protected claim permit is a confirmed owner fence, not a candidate from storage discovery.
+// 受保护认领许可是已确认的所有者栅栏，不是存储发现得到的候选。
+type protectedClaimPermit interface {
+	bound(context.Context, *ProtectedWorldAppender, channel.WorldChannelKey, string) (context.Context, context.CancelFunc, error)
+	condition() types.TransactWriteItem
+}
+
 type protectedClaimState struct {
 	appender *ProtectedWorldAppender
 	intent   ProtectedWorldIntent
 	deadline time.Time
 	owner    string
 	nonce    string
-	shard    *protectedShardPermit
+	permit   protectedClaimPermit
 	taken    atomic.Bool
 }
 
@@ -48,16 +55,16 @@ func (a *ProtectedWorldAppender) RecoverExpiredClaim(ctx context.Context, route 
 	return a.claim(ctx, route, id, owner, "claimed", nil, nil)
 }
 
-func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner, phase string, shard *protectedShardPermit, wake *ProtectedWorldWake) (*ProtectedWorldClaim, error) {
+func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner, phase string, permit protectedClaimPermit, wake *ProtectedWorldWake) (*ProtectedWorldClaim, error) {
 	if a == nil || ctx == nil || !validID(owner) {
 		return nil, ErrInvalid
 	}
 	ctx, stop := context.WithTimeout(ctx, requestBudget)
 	defer stop()
-	if shard != nil {
+	if permit != nil {
 		var release context.CancelFunc
 		var err error
-		ctx, release, err = shard.bound(ctx, a, owner)
+		ctx, release, err = permit.bound(ctx, a, route, owner)
 		if err != nil {
 			return nil, err
 		}
@@ -70,7 +77,7 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 	}
 	if wake != nil {
 		stamp, stampErr := intent.Envelope.AcceptedAt().MarshalText()
-		if stampErr != nil || route != wake.Route || id != wake.MessageID || intent.Revision != wake.revision || string(stamp) != wake.accepted {
+		if stampErr != nil || route != wake.Route || id != wake.MessageID || intent.Revision != wake.revision || intent.AudienceRevision != wake.audienceRevision || string(stamp) != wake.accepted {
 			return nil, ErrInvalidWorldWake
 		}
 	}
@@ -146,8 +153,8 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 	if intent.AudienceRevision != 0 {
 		items = append(items, (protectedWorldAudienceFence{route: route, revision: intent.AudienceRevision}).condition(a.authority))
 	}
-	if shard != nil {
-		items = append(items, shard.condition())
+	if permit != nil {
+		items = append(items, permit.condition())
 	}
 	out, err := a.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items}, singleAttempt)
 	if ctx.Err() != nil || !time.Now().Before(deadline) {
@@ -167,7 +174,7 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 	if out == nil {
 		return nil, ErrUnknown
 	}
-	return &ProtectedWorldClaim{state: &protectedClaimState{appender: a, intent: intent, deadline: deadline, owner: owner, nonce: nonce, shard: shard}}, nil
+	return &ProtectedWorldClaim{state: &protectedClaimState{appender: a, intent: intent, deadline: deadline, owner: owner, nonce: nonce, permit: permit}}, nil
 }
 
 func protectedClaimSenderCheck(authority string, intent ProtectedWorldIntent, deadline time.Time) types.TransactWriteItem {
@@ -200,12 +207,9 @@ func (a *ProtectedWorldAppender) PublishClaim(ctx context.Context, claim *Protec
 		return ErrNotClaimable
 	}
 	i := s.intent
-	marker, err := protectedWorldDueMarker(i.Route, i.Envelope.ID(), i.Envelope.AcceptedAt(), i.Revision)
+	marker, err := newProtectedWorldDueMarker(i.Route, i.Envelope.ID(), i.Envelope.AcceptedAt(), i.Revision, i.AudienceRevision)
 	if err != nil {
 		return err
-	}
-	if i.AudienceRevision != 0 {
-		marker["audience_revision"] = protectedUint(i.AudienceRevision)
 	}
 	grant := protectedWorldSendGrant{route: i.Route, revision: i.Revision}
 	mark := a.claimStateChange(s, "claimed", "publishing")
@@ -213,8 +217,8 @@ func (a *ProtectedWorldAppender) PublishClaim(ctx context.Context, claim *Protec
 	if i.AudienceRevision != 0 {
 		items = append(items, (protectedWorldAudienceFence{route: i.Route, revision: i.AudienceRevision}).condition(a.authority))
 	}
-	if s.shard != nil {
-		items = append(items, s.shard.condition())
+	if s.permit != nil {
+		items = append(items, s.permit.condition())
 	}
 	begun, err := a.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items}, singleAttempt)
 	if err != nil || begun == nil || ctx.Err() != nil || !time.Now().Before(s.deadline) {

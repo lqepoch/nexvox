@@ -184,3 +184,15 @@ The old ordinary/leased owned-stream entry is explicitly incompatible
 with this writer until its typed publication boundary is wired and tested.
 Protected local acceptance, an attempt callback, and actual WebSocket
 receipt remain separate evidence.
+
+For the explicitly selected signed-emulator `owned-due-writer-v1`, the
+audience-bound lane namespace is separate from unbound V1 markers. The
+message table has no physical Stream source. The shared protected host
+keeps authenticated ingress, readiness, pinned publication and shutdown
+ownership; the repair worker alone queries the fixed due lanes for that
+route. Its conditional control row provides an independent repair epoch
+and gates every claim and pre-publish write. A sweep can restart from its
+first lane after takeover without reopening an ambiguous publish. The
+initial local rate is one candidate per turn and is not a production
+capacity result. This profile does not cut over, migrate, or replace the
+existing Stream writer.

@@ -98,7 +98,11 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 			return errConfig
 		}
 		authority = tables.Authority
-		writer, err = dynamo.NewRouteFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
+		if c.WorldRole == servingDueWriter {
+			writer, err = dynamo.NewAudienceFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
+		} else {
+			writer, err = dynamo.NewRouteFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
+		}
 		if err != nil {
 			return errConfig
 		}
@@ -156,8 +160,20 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	}
 	var worldSend *protectedruntime.WorldSendConfig
 	if writer != nil {
-		streamClient := dynamodbstreams.NewFromConfig(source.SDK())
-		if c.WorldRole == servingLeasedWriter {
+		var streamClient *dynamodbstreams.Client
+		if c.WorldRole != servingDueWriter {
+			streamClient = dynamodbstreams.NewFromConfig(source.SDK())
+		}
+		if c.WorldRole == servingDueWriter {
+			audience.DueRepair = func(prepare context.Context, exact channel.WorldChannelKey, scope worldruntime.ProtectedAudienceDispatchScope) (func(context.Context) error, error) {
+				if prepare.Err() != nil || exact != route || scope == nil {
+					return nil, errRuntime
+				}
+				return func(life context.Context) error {
+					return writer.RunOwnedAudienceDue(life, client, client, c.AuthorityTable, exact, scope)
+				}, nil
+			}
+		} else if c.WorldRole == servingLeasedWriter {
 			audience.LeasedStream = func(prepare context.Context, exact channel.WorldChannelKey, scope worldruntime.ProtectedDispatchScope) (func(context.Context) error, error) {
 				if prepare.Err() != nil || exact != route || scope == nil {
 					return nil, errRuntime

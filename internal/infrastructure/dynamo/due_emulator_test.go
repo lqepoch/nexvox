@@ -103,7 +103,7 @@ func TestDynamoDBLocalScheduledOutboxChain(t *testing.T) {
 		t.Helper()
 		pages, _, err := reader.readTurn(ctx, 0, 1, when, 1, nil)
 		if err != nil || len(pages) != 1 || len(pages[0].hints) != 1 ||
-			pages[0].hints[0] != (dueHint{e.ID(), when, revision}) {
+			pages[0].hints[0] != (dueHint{id: e.ID(), when: when, revision: revision}) {
 			t.Fatalf("wrong due page: %v", err)
 		}
 		q, err := planScheduledV2ClaimFromSnapshot(p, table, pages[0].lane, route, pages[0].hints[0], get(jobKey), owner, when, time.Second)

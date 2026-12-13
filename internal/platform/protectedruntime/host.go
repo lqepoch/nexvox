@@ -126,6 +126,9 @@ type WorldAudienceConfig struct {
 	// LeasedStream is an exclusive owned fixture option, not a receiver capability.
 	// LeasedStream 是互斥的自有测试选项，不是接收网关能力。
 	LeasedStream LeasedWorldStreamPrepare
+	// DueRepair is an exclusive local writer option with no physical Stream reader.
+	// DueRepair 是独占的本地写入选项，不启动物理流读取器。
+	DueRepair OwnedAudienceRepairPrepare
 }
 
 // Host owns one local protected ingress listener and its opted-in delivery owners.
@@ -355,7 +358,7 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 
 	h := &Host{addr: addr, done: make(chan struct{})}
 	var runStream func(context.Context) error
-	if w := cfg.WorldAudience; w != nil && (!absentOwner(w.Dispatch) || w.LeasedStream != nil) {
+	if w := cfg.WorldAudience; w != nil && (!absentOwner(w.Dispatch) || w.LeasedStream != nil || w.DueRepair != nil) {
 		exact := w.Route
 		scope := func(call context.Context, route channel.WorldChannelKey, id message.ID, run worldruntime.ProtectedDispatchRun) error {
 			if call == nil || run == nil || authority.Err() != nil || route != exact || id.String() == "" || audience.Revision(route) == 0 {
@@ -391,10 +394,30 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 				})
 			}
 		}
-		if w.Stream != nil || w.LeasedStream != nil {
+		if w.Stream != nil || w.LeasedStream != nil || w.DueRepair != nil {
 			prepare, stop := context.WithTimeout(authority, cfg.Drain)
 			var prepareErr error
-			if w.LeasedStream != nil {
+			if w.DueRepair != nil {
+				boundScope := func(call context.Context, route channel.WorldChannelKey, revision uint64, id message.ID,
+					run func(context.Context, worldruntime.ProtectedAudiencePublication) error,
+				) error {
+					if run == nil || revision == 0 || audience.Revision(route) != revision {
+						return ErrConfig
+					}
+					return scope(call, route, id, func(bounded context.Context, _ worldruntime.ProtectedPublication) error {
+						if audience.Revision(route) != revision {
+							return ErrConfig
+						}
+						return run(bounded, func(publishCtx context.Context, confirmed channel.WorldChannelKey, pinned uint64, env message.Envelope) error {
+							if confirmed != route || env.ID() != id || pinned != revision {
+								return ErrConfig
+							}
+							return rt.PublishProtectedAudienceAtRevision(publishCtx, confirmed, pinned, env)
+						})
+					})
+				}
+				runStream, prepareErr = w.DueRepair(prepare, w.Route, boundScope)
+			} else if w.LeasedStream != nil {
 				runStream, prepareErr = w.LeasedStream(prepare, w.Route, scope)
 			} else {
 				runStream, prepareErr = w.Stream(prepare, w.Route, h.DispatchProtected)
@@ -538,7 +561,8 @@ func validConfig(c Config) bool {
 		c.LocalRegistry == nil || c.LocalRegistry.FreshnessLease() == 0 || c.IdleRecheck == nil ||
 		(!absentOwner(w.Dispatch) && w.Broker == nil) ||
 		(w.Stream != nil && (absentOwner(w.Dispatch) || c.WorldSend == nil)) ||
-		(w.LeasedStream != nil && (w.Stream != nil || !absentOwner(w.Dispatch) || c.WorldSend == nil || w.Broker == nil))) {
+		(w.LeasedStream != nil && (w.Stream != nil || !absentOwner(w.Dispatch) || c.WorldSend == nil || w.Broker == nil)) ||
+		(w.DueRepair != nil && (w.Stream != nil || w.LeasedStream != nil || !absentOwner(w.Dispatch) || c.WorldSend == nil || w.Broker == nil))) {
 		return false
 	}
 	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||

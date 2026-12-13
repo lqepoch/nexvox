@@ -26,7 +26,7 @@ func (a *ProtectedWorldAppender) claimFromShard(ctx context.Context, route chann
 	return a.claim(ctx, route, id, lease.owner, phase, &protectedShardPermit{appender: a, lease: lease}, nil)
 }
 
-func (p *protectedShardPermit) bound(ctx context.Context, a *ProtectedWorldAppender, owner string) (context.Context, context.CancelFunc, error) {
+func (p *protectedShardPermit) bound(ctx context.Context, a *ProtectedWorldAppender, _ channel.WorldChannelKey, owner string) (context.Context, context.CancelFunc, error) {
 	l := p.lease
 	if p.appender != a || a.messages == nil || !a.requireRouteGrant || l.issuer == nil || !l.owned || l.closed ||
 		l.issuer.sourceTable != a.messages.table || l.epoch == 0 || !validID(l.shard) || l.owner != owner {

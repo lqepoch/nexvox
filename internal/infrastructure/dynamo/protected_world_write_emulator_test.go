@@ -578,4 +578,65 @@ func verifyAcceptedAudienceFence(t *testing.T, ctx context.Context, client *dyna
 		t.Fatal("publication phase did not fail closed when the durable revision changed", err)
 	}
 	t.Log("Protected World acceptance pinned the viewer audience and blocked previous revisions at claim and publication")
+	third := makeMessage("audience-bound-due-active")
+	if _, err := writer.Append(ctx, proof, route, "audience-repair-current", third); err != nil {
+		t.Fatal("could not accept an explicit bound repair candidate", err)
+	}
+	reader, err := newScopedProtectedDueReader(client, repo.table, route, [32]byte{19}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := reader.lanePage(ctx, protectedDueLane(route, third.ID(), true), time.Now(), 1, nil)
+	if err != nil {
+		t.Fatal("could not read the bound signed due page", err)
+	}
+	var wake ProtectedWorldWake
+	for _, item := range page.wakes {
+		if item.MessageID == third.ID() {
+			wake = item
+		}
+	}
+	if wake.Route != route || wake.revision != 1 || wake.audienceRevision != 4 {
+		t.Fatal("audience due query did not return the exact independent revisions")
+	}
+	attempts := 0
+	scope := func(call context.Context, selected channel.WorldChannelKey, viewer uint64, id message.ID, run func(context.Context, worldruntime.ProtectedAudiencePublication) error) error {
+		if selected != route || viewer != 4 || id != third.ID() {
+			return ErrInvalidWorldWake
+		}
+		return run(call, func(_ context.Context, gotRoute channel.WorldChannelKey, gotViewer uint64, got message.Envelope) error {
+			if gotRoute != route || gotViewer != 4 || got.ID() != third.ID() {
+				return ErrInvalidWorldWake
+			}
+			attempts++
+			return nil
+		})
+	}
+	owners, err := newProtectedDueOwners(client, authorityTable, repo.table, route, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := owners.acquire(ctx, "owned-pinned-due", 20*time.Second)
+	if err != nil || prior.epoch != 1 {
+		t.Fatal("could not acquire the exact owned repair scope", err)
+	}
+	if contender, err := owners.acquire(ctx, "other-due-owner", 20*time.Second); contender != nil || !errors.Is(err, ErrLeaseLost) {
+		t.Fatal("a second repair owner acquired the same route", err)
+	}
+	current, err := owners.renew(ctx, prior, 20*time.Second)
+	if err != nil || current.epoch != prior.epoch || current.until <= prior.until {
+		t.Fatal("could not renew the exact owned due permit", err)
+	}
+	if err := reader.dispatchAudience(ctx, writer, wake, "owned-pinned-due", scope, prior); !errors.Is(err, ErrNotClaimable) || attempts != 0 {
+		t.Fatal("a replaced permit could still claim a due candidate", err)
+	}
+	for range 2 {
+		if err := reader.dispatchAudience(ctx, writer, wake, "owned-pinned-due", scope, current); err != nil {
+			t.Fatal("could not reconcile the same witnessed audience intent", err)
+		}
+	}
+	if attempts != 1 {
+		t.Fatal("audience-bound dispatch was not once-only through the pinned callback")
+	}
+	t.Log("Protected due repair retained the exact viewer revision across query, claim, callback and confirmation")
 }

@@ -156,3 +156,32 @@ func TestLeasedWriterRequiresAnExplicitSourceWithoutOtherFixtures(t *testing.T) 
 		delete(fields, key)
 	}
 }
+
+func TestOwnedDueWriterNeedsMessageTableButNoPhysicalSource(t *testing.T) {
+	fields := map[string]any{"world_role": servingDueWriter}
+	for _, key := range strings.Fields("emulator_directory listen tenant world channel authority_table directory_table messages_table pool client_id scope certificate_pem private_key_pem broker_endpoint broker_ca_pem broker_namespace broker_username broker_password") {
+		fields[key] = "owned"
+	}
+	read := func() (config, error) {
+		t.Helper()
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readConfig(bytes.NewReader(data))
+	}
+	if got, err := read(); err != nil || got.WorldRole != servingDueWriter || got.StreamARN != "" || got.Shard != "" {
+		t.Fatal("owned due writer was not accepted as an exclusive source", err)
+	}
+	for _, key := range []string{"stream_arn", "shard"} {
+		fields[key] = "owned"
+		if got, err := read(); !errors.Is(err, errConfig) || got != (config{}) {
+			t.Fatalf("owned due writer accepted the physical source field %s", key)
+		}
+		delete(fields, key)
+	}
+	delete(fields, "messages_table")
+	if got, err := read(); !errors.Is(err, errConfig) || got != (config{}) {
+		t.Fatal("owned due writer accepted no message table")
+	}
+}

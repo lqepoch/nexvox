@@ -81,7 +81,7 @@ func TestDynamoDBLocalScheduledContestedClaim(t *testing.T) {
 		}
 		return map[dueConfig][]dueHint{pages[0].lane.config: pages[0].hints, pages[1].lane.config: pages[1].hints}
 	}
-	want := dueHint{e.ID(), at, 1}
+	want := dueHint{id: e.ID(), when: at, revision: 1}
 	hints := read()
 	for _, c := range []dueConfig{configA, configB} {
 		if len(hints[c]) != 1 || hints[c][0] != want {

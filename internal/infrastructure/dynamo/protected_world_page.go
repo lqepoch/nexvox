@@ -83,13 +83,13 @@ func (a *ProtectedWorldAppender) processProtectedWorldPage(ctx context.Context, 
 
 // dispatchWake rechecks a witnessed route, time and revision on the existing claim path.
 // dispatchWake 在现有认领路径上重新校验已观察的路由、时间和版本。
-func (a *ProtectedWorldAppender) dispatchWake(ctx context.Context, wake ProtectedWorldWake, owner string, publish worldruntime.ProtectedPublication, shard *protectedShardPermit) error {
+func (a *ProtectedWorldAppender) dispatchWake(ctx context.Context, wake ProtectedWorldWake, owner string, publish worldruntime.ProtectedPublication, permit protectedClaimPermit) error {
 	if publish == nil || a == nil || a.requireAudienceGrant {
 		return ErrInvalid
 	}
-	c, err := a.claim(ctx, wake.Route, wake.MessageID, owner, "pending", shard, &wake)
+	c, err := a.claim(ctx, wake.Route, wake.MessageID, owner, "pending", permit, &wake)
 	if errors.Is(err, ErrNotClaimable) {
-		c, err = a.claim(ctx, wake.Route, wake.MessageID, owner, "claimed", shard, &wake)
+		c, err = a.claim(ctx, wake.Route, wake.MessageID, owner, "claimed", permit, &wake)
 	}
 	if err == nil {
 		err = a.publishOwned(ctx, c, publish)

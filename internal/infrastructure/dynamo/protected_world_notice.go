@@ -22,10 +22,11 @@ var ErrInvalidWorldWake = errors.New("invalid protected World intent wake")
 // ProtectedWorldWake contains a routing hint, never authority, content, or a receipt.
 // ProtectedWorldWake 仅包含路由提示，不包含授权、消息内容或回执。
 type ProtectedWorldWake struct {
-	Route     channel.WorldChannelKey
-	MessageID message.ID
-	revision  uint64
-	accepted  string
+	Route            channel.WorldChannelKey
+	MessageID        message.ID
+	revision         uint64
+	audienceRevision uint64
+	accepted         string
 }
 
 // DecodeProtectedWorldWake accepts guarded pending inserts from a caller-verified stream.
@@ -89,7 +90,16 @@ func (a *ProtectedWorldAppender) ConfirmedWorldWake(ctx context.Context, wake Pr
 		return false, ErrUnknown
 	}
 	row := out.Item
-	if !protectedExactKey(row, key) || getString(row, "schema") != protectedWorldOutboxSchema ||
+	schema := protectedWorldOutboxSchema
+	if a.requireAudienceGrant {
+		if wake.audienceRevision == 0 || wake.audienceRevision != protectedReadUint(row["audience_revision"]) {
+			return false, nil
+		}
+		schema = protectedAudienceOutboxSchema
+	} else if wake.audienceRevision != 0 || row["audience_revision"] != nil {
+		return false, nil
+	}
+	if !protectedExactKey(row, key) || getString(row, "schema") != schema ||
 		getString(row, "tenant") != wake.Route.Tenant().String() || getString(row, "world") != wake.Route.World().String() ||
 		getString(row, "channel") != wake.Route.Channel().String() || getString(row, "message_id") != wake.MessageID.String() ||
 		getString(row, "accepted_at") != wake.accepted || protectedReadUint(row["send_grant_revision"]) != wake.revision {
