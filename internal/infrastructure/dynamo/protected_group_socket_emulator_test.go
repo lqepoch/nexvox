@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +33,8 @@ type ownedGroupSocket struct {
 	assertFenced   func()
 	publishWorld   func(string, string)
 	expectWorld    func(string, string)
+	sendPlayer     func(channel.RoutingKey, string) (message.ID, error)
+	expectPlayer   func(message.ID, string)
 }
 
 func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionAuthority, sessions *identity.ProtectedSessions, credential string,
@@ -101,6 +104,7 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 		Audience: audience, Authorize: authorize,
 	}
 	if audience != nil {
+		owned.AuthorizeOwnedGroupSend = provider.AuthorizeSend
 		missing := owned
 		missing.LocalBroker = nil
 		if unexpected, err := realtime.New(realtime.Config{ProtectedWorld: &missing}); unexpected != nil || err == nil {
@@ -205,6 +209,31 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 	}
 	var baseline uint64
 	return ownedGroupSocket{
+		sendPlayer: func(target channel.RoutingKey, body string) (message.ID, error) {
+			t.Helper()
+			return adapter.SendOwnedGroup(ctx, token.Reveal(), target, body)
+		},
+		expectPlayer: func(id message.ID, body string) {
+			t.Helper()
+			reply := read()
+			var got struct {
+				Version int    `json:"protocol_version"`
+				Type    string `json:"message_type"`
+				Sender  string `json:"sender_id"`
+				Tenant  string `json:"tenant_id"`
+				World   string `json:"world_id"`
+				Kind    string `json:"channel_kind"`
+				Channel string `json:"channel_id"`
+				ID      string `json:"message_id"`
+				Body    string `json:"body"`
+			}
+			if reply.Push == nil || reply.Push.Channel != group.Topic() || reply.Push.Pub == nil || json.Unmarshal(reply.Push.Pub.Data, &got) != nil ||
+				got.Version != 2 || got.Type != "player_chat" || got.Sender != actor.Account.String() ||
+				got.Tenant != actor.Tenant.String() || got.World != actor.World.String() || got.Kind != "guild" ||
+				got.Channel != route.ID().String() || got.ID != id.String() || got.Body != body {
+				t.Fatal("original socket did not receive the exact group player envelope")
+			}
+		},
 		publishWorld: func(id, body string) {
 			t.Helper()
 			if err := adapter.PublishProtectedAudience(ctx, control, worldEnvelope(id, body)); err != nil {

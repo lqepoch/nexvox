@@ -16,6 +16,7 @@ import (
 const (
 	protectedGroupDefinitionSchema = "nexvox-typed-group-definition-v1"
 	protectedGroupMemberSchema     = "nexvox-typed-group-member-v1"
+	protectedGroupSendSchema       = "nexvox-typed-group-send-v1"
 )
 
 type protectedGroupReader interface {
@@ -59,6 +60,12 @@ func protectedGroupMemberKey(route channel.RoutingKey, account identity.UserID) 
 	return map[string]types.AttributeValue{"pk": str("typed-group-member#" + hash(scope.Tenant().String(), scope.World().String(), kind, route.ID().String(), account.String())), "sk": str("MEMBER#v1")}
 }
 
+func protectedGroupSendKey(route channel.RoutingKey, account identity.UserID) map[string]types.AttributeValue {
+	scope := route.Scope()
+	kind := strconv.FormatUint(uint64(route.Kind()), 10)
+	return map[string]types.AttributeValue{"pk": str("typed-group-send#" + hash(scope.Tenant().String(), scope.World().String(), kind, route.ID().String(), account.String())), "sk": str("SEND#v1")}
+}
+
 func exactGroupScope(row map[string]types.AttributeValue, route channel.RoutingKey) bool {
 	return getString(row, "tenant") == route.Scope().Tenant().String() && getString(row, "world") == route.Scope().World().String() &&
 		getString(row, "channel") == route.ID().String() && protectedReadUint(row["kind"]) == uint64(route.Kind())
@@ -79,6 +86,17 @@ func (g *ProtectedGroupSubscription) Authorize(ctx context.Context, actor identi
 // Observe returns the version of one coherent positive membership, never a wire grant.
 // Observe 返回一次一致且有效的成员版本，不颁发线上授权凭证。
 func (g *ProtectedGroupSubscription) Observe(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) (channel.GroupMembershipVersion, error) {
+	return g.observe(ctx, actor, route, false)
+}
+
+// AuthorizeSend inspects independent send authority together with the exact current group membership.
+// AuthorizeSend 将独立发送权威与当前确切群组成员关系一起核验。
+func (g *ProtectedGroupSubscription) AuthorizeSend(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey) error {
+	_, err := g.observe(ctx, actor, route, true)
+	return err
+}
+
+func (g *ProtectedGroupSubscription) observe(ctx context.Context, actor identity.ProtectedActor, route channel.RoutingKey, send bool) (channel.GroupMembershipVersion, error) {
 	var zero channel.GroupMembershipVersion
 	if g == nil || ctx == nil {
 		return zero, identity.ErrUnavailable
@@ -93,8 +111,11 @@ func (g *ProtectedGroupSubscription) Observe(ctx context.Context, actor identity
 	if ctx.Err() != nil || !time.Now().Before(until) {
 		return zero, identity.ErrUnavailable
 	}
-	keys := [3]map[string]types.AttributeValue{
+	keys := []map[string]types.AttributeValue{
 		protectedBindingKey(actor.Tenant, actor.Account), protectedGroupDefinitionKey(route), protectedGroupMemberKey(route, actor.Account),
+	}
+	if send {
+		keys = append(keys, protectedGroupSendKey(route, actor.Account))
 	}
 	items := make([]types.TransactGetItem, 0, len(keys))
 	for _, key := range keys {
@@ -134,9 +155,27 @@ func (g *ProtectedGroupSubscription) Observe(ctx context.Context, actor identity
 		protectedReadUint(member["generation"]) == 0 || protectedReadUint(member["binding_revision"]) == 0 {
 		return zero, identity.ErrUnavailable
 	}
-	if !active || !present || !subscribe || defRevision != revision ||
+	if !active || !present || !send && !subscribe || defRevision != revision ||
 		protectedReadUint(member["generation"]) != uint64(actor.Generation) || protectedReadUint(member["binding_revision"]) != actor.Revision {
 		return zero, identity.ErrUnauthenticated
+	}
+	if send {
+		grant := out.Responses[3].Item
+		allowed, typed := groupFlag(grant, "allowed")
+		if len(grant) == 0 {
+			return zero, identity.ErrUnauthenticated
+		}
+		if len(grant) != 15 || !protectedExactKey(grant, keys[3]) || getString(grant, "schema") != protectedGroupSendSchema ||
+			!exactGroupScope(grant, route) || !typed || protectedReadUint(grant["revision"]) == 0 ||
+			protectedReadUint(grant["definition_revision"]) == 0 || protectedReadUint(grant["member_revision"]) == 0 ||
+			protectedReadUint(grant["generation"]) == 0 || protectedReadUint(grant["binding_revision"]) == 0 {
+			return zero, identity.ErrUnavailable
+		}
+		if !allowed || getString(grant, "account") != actor.Account.String() || getString(grant, "character") != actor.Character.String() ||
+			protectedReadUint(grant["definition_revision"]) != revision || protectedReadUint(grant["member_revision"]) != memberRevision ||
+			protectedReadUint(grant["generation"]) != uint64(actor.Generation) || protectedReadUint(grant["binding_revision"]) != actor.Revision {
+			return zero, identity.ErrUnauthenticated
+		}
 	}
 	if ctx.Err() != nil || !time.Now().Before(until) {
 		return zero, identity.ErrUnavailable
