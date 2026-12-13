@@ -262,7 +262,7 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		}
 		post(httpapi.PrivateTestSendPath, privateToken, "", `{"peer":"unknown-ref","retryKey":"private-command-send","body":"unroutable"}`, http.StatusNotFound)
 	}
-	verifyRecipient := func(login *emulatorAccessToken, character, expectedID, body string) {
+	verifyRecipient := func(login *emulatorAccessToken, character, expectedID, body string) (string, string) {
 		t.Helper()
 		receiverToken, _ := post(httpapi.PrivateTestExchangePath, login.token, "", `{"characterId":"`+character+`"}`, http.StatusCreated)["sessionToken"].(string)
 		items, ok := post(httpapi.PrivateTestRecentPath, receiverToken, "", `{"peer":"sender-ref","limit":1}`, http.StatusOK)["messages"].([]any)
@@ -273,11 +273,44 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		if !ok || item["messageId"] != expectedID || item["body"] != body {
 			t.Fatal("fresh recipient did not read only its exact message")
 		}
+		reference, _ := item["readReference"].(string)
+		if dynamic != (reference != "") {
+			t.Fatal("the marker reference was not restricted to the directory profile")
+		}
+		return receiverToken, reference
 	}
-	verifyRecipient(addReceiver(), "receiver-character", receiptID, "exact offline command body")
+	firstRecipient := addReceiver()
+	firstToken, firstReference := verifyRecipient(firstRecipient, "receiver-character", receiptID, "exact offline command body")
 	if dynamic {
-		verifyRecipient(addSecond(), "other-character", secondID, "different offline command body")
-		t.Log("Formal protected emulator command routed two offline conversations to distinct signed recipients")
+		secondToken, secondReference := verifyRecipient(addSecond(), "other-character", secondID, "different offline command body")
+		ackBody := func(ref string) string { return `{"peer":"sender-ref","readReference":"` + ref + `"}` }
+		post(httpapi.PrivateTestAcknowledgePath, token, "", ackBody(firstReference), http.StatusUnauthorized)
+		post(httpapi.PrivateTestAcknowledgePath, secondToken, "", ackBody(firstReference), http.StatusNotFound)
+		anotherSession, _ := post(httpapi.PrivateTestExchangePath, firstRecipient.token, "", `{"characterId":"receiver-character"}`, http.StatusCreated)["sessionToken"].(string)
+		post(httpapi.PrivateTestAcknowledgePath, anotherSession, "", ackBody(firstReference), http.StatusNotFound)
+		leading := "A"
+		if firstReference[0] == 'A' {
+			leading = "B"
+		}
+		post(httpapi.PrivateTestAcknowledgePath, firstToken, "", ackBody(leading+firstReference[1:]), http.StatusNotFound)
+		for range 2 {
+			if got := post(httpapi.PrivateTestAcknowledgePath, firstToken, "", ackBody(firstReference), http.StatusOK)["marked"]; got != true {
+				t.Fatal("formal directory marker did not acknowledge exact retry")
+			}
+		}
+		if got := post(httpapi.PrivateTestAcknowledgePath, secondToken, "", ackBody(secondReference), http.StatusOK)["marked"]; got != true {
+			t.Fatal("second authorized recipient could not independently acknowledge")
+		}
+		t.Log("Formal protected emulator command routed two offline conversations and confined read acknowledgement to each exact private session")
+	} else {
+		resp, err := httpClient.Get("https://" + address + httpapi.PrivateTestAcknowledgePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatal("fixed-pair profile mounted the directory-only marker path")
+		}
 	}
 	if calibration == "wss32" {
 		qualifyProtectedCommandWorld32(t, ctx, client, authority, directory, external, actor, address, topic, dialer, socket, token, post)

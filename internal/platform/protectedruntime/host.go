@@ -277,6 +277,9 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		mux.Handle(httpapi.PrivateTestExchangePath, ownedRequest(privateExchange))
 		mux.Handle(httpapi.PrivateTestSendPath, ownedRequest(privateOperations))
 		mux.Handle(httpapi.PrivateTestRecentPath, ownedRequest(privateOperations))
+		if cfg.PrivateTest.Operations.Acknowledge != nil {
+			mux.Handle(httpapi.PrivateTestAcknowledgePath, ownedRequest(privateOperations))
+		}
 	}
 	mux.Handle("GET "+websocketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil || phase.State() != lifecycle.Ready {
