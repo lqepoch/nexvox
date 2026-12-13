@@ -25,6 +25,7 @@ type config struct {
 	BrokerEndpoint, BrokerCA, BrokerNamespace     string
 	BrokerUsername, BrokerPassword                string
 	Private                                       *privateConfig
+	Group                                         *groupTestConfig
 }
 
 func readConfig(input io.Reader) (config, error) {
@@ -66,6 +67,18 @@ func readConfig(input io.Reader) (config, error) {
 				}
 			}
 			c.Private = &private
+			continue
+		}
+		if err == nil && isString && key == "group_test" {
+			if c.Group != nil {
+				return empty, errConfig
+			}
+			var raw json.RawMessage
+			var group groupTestConfig
+			if d.Decode(&raw) != nil || jsonv2.Unmarshal(raw, &group, jsonv2.RejectUnknownMembers(true)) != nil || !group.complete() {
+				return empty, errConfig
+			}
+			c.Group = &group
 			continue
 		}
 		dst := fields[key]

@@ -135,13 +135,18 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	}
 	sessionIssuer, _ := message.ParseID("nexvox-protected-emulator")
 	sessionAudience, _ := message.ParseID("nexvox-local-world")
+	group, err := c.groupTest(client)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
 	host, err := protectedruntime.Start(owner, listener, protectedruntime.Config{
 		Accounts: auth, Sessions: authority, Authorize: subs.Authorize, Certificate: cert, LocalRegistry: registry,
 		Session:  identity.SessionConfig{Tenant: tenant, Issuer: sessionIssuer, Audience: sessionAudience, Lifetime: localSessionLifetime, Timeout: time.Second},
 		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
 		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
-		PrivateTest: privateTest,
+		PrivateTest: privateTest, GroupTest: group,
 		WorldAudience: &protectedruntime.WorldAudienceConfig{
 			Route: route, Read: subs.Observe, Broker: broker, Dispatch: writer,
 			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond},

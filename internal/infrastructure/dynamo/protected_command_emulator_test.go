@@ -31,6 +31,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	rtadapter "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/service/privatemessage"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
@@ -119,13 +120,17 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 	privateAuthority, privateMessages := localfixture.PrivateTestTable(t, ctx, client), localfixture.PrivateTestTable(t, ctx, client)
 	pairConfig, addReceiver := seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "receiver")
 	var addSecond func() *emulatorAccessToken
+	var groupTest map[string]string
+	var groupTopic string
+	var permitGroup, removeGroup func()
 	if dynamic {
 		_, addSecond = seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "other")
 		pairConfig["mode"] = "directory-pairs-v1"
 		delete(pairConfig, "first")
 		delete(pairConfig, "second")
+		groupTest, groupTopic, permitGroup, removeGroup = seedFormalGroup(t, ctx, client, authority, actor)
 	}
-	cfg, err := json.Marshal(map[string]any{
+	settings := map[string]any{
 		"private_test": pairConfig,
 
 		"emulator_directory": os.Getenv(localfixture.AWSEmulatorDirEnv), "listen": "127.0.0.1:0",
@@ -136,7 +141,11 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		"private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})),
 		"broker_endpoint": valkey.endpoint, "broker_ca_pem": valkey.ca, "broker_namespace": "protected-world-command",
 		"broker_username": "default", "broker_password": valkey.password,
-	})
+	}
+	if groupTest != nil {
+		settings["group_test"] = groupTest
+	}
+	cfg, err := json.Marshal(settings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,9 +252,44 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		!bytes.Contains(frame.Push.Pub.Data, []byte(id)) || !bytes.Contains(frame.Push.Pub.Data, []byte("native command exact body")) {
 		t.Fatal("formal command did not deliver the accepted receipt")
 	}
+	if dynamic {
+		if s := command(&protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: groupTopic}}); s.Subscribe == nil || s.Error != nil {
+			t.Fatal("formal command rejected its exact separately authorized group subscription")
+		}
+		const groupBody = `{"body":"exact ephemeral group body"}`
+		post(httpapi.GroupTestSendPath, token, "", groupBody, http.StatusNotFound)
+		permitGroup()
+		post(httpapi.GroupTestSendPath, token, "unsupported", groupBody, http.StatusBadRequest)
+		post(httpapi.GroupTestSendPath, token, "", `{"body":"not allowed","sender_id":"spoof"}`, http.StatusBadRequest)
+		accepted := post(httpapi.GroupTestSendPath, token, "", groupBody, http.StatusOK)
+		groupID, _ := accepted["messageId"].(string)
+		groupFrame := read()
+		if groupID == "" || accepted["delivery"] != "ephemeral" || groupFrame.Push == nil ||
+			groupFrame.Push.Channel != groupTopic || groupFrame.Push.Pub == nil {
+			t.Fatal("formal command did not return and deliver the exact ephemeral group frame")
+		}
+		var seen map[string]any
+		if json.Unmarshal(groupFrame.Push.Pub.Data, &seen) != nil || seen["message_id"] != groupID ||
+			seen["sender_id"] != account.String() || seen["body"] != "exact ephemeral group body" {
+			t.Fatal("formal command group publication did not attribute its signed actor")
+		}
+		removeGroup()
+		post(httpapi.GroupTestSendPath, token, "", groupBody, http.StatusNotFound)
+		worldAgain := post("/v1/tenants/command-tenant/worlds/command-world/channels/command-room/messages", token, "world-after-owned-group-removal", `{"body":"World survives group removal"}`, http.StatusAccepted)
+		worldID, _ := worldAgain["messageId"].(string)
+		worldFrame := read()
+		if worldID == "" || worldFrame.Push == nil || worldFrame.Push.Channel != topic || worldFrame.Push.Pub == nil ||
+			!bytes.Contains(worldFrame.Push.Pub.Data, []byte(worldID)) {
+			t.Fatal("group removal affected independently authorized World delivery")
+		}
+		t.Log("Built protected emulator command required separate group-send authority, delivered an attributed ephemeral frame and retained World after signed group removal")
+	}
 	privateToken, _ := post(httpapi.PrivateTestExchangePath, external.token, "", `{"characterId":"command-character"}`, http.StatusCreated)["sessionToken"].(string)
 	const privatePayload = `{"peer":"receiver-ref","retryKey":"private-command-send","body":"exact offline command body"}`
 	post(httpapi.PrivateTestSendPath, token, "", privatePayload, http.StatusUnauthorized)
+	if dynamic {
+		post(httpapi.GroupTestSendPath, privateToken, "", `{"body":"wrong private profile"}`, http.StatusNotFound)
+	}
 	receiptID, _ := post(httpapi.PrivateTestSendPath, privateToken, "", privatePayload, http.StatusOK)["messageId"].(string)
 	if receiptID == "" {
 		t.Fatal("formal command did not durably accept the private send")
@@ -310,6 +354,14 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatal("fixed-pair profile mounted the directory-only marker path")
+		}
+		other, err := httpClient.Get("https://" + address + httpapi.GroupTestSendPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = other.Body.Close()
+		if other.StatusCode != http.StatusNotFound {
+			t.Fatal("default protected command mounted an unconfigured group path")
 		}
 	}
 	if calibration == "wss32" {
@@ -413,4 +465,64 @@ func seedCommandPrivate(t *testing.T, ctx context.Context, client *dynamodb.Clie
 		bindSubject(bob, receiverInc, login)
 		return login
 	}
+}
+
+func seedFormalGroup(t *testing.T, ctx context.Context, client *dynamodb.Client, table string, actor identity.ProtectedActor) (map[string]string, string, func(), func()) {
+	t.Helper()
+	route, err := channel.ParseWorldRoutingKey(channel.KindGuild, actor.Tenant.String(), actor.World.String(), "owned-command-guild")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := NewProtectedGroupSubscription(table, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic, err := rtadapter.NewOwnedGroup(route, provider.Observe, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, _ := message.ParseID("owned-command-group-remover")
+	removal, err := NewGroupRemovalOwner(table, client, route, writer, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := func(key map[string]types.AttributeValue, schema string) map[string]types.AttributeValue {
+		key["schema"], key["tenant"], key["world"] = str(schema), str(actor.Tenant.String()), str(actor.World.String())
+		key["kind"], key["channel"] = protectedUint(uint64(route.Kind())), str(route.ID().String())
+		return key
+	}
+	actorRow := func(key map[string]types.AttributeValue, schema string) map[string]types.AttributeValue {
+		key = row(key, schema)
+		key["account"], key["character"] = str(actor.Account.String()), str(actor.Character.String())
+		key["generation"], key["binding_revision"] = protectedUint(uint64(actor.Generation)), protectedUint(actor.Revision)
+		key["definition_revision"], key["revision"] = protectedUint(1), protectedUint(1)
+		return key
+	}
+	put := func(row map[string]types.AttributeValue) {
+		t.Helper()
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &table, Item: row}); err != nil {
+			t.Fatal("owned exact group authority could not be provisioned", err)
+		}
+	}
+	yes := &types.AttributeValueMemberBOOL{Value: true}
+	definition := row(protectedGroupDefinitionKey(route), protectedGroupDefinitionSchema)
+	definition["revision"], definition["active"] = protectedUint(1), yes
+	put(definition)
+	member := actorRow(protectedGroupMemberKey(route, actor.Account), protectedGroupMemberSchema)
+	member["present"], member["subscribe"] = yes, yes
+	put(member)
+	control := row(protectedGroupWriterKey(route, writer), protectedGroupWriterSchema)
+	control["owner"], control["epoch"], control["enabled"] = str(writer.String()), protectedUint(1), yes
+	put(control)
+	return map[string]string{"mode": "single-ephemeral-v1", "kind": "guild", "channel": route.ID().String()}, topic.Topic(), func() {
+			t.Helper()
+			grant := actorRow(protectedGroupSendKey(route, actor.Account), protectedGroupSendSchema)
+			grant["allowed"], grant["member_revision"] = yes, protectedUint(1)
+			put(grant)
+		}, func() {
+			t.Helper()
+			if revision, err := removal.Revoke(ctx, actor, 1, 1); revision != 2 || err != nil {
+				t.Fatal("could not commit owned exact group removal for the formal command", err)
+			}
+		}
 }
