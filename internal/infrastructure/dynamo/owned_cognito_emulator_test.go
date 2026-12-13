@@ -34,6 +34,7 @@ type emulatorAccessToken struct {
 	token    string
 	identity cognito.Identity
 	clientID string
+	poolID   string
 	emulator *localfixture.AWSEmulator
 }
 
@@ -91,7 +92,16 @@ func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
 			t.Error("AWS Emulator did not remove the fixture Cognito domain")
 		}
 	})
-	const user = "nexvox-emulated-user"
+	return ownedEmulatorPoolUser(t, emulator, aws.ToString(poolID), clientID, "nexvox-emulated-user")
+}
+
+func ownedEmulatorPoolUser(t *testing.T, emulator *localfixture.AWSEmulator, pool, clientID, user string) *emulatorAccessToken {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sdk := emulator.SDK()
+	client := cognitoidp.NewFromConfig(sdk)
+	poolID := aws.String(pool)
 	pass := "Aa1!" + rand.Text()
 	// Provision only the disposable fixture user; login itself must use the public PKCE flow.
 	// 只创建临时测试用户；登录本身必须走公开客户端的 PKCE 流程。
@@ -133,7 +143,7 @@ func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
 		t.Fatal("Cognito verifier accepted an ID token for application admission")
 	}
 	t.Log("Verified the unchanged AWS Emulator Cognito PKCE access token and required chat scope")
-	return &emulatorAccessToken{verifier: verifier, token: token, identity: external, clientID: clientID, emulator: emulator}
+	return &emulatorAccessToken{verifier: verifier, token: token, identity: external, clientID: clientID, poolID: pool, emulator: emulator}
 }
 
 type fixturePKCETokens struct {

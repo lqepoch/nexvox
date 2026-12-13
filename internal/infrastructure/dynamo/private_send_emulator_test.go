@@ -2,8 +2,13 @@ package dynamo
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,11 +16,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
+	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/privatepolicy"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/identity/cognito"
+	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
 	"github.com/lqepoch/nexvox/internal/service/privatemessage"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
@@ -318,9 +325,111 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	}
 	count(0)
 	setSendGrant(ctx, 5, actorIncarnation.String(), peerIncarnation.String())
+	history, err := NewPrivateHistory(authority, messageTable, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceRef, _ := privatepolicy.ParsePeerReference("alice-history-reference")
+	cert, roots := ownedProtectedTLS(t)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostLife, stopHost := context.WithCancel(ctx)
+	defer stopHost()
+	webAudience, _ := message.ParseID("world-only-audience")
+	host, err := protectedruntime.Start(hostLife, listener, protectedruntime.Config{
+		Accounts: v2Accounts, Sessions: authority,
+		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: webAudience, Lifetime: 30 * time.Second, Timeout: time.Second},
+		Authorize: func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error {
+			return identity.ErrUnauthenticated
+		},
+		Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
+		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: time.Second,
+		PrivateTest: &protectedruntime.PrivateTestConfig{Sessions: v2Sessions, Timeout: 3 * time.Second, Operations: httpapi.PrivateTestOperations{
+			Send: func(call context.Context, ref identity.SessionReference, input httpapi.PrivateTestRequest, retry message.ID, body string) (message.ID, error) {
+				active, ok := ref.Initial()
+				if !ok || active.Actor.Tenant != tenant || active.Actor.Account.String() != alice.Account() || input.Peer != peerRef {
+					return message.ID{}, privatemessage.ErrDenied
+				}
+				receipt, err := sender.Send(call, ref, peerRef, privatemessage.Request{Scope: scope, RetryKey: retry, Body: body})
+				return receipt.ID, err
+			},
+			Read: func(call context.Context, ref identity.SessionReference, input httpapi.PrivateTestRequest, limit int) ([]httpapi.PrivateTestMessage, error) {
+				active, ok := ref.Initial()
+				if !ok || active.Actor.Tenant != tenant || active.Actor.Account.String() != bob.Account() || input.Peer != aliceRef {
+					return nil, privatemessage.ErrDenied
+				}
+				items, err := history.ReadRecent(call, ref, pair, bob, aliceRef, limit)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]httpapi.PrivateTestMessage, 0, len(items))
+				for _, item := range items {
+					out = append(out, httpapi.PrivateTestMessage{ID: item.ID, Body: item.Body})
+				}
+				return out, nil
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopHost()
+		if err := host.Wait(); err != nil {
+			t.Error(err)
+		}
+	}()
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
+	defer transport.CloseIdleConnections()
+	web := &http.Client{Transport: transport, Timeout: 4 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	post := func(path, token, payload string, want int, target any) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host.Addr().String()+path, strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := web.Do(req)
+		if err != nil {
+			t.Fatal("the owned private HTTPS operation failed", err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != want || res.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("unexpected private HTTPS status: got %d; want %d", res.StatusCode, want)
+		}
+		if target != nil && json.NewDecoder(res.Body).Decode(target) != nil {
+			t.Fatal("invalid private HTTPS response")
+		}
+	}
+	exchange := func(path, token, character string) string {
+		t.Helper()
+		var response struct {
+			Token string `json:"sessionToken"`
+		}
+		post(path, token, `{"characterId":"`+character+`"}`, http.StatusCreated, &response)
+		if response.Token == "" {
+			t.Fatal("the owned profile issued no opaque session")
+		}
+		return response.Token
+	}
+	wireAlice := exchange(httpapi.PrivateTestExchangePath, credential.token, aliceActor.Character.String())
+	wireWorld := exchange(httpapi.ProtectedExchangePath, credential.token, aliceActor.Character.String())
+	wirePayload := `{"peer":"bob-reference","retryKey":"same-retry","body":"durable private body"}`
+	post(httpapi.PrivateTestSendPath, wireWorld, wirePayload, http.StatusUnauthorized, nil)
+	post(httpapi.PrivateTestSendPath, wireAlice, `{"peer":"alice-history-reference","retryKey":"wrong-peer","body":"not accepted"}`, http.StatusNotFound, nil)
+	post(httpapi.PrivateTestSendPath, wireAlice, `{"peer":"bob-reference","retryKey":"spoofed","body":"not accepted","actor":"bob"}`, http.StatusBadRequest, nil)
+	count(0)
+	var accepted struct {
+		ID string `json:"messageId"`
+	}
+	post(httpapi.PrivateTestSendPath, wireAlice, wirePayload, http.StatusOK, &accepted)
 	first, err := sender.Send(ctx, reference, peerRef, request)
-	if err != nil || first.ID.String() == "" {
-		t.Fatal("owned exact private send did not commit", err)
+	if err != nil || first.ID.String() == "" || first.ID.String() != accepted.ID {
+		t.Fatal("the exact HTTPS private receipt did not match a freshly authorized replay", err)
 	}
 	count(7)
 	// The accepted send happened before the recipient had any issued session.
@@ -334,7 +443,7 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 			t.Fatal("receiver had an issued session before offline acceptance")
 		}
 	}
-	bobLogin := ownedEmulatorAccessToken(t)
+	bobLogin := ownedEmulatorPoolUser(t, credential.emulator, credential.poolID, credential.clientID, "nexvox-emulated-recipient")
 	bobActor := actor("bob", "bob-character")
 	seedActor(ctx, bobActor)
 	bobExternal := identity.IssuerSubject{Issuer: bobLogin.identity.Issuer, Subject: bobLogin.identity.Subject}
@@ -347,44 +456,11 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		str(privateSenderDirectorySchema), str(tenant.String()), str(bobTag.String()), str(bob.Account()), str(peerIncarnation.String())
 	bobDirectory["revision"], bobDirectory["active"] = protectedUint(1), &types.AttributeValueMemberBOOL{Value: true}
 	put(ctx, authorityTable, bobDirectory)
-	bobResolver, err := NewPrivateCognitoDirectory(authority, bobExternal.Issuer, tenant)
+	wireBob := exchange(httpapi.PrivateTestExchangePath, bobLogin.token, bobActor.Character.String())
+	bobRef, err := v2Sessions.Bind(ctx, wireBob)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobAuth, err := identity.StartCognitoLocal(ctx, identity.Config{
-		Cognito: cognito.Config{Issuer: bobExternal.Issuer, ClientID: bobLogin.clientID, RequiredScopes: []string{testCognitoScope}, MaxKeyAge: time.Minute},
-		Tenant:  tenant, Resolver: bobResolver, RefreshInterval: 20 * time.Second, RefreshTimeout: time.Second,
-		BindingTimeout: time.Second, MaxBindingAge: 30 * time.Second,
-	}, bobLogin.emulator)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		stop, done := context.WithTimeout(context.Background(), time.Second)
-		defer done()
-		if err := bobAuth.Close(stop); err != nil {
-			t.Error(err)
-		}
-	})
-	bobSessions, err := identity.NewPrivateAnchorSessions(bobAuth, authority, identity.SessionConfig{
-		Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobToken, _, err := bobSessions.Exchange(ctx, bobLogin.token, bobActor.Character)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobRef, err := bobSessions.Bind(ctx, bobToken.Reveal())
-	if err != nil {
-		t.Fatal(err)
-	}
-	history, err := NewPrivateHistory(authority, messageTable, tenant)
-	if err != nil {
-		t.Fatal(err)
-	}
-	aliceRef, _ := privatepolicy.ParsePeerReference("alice-history-reference")
 	writeAliceAlias := func(revision uint64, account string) {
 		row := privatePeerAliasKey(tenant, aliceRef)
 		row["schema"], row["tenant"], row["reference"], row["account"], row["incarnation"] =
@@ -411,7 +487,20 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		}
 	}
 	denyHistory()
+	const recentBody = `{"peer":"alice-history-reference","limit":1}`
+	post(httpapi.PrivateTestRecentPath, wireBob, recentBody, http.StatusNotFound, nil)
+	post(httpapi.PrivateTestRecentPath, wireAlice, recentBody, http.StatusNotFound, nil)
 	grantHistory(ctx, 1, true)
+	var received struct {
+		Messages []struct {
+			ID   string `json:"messageId"`
+			Body string `json:"body"`
+		} `json:"messages"`
+	}
+	post(httpapi.PrivateTestRecentPath, wireBob, recentBody, http.StatusOK, &received)
+	if len(received.Messages) != 1 || received.Messages[0].ID != accepted.ID || received.Messages[0].Body != request.Body {
+		t.Fatal("the real offline recipient did not read the exact message over HTTPS")
+	}
 	if got, err := history.ReadLatest(ctx, bobRef, pair, bob, aliceRef); err != nil || got.ID != first.ID || got.Ordinal != 1 || got.Body != request.Body {
 		t.Fatal("a fresh receiver could not read the exact offline message", err)
 	}
@@ -532,7 +621,7 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		t.Fatal("the receiver did not get one coherent newest-first history window", err)
 	}
 	checkRecentDenied(0)
-	checkRecentDenied(MaxPrivateRecent + 1)
+	checkRecentDenied(privatemessage.MaxRecent + 1)
 	checkRecentDenied(4)
 	w.beforeHistoryBody = func(call context.Context) { grantHistory(call, 4, true) }
 	checkRecentDenied(3)

@@ -94,10 +94,6 @@ func (h *PrivateHistory) read(ctx context.Context, reference identity.SessionRef
 	return rows[0], nil
 }
 
-// MaxPrivateRecent is the maximum number of recent messages in one coherent release.
-// MaxPrivateRecent 是一次一致性返回允许的最大近期私信条数。
-const MaxPrivateRecent = 8
-
 // ReadRecent returns the newest contiguous authorized messages in descending commit order.
 // No partial page or metadata is returned on an authorization, epoch or integrity failure.
 // ReadRecent 按提交顺序倒序返回最近连续且获准的私信。
@@ -107,7 +103,7 @@ func (h *PrivateHistory) ReadRecent(ctx context.Context, reference identity.Sess
 }
 
 func (h *PrivateHistory) readWindow(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64, limit int) ([]PrivateHistoryResult, error) {
-	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant || peerRef.String() == "" || limit < 1 || limit > MaxPrivateRecent {
+	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant || peerRef.String() == "" || limit < 1 || limit > privatemessage.MaxRecent {
 		return nil, privatemessage.ErrDenied
 	}
 	other, ok := pair.Other(viewer)
