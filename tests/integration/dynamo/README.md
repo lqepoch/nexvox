@@ -112,5 +112,10 @@ deployment readiness.
 The protected World write check uses exact issued-session and account binding
 conditions in the same transaction as the message, outbox, and receipt. Failed
 or uncertain writes cannot expose an earlier receipt without a coherent snapshot
-of current authority. The suite covers the storage fence and does not mount a
-public send route, grant channel permission, run Valkey, or prove delivery.
+of current authority. A separate loopback-only TLS case uses a Cognito PKCE
+access token to obtain an opaque session and reach the opt-in protected REST
+send route. The test supplies an explicit send policy distinct from subscription
+permission, checks stable authorized replay, and denies replay after policy or
+session revocation. HTTP 202 only confirms acceptance. This fixture does not
+enable the production route, provide production channel policy, run Valkey, or
+prove delivery.

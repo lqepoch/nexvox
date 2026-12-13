@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
@@ -31,5 +32,21 @@ func (a sendAppender) Append(ctx context.Context, route channel.WorldChannelKey,
 		return send.CommitReceipt{}, send.ErrUnavailable
 	default:
 		return send.CommitReceipt{Route: receipt.Route, Envelope: receipt.Envelope}, nil
+	}
+}
+
+// AppendProtected maps the verified World storage result to the shared send layer.
+// AppendProtected 将已核验的世界频道存储结果映射到共享发送层。
+func (a *ProtectedWorldAppender) AppendProtected(ctx context.Context, proof identity.WorldSendSession, route channel.WorldChannelKey, key string, env message.Envelope) (send.CommitReceipt, error) {
+	r, err := a.Append(ctx, proof, route, key, env)
+	switch {
+	case errors.Is(err, identity.ErrUnauthenticated):
+		return send.CommitReceipt{}, send.ErrDenied
+	case errors.Is(err, ErrConflict):
+		return send.CommitReceipt{}, send.ErrConflict
+	case err != nil:
+		return send.CommitReceipt{}, send.ErrUnavailable
+	default:
+		return send.CommitReceipt{Route: r.Route, Envelope: r.Envelope}, nil
 	}
 }
