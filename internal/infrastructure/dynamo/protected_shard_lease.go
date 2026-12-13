@@ -41,6 +41,7 @@ type protectedShardLease struct {
 	until    int64
 	sequence string
 	owned    bool
+	closed   bool
 }
 
 func newProtectedShardLeases(client protectedShardLeaseClient, controlTable, sourceTable, streamARN string, clockSkew time.Duration) (*protectedShardLeases, error) {
@@ -62,6 +63,9 @@ func (r *protectedShardLeases) acquire(ctx context.Context, shard, owner string,
 	prior, err := r.read(ctx, shard)
 	if err != nil {
 		return protectedShardLease{}, err
+	}
+	if prior.closed {
+		return protectedShardLease{}, ErrProtectedShardClosed
 	}
 	now := time.Now()
 	if prior.epoch == math.MaxUint64 || (prior.epoch != 0 && now.Add(-r.clockSkew).UnixNano() < prior.until) {
@@ -92,12 +96,21 @@ func (r *protectedShardLeases) checkpoint(ctx context.Context, prior protectedSh
 	return r.mutate(ctx, prior, next)
 }
 
+func (r *protectedShardLeases) complete(ctx context.Context, prior protectedShardLease, end string) (protectedShardLease, error) {
+	if !validProtectedSequence(end) || end != prior.sequence {
+		return protectedShardLease{}, ErrInvalidWorldWake
+	}
+	next := prior
+	next.closed = true
+	return r.mutate(ctx, prior, next)
+}
+
 func (r *protectedShardLeases) validTerm(term time.Duration) bool {
 	return term > requestBudget+r.clockSkew && term <= maxLeaseDuration
 }
 
 func (r *protectedShardLeases) mutate(ctx context.Context, prior, next protectedShardLease) (protectedShardLease, error) {
-	if r == nil || ctx == nil || prior.issuer != r || !prior.owned || prior.epoch == 0 {
+	if r == nil || ctx == nil || prior.issuer != r || !prior.owned || prior.epoch == 0 || prior.closed {
 		return protectedShardLease{}, ErrInvalid
 	}
 	// DynamoDB evaluates an exact row condition, not a provider clock. Stop
@@ -137,10 +150,19 @@ func (r *protectedShardLeases) read(ctx context.Context, shard string) (protecte
 	expiryAttr, expiryOK := item["expires_ns"].(*types.AttributeValueMemberN)
 	sequenceAttr, sequenceOK := item["sequence"].(*types.AttributeValueMemberS)
 	owner := getString(item, "owner")
-	if len(item) != 9 || !protectedExactKey(item, key) || getString(item, "schema") != protectedShardLeaseSchema ||
+	closed := false
+	fields := 9
+	if raw, exists := item["complete"]; exists {
+		flag, ok := raw.(*types.AttributeValueMemberBOOL)
+		if !ok || flag == nil || !flag.Value {
+			return protectedShardLease{}, ErrInvalidWorldWake
+		}
+		closed, fields = true, fields+1
+	}
+	if len(item) != fields || !protectedExactKey(item, key) || getString(item, "schema") != protectedShardLeaseSchema ||
 		getString(item, "arn") != r.streamARN || getString(item, "shard") != shard || !validID(owner) ||
 		!epochOK || epochAttr == nil || !expiryOK || expiryAttr == nil || !sequenceOK || sequenceAttr == nil ||
-		(sequenceAttr.Value != "" && !validProtectedSequence(sequenceAttr.Value)) {
+		((closed || sequenceAttr.Value != "") && !validProtectedSequence(sequenceAttr.Value)) {
 		return protectedShardLease{}, ErrInvalidWorldWake
 	}
 	epoch, epochErr := strconv.ParseUint(epochAttr.Value, 10, 64)
@@ -148,7 +170,7 @@ func (r *protectedShardLeases) read(ctx context.Context, shard string) (protecte
 	if epochErr != nil || expiryErr != nil || epoch == 0 || expiry <= 0 {
 		return protectedShardLease{}, ErrInvalidWorldWake
 	}
-	return protectedShardLease{issuer: r, shard: shard, owner: owner, epoch: epoch, until: expiry, sequence: sequenceAttr.Value}, nil
+	return protectedShardLease{issuer: r, shard: shard, owner: owner, epoch: epoch, until: expiry, sequence: sequenceAttr.Value, closed: closed}, nil
 }
 
 func (r *protectedShardLeases) replace(ctx context.Context, prior, next protectedShardLease) (protectedShardLease, error) {
@@ -158,10 +180,13 @@ func (r *protectedShardLeases) replace(ctx context.Context, prior, next protecte
 	row := r.key(next.shard)
 	row["schema"], row["arn"], row["shard"] = str(protectedShardLeaseSchema), str(r.streamARN), str(next.shard)
 	row["owner"], row["epoch"], row["expires_ns"], row["sequence"] = str(next.owner), protectedUint(next.epoch), protectedInt(next.until), str(next.sequence)
+	if next.closed {
+		row["complete"] = &types.AttributeValueMemberBOOL{Value: true}
+	}
 	in := &dynamodb.PutItemInput{TableName: &r.controlTable, Item: row, ConditionExpression: aws.String("attribute_not_exists(pk)")}
 	if prior.epoch != 0 {
-		in.ConditionExpression = aws.String("#s = :s AND #arn = :arn AND #shard = :shard AND #owner = :owner AND #e = :e AND #until = :until AND #seq = :seq")
-		in.ExpressionAttributeNames = map[string]string{"#s": "schema", "#arn": "arn", "#shard": "shard", "#owner": "owner", "#e": "epoch", "#until": "expires_ns", "#seq": "sequence"}
+		in.ConditionExpression = aws.String("#s = :s AND #arn = :arn AND #shard = :shard AND #owner = :owner AND #e = :e AND #until = :until AND #seq = :seq AND attribute_not_exists(#complete)")
+		in.ExpressionAttributeNames = map[string]string{"#s": "schema", "#arn": "arn", "#shard": "shard", "#owner": "owner", "#e": "epoch", "#until": "expires_ns", "#seq": "sequence", "#complete": "complete"}
 		in.ExpressionAttributeValues = map[string]types.AttributeValue{":s": row["schema"], ":arn": row["arn"], ":shard": row["shard"], ":owner": str(prior.owner), ":e": protectedUint(prior.epoch), ":until": protectedInt(prior.until), ":seq": str(prior.sequence)}
 	}
 	out, err := r.client.PutItem(ctx, in, singleAttempt)

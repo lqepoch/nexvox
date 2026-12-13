@@ -29,7 +29,7 @@ func (a *ProtectedWorldAppender) claimFromShard(ctx context.Context, route chann
 
 func (p *protectedShardPermit) bound(ctx context.Context, a *ProtectedWorldAppender, owner string) (context.Context, context.CancelFunc, error) {
 	l := p.lease
-	if p.appender != a || a.messages == nil || !a.requireRouteGrant || l.issuer == nil || !l.owned ||
+	if p.appender != a || a.messages == nil || !a.requireRouteGrant || l.issuer == nil || !l.owned || l.closed ||
 		l.issuer.sourceTable != a.messages.table || l.epoch == 0 || !validID(l.shard) || l.owner != owner {
 		return nil, nil, ErrInvalid
 	}
@@ -46,9 +46,9 @@ func (p *protectedShardPermit) condition() types.TransactWriteItem {
 	r := l.issuer
 	return types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{
 		TableName: &r.controlTable, Key: r.key(l.shard),
-		ConditionExpression: aws.String("#s = :s AND #arn = :arn AND #shard = :shard AND #owner = :owner AND #e = :e AND #until = :until"),
+		ConditionExpression: aws.String("#s = :s AND #arn = :arn AND #shard = :shard AND #owner = :owner AND #e = :e AND #until = :until AND attribute_not_exists(#complete)"),
 		ExpressionAttributeNames: map[string]string{
-			"#s": "schema", "#arn": "arn", "#shard": "shard", "#owner": "owner", "#e": "epoch", "#until": "expires_ns",
+			"#s": "schema", "#arn": "arn", "#shard": "shard", "#owner": "owner", "#e": "epoch", "#until": "expires_ns", "#complete": "complete",
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":s": str(protectedShardLeaseSchema), ":arn": str(r.streamARN), ":shard": str(l.shard),

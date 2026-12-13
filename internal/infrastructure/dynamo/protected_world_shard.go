@@ -170,6 +170,14 @@ func (w *ProtectedWorldShard) Poll(ctx context.Context) (string, error) {
 	}
 	w.iterator = aws.ToString(page.NextShardIterator)
 	if w.iterator == "" {
+		if w.leased != nil {
+			if page.NextShardIterator != nil {
+				return w.after, ErrInvalidWorldWake
+			}
+			if err := w.completeLeasedShard(ctx); err != nil {
+				return w.after, err
+			}
+		}
 		w.closed = true
 		return w.after, ErrProtectedShardClosed
 	}
