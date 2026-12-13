@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	stream "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
@@ -76,7 +77,7 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	t.Cleanup(closeTransport)
 	authorityTable := localfixture.Table(t, ctx, client)
 	directoryTable := localfixture.Table(t, ctx, client)
-	messageTable := localfixture.Table(t, ctx, client)
+	messageTable := localfixture.TableWithGenerationStream(t, ctx, client)
 	tenant, _ := channel.ParseTenantID("protected-tenant")
 	world, _ := channel.ParseWorldID("protected-world")
 	room, _ := channel.ParseChannelID("protected-room")
@@ -187,8 +188,10 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		return worldruntime.AudienceObservation{}, readCtx.Err()
 	}
 	var broker *valkey.ProtectedLoopback
+	var dispatch worldruntime.ProtectedDispatch
 	if bin := os.Getenv("NEXVOX_DYNAMO_VALKEY_SERVER"); bin != "" {
 		broker = ownedProtectedClaimBroker(t, ctx, bin)
+		dispatch = appender
 	}
 	host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
 		Accounts: durableProtectedAccountFixture{cognito.verifier, directory}, Sessions: authority,
@@ -200,7 +203,7 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
 		LocalRevocations: revocationOwner,
 		IdleRecheck:      &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 4},
-		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience, Broker: broker,
+		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience, Broker: broker, Dispatch: dispatch,
 			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond}},
 		WorldSend: &protectedruntime.WorldSendConfig{
 			Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
@@ -430,6 +433,149 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if _, err := appender.Pending(ctx, otherRoute, firstID); err == nil {
 		t.Fatal("a sibling route recovered a protected pending body")
 	}
+	if err := host.DispatchProtected(ctx, otherRoute, firstID, "owned-foreign-dispatch"); err == nil {
+		t.Fatal("the trusted host accepted an unconfigured route")
+	}
+	if broker == nil {
+		if err := host.DispatchProtected(ctx, route, firstID, "owned-disabled-dispatch"); err == nil {
+			t.Fatal("the host published without an explicitly attached protected broker")
+		}
+	} else {
+		raw := post(path, issued.Token, "formal-owned-dispatch-key", payload, http.StatusAccepted)
+		var dispatchReceipt struct {
+			ID string `json:"messageId"`
+		}
+		if err := json.Unmarshal(raw, &dispatchReceipt); err != nil || dispatchReceipt.ID == "" {
+			t.Fatal("could not prepare an owned host dispatch receipt")
+		}
+		formalID, err := message.ParseID(dispatchReceipt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent, err := appender.Pending(ctx, route, formalID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected, err := publication.Encode(intent.Envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wake ProtectedWorldWake
+		var formalRecord stream.Record
+		awaitOwnedStreamRecord(t, ctx, messageTable, func(record stream.Record) bool {
+			next, ok, err := DecodeProtectedWorldWake(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok || next.MessageID != formalID {
+				return false
+			}
+			wake, formalRecord = next, record
+			return true
+		})
+		if wake.Route != route {
+			t.Fatal("stream wake did not preserve the exact route")
+		}
+		ordinaryID, _ := message.ParseID("ordinary-wake-control")
+		ordinary, err := message.NewEnvelope(ordinaryID, "ordinary wake control", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := repo.Append(ctx, route, "owned-ordinary", "ordinary-wake-key", ordinary); err != nil {
+			t.Fatal("could not seed the ordinary outbox control", err)
+		}
+		ordinaryPK, _ := repo.layout.address(route.Tenant(), ordinaryID)
+		awaitOwnedStreamRecord(t, ctx, messageTable, func(record stream.Record) bool {
+			if record.EventName != stream.OperationTypeInsert || record.Dynamodb == nil {
+				return false
+			}
+			key, ok := record.Dynamodb.Keys["pk"].(*stream.AttributeValueMemberS)
+			if !ok || key == nil || key.Value != ordinaryPK {
+				return false
+			}
+			if _, ok, err := DecodeProtectedWorldWake(record); ok || err != nil {
+				t.Fatal("an ordinary outbox insert generated a protected wake", err)
+			}
+			return true
+		})
+		if confirmed, err := appender.ConfirmedWorldWake(ctx, wake); err != nil || confirmed {
+			t.Fatal("pending protected wake was treated as confirmed", err)
+		}
+		if last, err := appender.ProcessProtectedWorldPage(ctx, wake.Route, "owned-formal-host", "", []stream.Record{formalRecord}, host.DispatchProtected); err != nil || last == "" || last != aws.ToString(formalRecord.Dynamodb.SequenceNumber) {
+			t.Fatal("the formal host did not dispatch its exact protected envelope", err)
+		}
+		kind, body, err := socket.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("formal WSS did not observe the host's actual dispatch", err)
+		}
+		got, err := protocol.NewJSONReplyDecoder(body).Decode()
+		if err != nil || got == nil || got.Push == nil || got.Push.Channel != currentTopic || got.Push.Pub == nil || string(got.Push.Pub.Data) != string(expected) {
+			t.Fatal("the formal WSS did not observe the exact host frame", err)
+		}
+		if err := host.DispatchProtected(ctx, route, formalID, "owned-retry"); !errors.Is(err, ErrNotClaimable) {
+			t.Fatal("the formal host retried an already dispatched intent", err)
+		}
+		if last, err := appender.ProcessProtectedWorldPage(ctx, route, "owned-replay", "", []stream.Record{formalRecord}, host.DispatchProtected); err != nil || last == "" || last != aws.ToString(formalRecord.Dynamodb.SequenceNumber) {
+			t.Fatal("replayed confirmed insert was not checkpointable without another broker attempt", err)
+		}
+		if confirmed, err := appender.ConfirmedWorldWake(ctx, wake); err != nil || !confirmed {
+			t.Fatal("the owned replay observer did not see durable confirmation", err)
+		}
+		changed := wake
+		changed.revision++
+		if confirmed, err := appender.ConfirmedWorldWake(ctx, changed); err != nil || confirmed {
+			t.Fatal("a different acceptance revision inherited durable confirmation", err)
+		}
+		_, physical := protectedWorldAddresses(route.Tenant(), formalID)
+		awaitOwnedStreamRecord(t, ctx, messageTable, func(record stream.Record) bool {
+			if record.EventName != stream.OperationTypeModify || record.Dynamodb == nil {
+				return false
+			}
+			key, ok := record.Dynamodb.Keys["pk"].(*stream.AttributeValueMemberS)
+			if !ok || key == nil || key.Value != physical {
+				return false
+			}
+			if _, ok, err := DecodeProtectedWorldWake(record); ok || err != nil {
+				t.Fatal("a claim or settlement modification generated a second wake", err)
+			}
+			return true
+		})
+		raw = post(path, issued.Token, "formal-owned-recovery-key", payload, http.StatusAccepted)
+		if err := json.Unmarshal(raw, &dispatchReceipt); err != nil || dispatchReceipt.ID == "" {
+			t.Fatal("could not prepare an owned host recovery receipt")
+		}
+		recoverID, err := message.ParseID(dispatchReceipt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent, err = appender.Pending(ctx, route, recoverID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected, err = publication.Encode(intent.Envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		short, abandon := context.WithTimeout(ctx, 400*time.Millisecond)
+		if _, err := appender.ClaimOnce(short, route, recoverID, "owned-formal-abandoned"); err != nil {
+			abandon()
+			t.Fatal(err)
+		}
+		<-short.Done()
+		abandon()
+		if err := host.RecoverProtected(ctx, route, recoverID, "owned-formal-recovered"); err != nil {
+			t.Fatal("the formal host did not recover the never-started exact reservation", err)
+		}
+		kind, body, err = socket.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("formal WSS did not observe the recovered dispatch", err)
+		}
+		got, err = protocol.NewJSONReplyDecoder(body).Decode()
+		if err != nil || got == nil || got.Push == nil || got.Push.Channel != currentTopic || got.Push.Pub == nil || string(got.Push.Pub.Data) != string(expected) {
+			t.Fatal("formal WSS did not observe the exact recovered frame", err)
+		}
+		t.Log("A guarded DynamoDB Streams insert woke the exact formal host dispatch through TLS Valkey")
+	}
 	allowed.Store(false)
 	denied := post(path, issued.Token, key, payload, http.StatusForbidden)
 	if strings.Contains(string(denied), receipt.ID) {
@@ -609,6 +755,25 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		t.Fatal("ambiguous broker result was treated as confirmed", err)
 	}
 	checkStatus(unknownID, "publishing")
+	if producer != nil {
+		awaitOwnedStreamRecord(t, ctx, messageTable, func(record stream.Record) bool {
+			wake, ok, err := DecodeProtectedWorldWake(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok || wake.MessageID != unknownID {
+				return false
+			}
+			if confirmed, err := appender.ConfirmedWorldWake(ctx, wake); err != nil || confirmed {
+				t.Fatal("a frame with a lost broker response was eligible for checkpoint advancement", err)
+			}
+			if last, err := appender.ProcessProtectedWorldPage(ctx, route, "owned-no-replay", "", []stream.Record{record}, host.DispatchProtected); !errors.Is(err, ErrNotClaimable) || last != "" {
+				t.Fatal("an uncertain broker outcome allowed the shard cursor to pass", err)
+			}
+
+			return true
+		})
+	}
 	if _, err := appender.ClaimOnce(ctx, route, unknownID, "owned-retry"); !errors.Is(err, ErrNotClaimable) {
 		t.Fatal("an unconfirmed broker attempt could be blindly reclaimed", err)
 	}

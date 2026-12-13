@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 )
@@ -205,4 +206,36 @@ func (a *ProtectedWorldAppender) claimStateChange(s *protectedClaimState, old, n
 			":t": str(i.Route.Tenant().String()), ":w": str(i.Route.World().String()), ":c": str(i.Route.Channel().String()), ":at": str(string(accepted)), ":until": protectedInt(s.deadline.UnixNano()),
 		},
 	}}
+}
+
+// DispatchExact serves one trusted known-key owner invocation; it has no scan or implicit retry.
+// DispatchExact 处理一次可信所有者的已知键调用，不扫描或隐式重试。
+func (a *ProtectedWorldAppender) DispatchExact(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string, publish worldruntime.ProtectedPublication) error {
+	if publish == nil {
+		return ErrInvalid
+	}
+	claim, err := a.ClaimOnce(ctx, route, id, owner)
+	if err != nil {
+		return err
+	}
+	return a.publishOwned(ctx, claim, publish)
+}
+
+// RecoverExact is an explicit owner invocation for a known expired, never-started reservation.
+// RecoverExact 是所有者对已知的过期且从未开始发布的预留发起的显式调用。
+func (a *ProtectedWorldAppender) RecoverExact(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string, publish worldruntime.ProtectedPublication) error {
+	if publish == nil {
+		return ErrInvalid
+	}
+	claim, err := a.RecoverExpiredClaim(ctx, route, id, owner)
+	if err != nil {
+		return err
+	}
+	return a.publishOwned(ctx, claim, publish)
+}
+
+func (a *ProtectedWorldAppender) publishOwned(ctx context.Context, claim *ProtectedWorldClaim, publish worldruntime.ProtectedPublication) error {
+	return a.PublishClaim(ctx, claim, func(ctx context.Context, accepted ProtectedWorldIntent) error {
+		return publish(ctx, accepted.Route, accepted.Envelope)
+	})
 }

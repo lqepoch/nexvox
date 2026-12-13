@@ -99,14 +99,18 @@ type WorldAudienceConfig struct {
 	// Broker is explicitly local and optional; no generic attachment is admitted.
 	// Broker 明确限于本地且为可选项，不接受通用连接工厂。
 	Broker *valkey.ProtectedLoopback
+	// Dispatch is an optional trusted owner, with no network-facing endpoint.
+	// Dispatch 是可选的可信所有者，不新增网络入口。
+	Dispatch worldruntime.ProtectedDispatch
 }
 
 // Host owns one local protected ingress listener; it never offers fanout or recovery.
 // Host 持有单一的本地受保护入口监听器，不提供扇出或恢复。
 type Host struct {
-	addr   netip.AddrPort
-	done   chan struct{}
-	result error
+	addr     netip.AddrPort
+	done     chan struct{}
+	result   error
+	dispatch func(context.Context, channel.WorldChannelKey, message.ID, string, bool) error
 }
 
 // Start takes ownership of an already-bound literal loopback listener even on failure.
@@ -283,6 +287,36 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		rechecked = startIdleRecheck(authority, cfg.LocalRevocations.Registry(), *cfg.IdleRecheck, cfg.Diagnostics)
 	}
 	h := &Host{addr: addr, done: make(chan struct{})}
+	if w := cfg.WorldAudience; w != nil && !absentOwner(w.Dispatch) {
+		trusted, exact := w.Dispatch, w.Route
+		h.dispatch = func(call context.Context, route channel.WorldChannelKey, id message.ID, owner string, recoverExpired bool) error {
+			if call == nil || authority.Err() != nil || route != exact || id.String() == "" || audience.Revision(route) == 0 {
+				return ErrConfig
+			}
+			complete, admitted := phase.Admit()
+			if !admitted {
+				return ErrConfig
+			}
+			defer complete()
+			bounded, cancel := context.WithTimeout(call, 3*time.Second)
+			defer cancel()
+			stop := context.AfterFunc(authority, cancel)
+			defer stop()
+			if authority.Err() != nil || bounded.Err() != nil {
+				return ErrConfig
+			}
+			op := trusted.DispatchExact
+			if recoverExpired {
+				op = trusted.RecoverExact
+			}
+			return op(bounded, route, id, owner, func(publishCtx context.Context, confirmed channel.WorldChannelKey, env message.Envelope) error {
+				if confirmed != route || env.ID() != id {
+					return ErrConfig
+				}
+				return rt.PublishProtectedAudience(publishCtx, confirmed, env)
+			})
+		}
+	}
 	go func() {
 		defer close(h.done)
 		select {
@@ -315,6 +349,24 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		}
 	}()
 	return h, nil
+}
+
+// DispatchProtected is an in-process owner invocation. No HTTP or WebSocket route exposes it.
+// DispatchProtected 是进程内所有者调用，不经 HTTP 或 WebSocket 路由暴露。
+func (h *Host) DispatchProtected(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string) error {
+	if h == nil || h.dispatch == nil {
+		return ErrConfig
+	}
+	return h.dispatch(ctx, route, id, owner, false)
+}
+
+// RecoverProtected is an in-process owner invocation limited to an expired, never-started reservation.
+// RecoverProtected 是进程内所有者调用，仅限已过期且从未开始发布的预留。
+func (h *Host) RecoverProtected(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string) error {
+	if h == nil || h.dispatch == nil {
+		return ErrConfig
+	}
+	return h.dispatch(ctx, route, id, owner, true)
 }
 
 // Addr returns the owned literal backend address.
@@ -368,7 +420,8 @@ func validConfig(c Config) bool {
 		return false
 	}
 	if w := c.WorldAudience; w != nil && (!w.Route.Valid() || w.Route.Tenant() != c.Session.Tenant || w.Read == nil ||
-		c.LocalRevocations == nil || c.LocalRevocations.Registry().FreshnessLease() == 0 || c.IdleRecheck == nil) {
+		c.LocalRevocations == nil || c.LocalRevocations.Registry().FreshnessLease() == 0 || c.IdleRecheck == nil ||
+		(!absentOwner(w.Dispatch) && w.Broker == nil)) {
 		return false
 	}
 	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
