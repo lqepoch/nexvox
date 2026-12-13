@@ -49,10 +49,10 @@ func NewPrivateSend(authority *SessionAuthority, messages string, tenant channel
 // Send freshly checks the caller's sealed reference and an independently resolved recipient.
 // Send 对调用者的密封会话引用及独立解析的接收者执行实时核验。
 func (s *PrivateSend) Send(ctx context.Context, reference identity.SessionReference, peerRef privatepolicy.PeerReference, req privatemessage.Request) (privatemessage.Receipt, error) {
-	return s.send(ctx, reference, peerRef, req, privatePairEpoch{})
+	return s.send(ctx, reference, peerRef, req, privatePairEpoch{}, privatePeerAlias{})
 }
 
-func (s *PrivateSend) send(ctx context.Context, reference identity.SessionReference, peerRef privatepolicy.PeerReference, req privatemessage.Request, expected privatePairEpoch) (privatemessage.Receipt, error) {
+func (s *PrivateSend) send(ctx context.Context, reference identity.SessionReference, peerRef privatepolicy.PeerReference, req privatemessage.Request, expected privatePairEpoch, expectedAlias privatePeerAlias) (privatemessage.Receipt, error) {
 	if s == nil || s.authority == nil || ctx == nil {
 		return privatemessage.Receipt{}, privatemessage.ErrInvalid
 	}
@@ -82,8 +82,8 @@ func (s *PrivateSend) send(ctx context.Context, reference identity.SessionRefere
 		return privatemessage.Receipt{}, privatemessage.ErrDenied
 	}
 	discovered, err := readPrivatePeerAlias(scope.Peer, peerRef, discovery.Responses[0].Item)
-	if err != nil {
-		return privatemessage.Receipt{}, err
+	if err != nil || expectedAlias != (privatePeerAlias{}) && discovered != expectedAlias {
+		return privatemessage.Receipt{}, privatemessage.ErrDenied
 	}
 	anchor, err := readPrivateSenderAnchor(digest, issued.Actor, discovery.Responses[1].Item)
 	if err != nil {
