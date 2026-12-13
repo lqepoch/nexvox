@@ -16,6 +16,7 @@ const (
 	servingLeasedWriter   = "leased-writer-v1"
 	servingDueWriter      = "owned-due-writer-v1"
 	servingSnapshotWriter = "owned-snapshot-writer-v1"
+	ownedSharedPosition   = "owned-native-v1"
 )
 
 var errConfig = errors.New("invalid protected emulator configuration")
@@ -28,7 +29,7 @@ type config struct {
 	AuthorityTable, DirectoryTable, MessagesTable string
 	Pool, ClientID, Scope                         string
 	StreamARN, Shard, WorldRole                   string
-	SnapshotFrom                                  string
+	SnapshotFrom, SnapshotPositionSync            string
 	Certificate, PrivateKey                       string
 	BrokerEndpoint, BrokerCA, BrokerNamespace     string
 	BrokerUsername, BrokerPassword                string
@@ -49,7 +50,8 @@ func readConfig(input io.Reader) (config, error) {
 		"authority_table": &c.AuthorityTable, "directory_table": &c.DirectoryTable, "messages_table": &c.MessagesTable,
 		"pool": &c.Pool, "client_id": &c.ClientID, "scope": &c.Scope,
 		"stream_arn": &c.StreamARN, "shard": &c.Shard, "world_role": &c.WorldRole, "snapshot_from": &c.SnapshotFrom,
-		"certificate_pem": &c.Certificate, "private_key_pem": &c.PrivateKey,
+		"snapshot_position_sync": &c.SnapshotPositionSync,
+		"certificate_pem":        &c.Certificate, "private_key_pem": &c.PrivateKey,
 		"broker_endpoint": &c.BrokerEndpoint, "broker_ca_pem": &c.BrokerCA, "broker_namespace": &c.BrokerNamespace,
 		"broker_username": &c.BrokerUsername, "broker_password": &c.BrokerPassword,
 	}
@@ -101,6 +103,11 @@ func readConfig(input io.Reader) (config, error) {
 	}
 	close, err := d.Token()
 	if err != nil || close != json.Delim('}') {
+		return empty, errConfig
+	}
+	if _, absent := fields["snapshot_position_sync"]; absent {
+		delete(fields, "snapshot_position_sync")
+	} else if c.WorldRole != servingSnapshotWriter || c.SnapshotPositionSync != ownedSharedPosition {
 		return empty, errConfig
 	}
 	if c.WorldRole != servingSnapshotWriter {

@@ -82,11 +82,12 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, wss32 b
 			"-run", "^TestAWSEmulatorProtectedNativeCommand$"}, []string{"-timeout=25s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedNativeLeasedWriter$"}, []string{"-timeout=32s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedNativeDueWriter$"}, []string{"-timeout=38s", "./internal/infrastructure/dynamo",
-			"-run", "^TestAWSEmulatorProtectedNativeSnapshotWriter$"}, []string{"-timeout=23s", "./internal/infrastructure/dynamo",
+			"-run", "^TestAWSEmulatorProtectedNativeSnapshotWriter$"}, []string{"-timeout=38s", "./internal/infrastructure/dynamo",
+			"-run", "^TestAWSEmulatorProtectedNativeSnapshotSharedPosition$"}, []string{"-timeout=23s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedNativeWorldRecoveryFloor$"}, []string{"-timeout=25s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedNativePrivateDirectoryCommand$"}, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedRESTSendHostStream$"}, valkeyBaselineArgs(true), []string{"-timeout=28s", "./internal/realtime/centrifuge/valkey",
-			"-run", "^TestOwned(ProtectedValkeyProfileRequiresExclusiveTLSAndCredentials|TLSPrimaryDNSFollows(Replacement|PromotedReplica))$"})
+			"-run", "^TestOwned(ProtectedValkeyProfileRequiresExclusiveTLSAndCredentials|TLSPrimaryDNSFollows(Replacement|PromotedReplica)|TLSValkeySharedPositionNativeComparison)$"})
 	}
 	for _, step := range steps {
 		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)

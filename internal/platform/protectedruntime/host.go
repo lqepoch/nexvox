@@ -94,8 +94,9 @@ type WorldSendConfig struct {
 // WorldBootstrapConfig enables an explicit owned recovery bootstrap; no managed profile accepts it.
 // WorldBootstrapConfig 启用显式自有恢复引导，受管配置不接受此选项。
 type WorldBootstrapConfig struct {
-	Load    centrifuge.LoadOwnedWorldSnapshot
-	Timeout time.Duration
+	Load               centrifuge.LoadOwnedWorldSnapshot
+	Timeout            time.Duration
+	SharedPositionSync bool
 }
 
 // PrivateTestConfig opts a directly owned IPv4 loopback test host into anchored private operations.
@@ -293,7 +294,7 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 	}
 	var nativeRecovery *centrifuge.OwnedNativeRecoveryConfig
 	if cfg.WorldBootstrap != nil {
-		nativeRecovery = &centrifuge.OwnedNativeRecoveryConfig{Route: cfg.WorldAudience.Route}
+		nativeRecovery = &centrifuge.OwnedNativeRecoveryConfig{Route: cfg.WorldAudience.Route, SharedPositionSync: cfg.WorldBootstrap.SharedPositionSync}
 	}
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{

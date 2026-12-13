@@ -22,7 +22,19 @@ const (
 // OwnedNativeRecoveryConfig opts only one exclusively owned local World route into native recovery.
 // OwnedNativeRecoveryConfig 仅为一个独占自有的本地世界频道启用原生恢复。
 type OwnedNativeRecoveryConfig struct {
-	Route channel.WorldChannelKey
+	Route              channel.WorldChannelKey
+	SharedPositionSync bool
+}
+
+// Use the shorter position-only cadence strictly inside an owned short-lived fixture.
+// 短周期只适用于自有短会话测试环境的位置检查。
+func configureOwnedWorldPositionSync(cfg *upstream.Config, route channel.WorldChannelKey) {
+	cfg.ClientPresenceUpdateInterval = 500 * time.Millisecond
+	cfg.ClientChannelPositionCheckDelay = 3 * time.Second
+	cfg.GetChannelMediumOptions = func(topic string) upstream.ChannelMediumOptions {
+		exact, _, err := worldruntime.ParseAudienceTopic(topic)
+		return upstream.ChannelMediumOptions{SharedPositionSync: err == nil && exact == route}
+	}
 }
 
 type ownedNativeRecovery struct {

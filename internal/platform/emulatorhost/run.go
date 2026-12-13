@@ -227,7 +227,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 			return errConfig
 		}
 		worldBootstrap = &protectedruntime.WorldBootstrapConfig{
-			Timeout: 4 * time.Second,
+			Timeout: 4 * time.Second, SharedPositionSync: c.SnapshotPositionSync == ownedSharedPosition,
 			Load: func(call context.Context, ref identity.SessionReference, exact channel.WorldChannelKey, revision uint64, through time.Time) (durablehistory.Page, error) {
 				empty := durablehistory.Page{}
 				active, valid := ref.Initial()

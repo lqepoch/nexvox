@@ -1,6 +1,6 @@
 # Centrifuge / Centrifugo OSS / PRO 功能对标（#235）
 
-审计快照：2026-12-13，NexVox [`9c50c9c3`](https://github.com/lqepoch/nexvox/commit/9c50c9c351fe18973715bce66db2e211421b2c6a501f17587c7864be0e914e92)（#403）。结论：NexVox 已复用大量库能力，部分只存在于所固定的模块、没有开启。对标条目数是覆盖量，不是交付量。下列已追踪的本地恢复证据更新至合并的 [#414](https://github.com/lqepoch/nexvox/pull/414)，新增的自有二进制快照入口单列 E12；其余行保持原审计范围。此快照不把未合并 PR、已知配置开关、其他产品的性能或本地 AWS 模拟器当作生产验收。
+审计快照：2026-12-13，NexVox [`9c50c9c3`](https://github.com/lqepoch/nexvox/commit/9c50c9c351fe18973715bce66db2e211421b2c6a501f17587c7864be0e914e92)（#403）。结论：NexVox 已复用大量库能力，部分只存在于所固定的模块、没有开启。对标条目数是覆盖量，不是交付量。下列已追踪的本地恢复证据更新至合并的 [#414](https://github.com/lqepoch/nexvox/pull/414)，新增的自有二进制快照入口单列 E12，自有共享位置选项单列 E13；其余行保持原审计范围。此快照不把未合并 PR、已知配置开关、其他产品的性能或本地 AWS 模拟器当作生产验收。
 
 ## 范围和版本
 
@@ -11,7 +11,7 @@
 
 ## 直接影响实施的源码发现
 
-1. **Singleflight、Shared Position Sync 不需要从零发明。** 固定库的 [`Config.UseSingleFlight`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/config.go) 开启 history / presence / presence stats（还有 Map 查询分组）合并；[Node 实现](https://github.com/centrifugal/centrifuge/blob/v0.40.1/node.go) 使用进程级 group，history key 有频道、epoch/offset、limit、reverse 和 meta TTL，**没有 NexVox 授权域或业务 broker 标识**。同进程跨 Node、路由、broker 或权限域时，先证明无共享歧义再开启。[`ChannelMediumOptions.SharedPositionSync`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/channel_medium.go) 是已公开的实验性原语；它不是 Gap Repair，不是跨节点的权限状态同步。NexVox [Adapter](../../internal/realtime/centrifuge/adapter.go) 当前没有开启上述选项。
+1. **Singleflight、Shared Position Sync 不需要从零发明。** 固定库的 [`Config.UseSingleFlight`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/config.go) 开启 history / presence / presence stats（还有 Map 查询分组）合并；[Node 实现](https://github.com/centrifugal/centrifuge/blob/v0.40.1/node.go) 使用进程级 group，history key 有频道、epoch/offset、limit、reverse 和 meta TTL，**没有 NexVox 授权域或业务 broker 标识**。同进程跨 Node、路由、broker 或权限域时，先证明无共享歧义再开启。[`ChannelMediumOptions.SharedPositionSync`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/channel_medium.go) 是已公开的实验性原语；它不是 Gap Repair，不是跨节点的权限状态同步。NexVox [Adapter](../../internal/realtime/centrifuge/adapter.go) 的进程级 Singleflight 仍关闭；共享位置仅允许自有快照配置显式启用，见 E13。
 2. **Gap Repair 单列。** 查过当前已固定库的 Node、Hub、medium 及 recovery 调用链；不以普通 `Recoverable` 或 stream-top 检查冒充 PRO 节点先修缝再广播。若要独立实现，先界定同权限 epoch、最大缺口/队列/超时、换代和降级；不适用时以可恢复失败响应和授权历史重同步为准。
 3. **批处理、标签和 Delta 也有库原语。** [`ConnectReply.WriteDelay`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/events.go)、[`UseWriteBufferPool`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/handler_websocket.go)、[`AllowedDeltaTypes`、`ServerTagsFilter`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/options.go) 先复用再基准。固定版 **ServerTagsFilter 与 Delta 不可同时用于同一订阅**；对这些订阅原生 History 会拒绝，恢复时应用服务端标签检查。客户端标签只为流量/展示，不能替代身份、租户、会话、成员和消息可见性。未版本化的授权语义不进入缓存。
 4. **Namespace Engines 也不是第二套 Broker。** 固定库有 [`GetBroker/GetPresenceManager`](https://github.com/centrifugal/centrifuge/blob/v0.40.1/config.go)。要保留统一 typed routing 与单一生命周期所有者，测试同名跨租户、混合 broker 隔离、回滚及恢复位置，再考虑真实多后端。现有可选 Valkey 分片不能代替可靠的原应用实例恢复证据。
@@ -109,7 +109,7 @@
 | ID / edition | 功能与用途 | NexVox 路径 | 实现 | Centrifuge 原生来源 | 正式入口 | 实验/生产 | 取舍和行动 | 既有 Issue / 验收 |
 |---|---|---|---|---|---|---|---|---|
 | PRO-01 · PRO | Singleflight：合并同权限的并发查询 | internal/service/wakeup/coalescer.go（唤醒非查询） | 未接查询层 | 原生 Config.UseSingleFlight；组为进程级 | 否 | 无；生产未签收 | 必须：共享键含可见性/epoch，不缓存授权异常 | [#384](https://github.com/lqepoch/nexvox/issues/384) [#387](https://github.com/lqepoch/nexvox/issues/387) · A16 |
-| PRO-02 · PRO | Shared Position Sync：同节点复用流位置查询 | rt/adapter.go; internal/app/worldruntime | 未接 | 原生 GetChannelMediumOptions/SharedPositionSync（实验性） | 否 | 无；生产未签收 | 必须：先完成带授权的原生位置；无跨权限缓存 | [#384](https://github.com/lqepoch/nexvox/issues/384) [#387](https://github.com/lqepoch/nexvox/issues/387) · A16 |
+| PRO-02 · PRO | Shared Position Sync：同节点复用流位置查询 | rt/adapter.go; rt/owned_world_recovery.go | 部分；同路由按视野版本隔离 | 原生 GetChannelMediumOptions/SharedPositionSync（实验性） | 自有签名快照配置显式启用；默认关闭 | E13；生产未签收 | 必须：保持原授权栅栏；扩容前验证故障和性能 | [#384](https://github.com/lqepoch/nexvox/issues/384) [#387](https://github.com/lqepoch/nexvox/issues/387) · A16 |
 | PRO-03 · PRO | Gap Repair：节点发现缺口后单次补齐 | rt/adapter.go; internal/app/dispatch | 未接 | 普通 Recovery 原生；节点修复独立 | 否 | 无；生产未签收 | 必须：有界等待，歧义转授权重同步 | [#384](https://github.com/lqepoch/nexvox/issues/384) [#382](https://github.com/lqepoch/nexvox/issues/382) · A04 |
 | PRO-04 · PRO | 分片 Pub/Sub：按 slot 减少跨集群广播 | rt/valkey/broker.go; rt/valkey/cluster_handoff_test.go | 部分；保留 socket 切换未合格 | 库有分片 Pub/Sub，非 PRO 节点组模式 | 配置可选；不在网关默认启用 | E05；生产未签收 | 必须验证候选；保留可靠同安全基线 | [#384](https://github.com/lqepoch/nexvox/issues/384) · A10 |
 | PRO-05 · PRO | 按节点分组的分片订阅：减少集群订阅连接 | rt/valkey/broker.go | 未验证/未接 | 当前 pin 无已验证模式 | 否 | 无；生产未签收 | 延后：取决于分片可靠性与连接成本 | [#384](https://github.com/lqepoch/nexvox/issues/384) [#387](https://github.com/lqepoch/nexvox/issues/387) · A10 |
@@ -219,6 +219,7 @@
 | E09 | [日志和指标契约](observability.md)、[正式入口私有 readiness](../../internal/platform/protectedruntime/host.go)、[网关运维说明](../development/receiver-gateway.md) | 悬挂监听或 TCP 可通不能替代 broker、托管授权、App 监控或实际诊断采集验收 |
 | E11 | [#410 原生恢复](https://github.com/lqepoch/nexvox/pull/410)、[#411 授权短历史](https://github.com/lqepoch/nexvox/pull/411)、[#413 权威快照](https://github.com/lqepoch/nexvox/pull/413)、[#414 保留连接换代](https://github.com/lqepoch/nexvox/pull/414)；[实机测试入口](../../internal/infrastructure/dynamo/protected_native_recovery_emulator_test.go) 使用签名 AWS Emulator、实际 TLS Valkey、原生 JSON/Protobuf 和固定 Go SDK | World 单路、进程内显式配置；可见性、裁剪与拒绝边界已验证，授权快照去重且同权限热重连不重载；单实例本地 broker 换代时保留原 WSS 但须显式重新订阅，旧位置不能取回新代历史，切换尝试后丢弃已暂存快照与已排队回放；未验证通用公开端点、生产、老数据迁移、Go SDK 跨撤销后新凭证重同步、PRO Gap Repair 或托管故障转移 |
 | E12 | [#415](https://github.com/lqepoch/nexvox/pull/415)，[签名二进制测试](../../internal/infrastructure/dynamo/protected_command_emulator_test.go) | 仅 `owned-snapshot-writer-v1`：真 HTTPS 拒绝单独 Cognito token 与被撤销的历史访问，授权后取得一页，原生 WSS 补一条新消息；没有公用端点、历史回填覆盖或生产证据 |
+| E13 | [TLS Valkey 原语对照](../../internal/realtime/centrifuge/valkey/shared_position_tls_test.go)；[签名二进制试验](../../internal/infrastructure/dynamo/protected_command_emulator_test.go) | 4 个 WSS/主题，三轮对照位置查询尝试 1 次 vs 4 次；签名快照命令的两条原 WSS 在本地缺口后重新订阅，不收漏帧正文，恢复新消息。未测生产延迟、规模、自动修缝或受管故障转移 |
 
 ## 验收契约（按行引用）
 
