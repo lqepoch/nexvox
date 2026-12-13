@@ -49,6 +49,7 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, wss32 b
 	// 复用已验证的现有集成测试，不再增加一套测试。
 	steps := [][]string{{"-timeout=80s", "./internal/infrastructure/dynamo", "./internal/app/localchat", "-run",
 		"^(TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions|TestDynamoDBLocalProtectedSessionAuthorityThroughREST|TestAWSEmulatorProtectedWorldSendFencing|TestAWSEmulatorProtectedRESTSend|TestAWSEmulatorProtectedIdleRevocation|TestDynamoDBLocalAuthorizedSendAcceptance)$"},
+		{"-timeout=35s", "./internal/infrastructure/dynamo", "-run", "^TestAWSEmulatorProtectedShardLeaseHandoff$"},
 		{"-timeout=25s", "./internal/infrastructure/dynamo", "-run", "^TestAWSEmulatorPrivate(SendFencedAcceptance|BlockFencesBothDirections)$"}, {"-timeout=20s", "./internal/infrastructure/dynamo", "-run", "^TestAWSEmulatorProtectedTypedGroupAdmission$"}}
 	env := append(systemEnv(), "HOME="+work, "USERPROFILE="+work, "TMPDIR="+work, "TMP="+work, "TEMP="+work,
 		"GOCACHE="+caches.GOCACHE, "GOMODCACHE="+caches.GOMODCACHE, "GOTOOLCHAIN=local",
