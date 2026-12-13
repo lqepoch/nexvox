@@ -95,7 +95,7 @@ func Run(ctx context.Context, candidate, approval, signature, certPath, keyPath,
 	audience, _ := message.ParseID("nexvox-managed-world")
 	host, err := protectedruntime.StartManaged(owner, listener, protectedruntime.Config{
 		Accounts: auth, Sessions: tables.Authority, Authorize: tables.Subscriptions.Authorize, Certificate: cert,
-		LocalRegistry: registry, IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 250 * time.Millisecond, Budget: 500 * time.Millisecond, Batch: 32},
+		LocalRegistry: registry, IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 200 * time.Millisecond, Budget: 500 * time.Millisecond, Batch: 32, Parallel: sessionregistry.MaxConcurrentRechecks},
 		Session: identity.SessionConfig{Tenant: route.Tenant(), Issuer: issuer, Audience: audience, Lifetime: time.Minute, Timeout: ingress.Timeouts.Authority},
 		WorldAudience: &protectedruntime.WorldAudienceConfig{
 			Route: route, Read: tables.Subscriptions.Observe,

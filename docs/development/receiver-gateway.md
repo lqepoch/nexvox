@@ -36,3 +36,13 @@ broker, and observes route authority before serving. A private authenticated
 remain current, otherwise 503. It does not attest ongoing broker IAM
 reauthentication or failover. Verify health, monitored egress, least privilege,
 rollback and real managed dependencies in separately approved staging.
+
+The managed profile's session reconciliation starts a bounded pass after a
+200 ms rest, attempts up to 32 distinct local principals, and allows at most
+four concurrent scheduled authority reads. The pass budget is 500 ms; the
+independent three-second session freshness lease is unchanged. This is a
+limit for the scheduler, not all process-level requests or measured
+capacity. An unavailable or overdue refresh cannot renew a lease. Local
+expiry and the transport-dequeue guard remain separate: blocking new frame
+writes after expiry does not recall frames already in flight or prove the
+physical connection has closed.
