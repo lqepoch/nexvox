@@ -24,7 +24,8 @@ as a candidate. The send and history owners independently recheck the exact
 selected alias revision and account lifecycles and keep their existing
 directional grants and bilateral blocks. A change after discovery denies
 this attempt rather than consulting a different target. The selector is
-not a conversation-list API and is not mounted by the executable. Before
+not a conversation-list API; the executable only exposes it through the
+explicit owned directory test profile. Before
 an external contract, separately define what a user-visible alias remap
 means for a brand-new retry submitted after the remap: current retry
 identity is canonical-participant-scoped, not alias-scoped.

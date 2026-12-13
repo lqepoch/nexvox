@@ -34,7 +34,16 @@ This builds the formal command and exercises real Cognito login, HTTPS, DynamoDB
 
 The default command does not mount the internal private paths. On an owned emulator only, add one `private_test` object with `mode: "fixed-pair-v1"`, `authority_table`, `messages_table`, `writer_id`, `writer_epoch` (canonical positive decimal string), and `first` and `second` objects each containing `account`, `reference` and `incarnation`. Both private tables must be different from all three World tables and use the `nexvox-private-test-` prefix. Use disposable tables on the authenticated local emulator. Startup neither seeds nor clears authority or data. The operator must supply an exact private sender directory, canonical account incarnations, typed references, current writer control, read/write grants and both block rows.
 
-The explicit profile enables POST paths under `/internal/test/private/`: `exchange`, `send` and `recent`. Use the private exchange, which issues a distinct audience from World, even when both use the same local Cognito app. Sender input is only the fixed peer reference, retry key and body; history accepts the fixed peer reference and limit 1–8. This is a fixed-pair integration fixture only. It has no recipient notification, public contract, auto-provisioning, production data retention or AWS deployment support.
+The explicit profile enables POST paths under `/internal/test/private/`: `exchange`, `send` and `recent`. Use the private exchange, which issues a distinct audience from World, even when both use the same local Cognito app. Sender input is only the fixed peer reference, retry key and body; history accepts the fixed peer reference and limit 1–8. For the owned directory-routed integration mode, use `mode: "directory-pairs-v1"`
+and omit both `first` and `second`. The same route handlers and named tables
+apply. This mode checks the anchored private caller before resolving the typed
+peer alias, then independently confirms its exact version, both account
+lifecycles, and current send or history policy. It uses a separate audience
+from fixed pair and World. Provision independent authority rows for every pair
+before sending. This mode has no recipient notification, conversation list,
+public contract, auto-provisioning, production retention or cloud deployment
+support. The test refuses a route that changes after discovery; retry identity
+is canonical-participant-scoped rather than alias-scoped.
 
 For a separate bounded integrated World calibration on Linux amd64, add
 `--world-wss32` to the explicit signed-emulator and pinned-Valkey launcher

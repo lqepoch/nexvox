@@ -59,6 +59,12 @@ func readConfig(input io.Reader) (config, error) {
 			if d.Decode(&raw) != nil || jsonv2.Unmarshal(raw, &private, jsonv2.RejectUnknownMembers(true)) != nil || !private.complete() {
 				return empty, errConfig
 			}
+			if private.Mode == privateDirectoryPairs {
+				var members map[string]json.RawMessage
+				if jsonv2.Unmarshal(raw, &members) != nil || members["first"] != nil || members["second"] != nil {
+					return empty, errConfig
+				}
+			}
 			c.Private = &private
 			continue
 		}
