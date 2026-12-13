@@ -63,3 +63,16 @@ process restart. Acknowledging is explicit: reading history does not
 write a marker. The response only acknowledges the caller's own position;
 it is not a sender read receipt or an unread count. Fixed-pair mode does
 not expose the path or reference.
+
+## Optional one-route ephemeral group
+
+Add a `group_test` object with `mode: "single-ephemeral-v1"`, `kind`
+(`guild`, `alliance`, `party`, or `raid`), and `channel`. The host uses
+the command's existing tenant, world, signed emulator authority table, and
+TLS broker. There is no configurable group endpoint or alternate authority.
+Provision an exact active definition, membership and a separate send grant
+before publishing. Use the shared protected session and POST a body only
+to `/internal/test/group/send`. Direct native client publish is not enabled.
+A successful response means the ephemeral broker operation was confirmed,
+not durable storage, delivery to every socket, or a retry key. This local
+fixture does not opt into a group production profile.

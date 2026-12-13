@@ -54,11 +54,18 @@ func TestProtectedEmulatorPrivateConfigIsExplicit(t *testing.T) {
 	if cfg, err := readConfig(strings.NewReader(wrap(fixture))); err != nil || cfg.Private == nil || cfg.Private.First.Reference != "alice-ref" {
 		t.Fatal("explicit owned profile was not decoded", err)
 	}
+	gwrap := func(section string) string { return string(base[:len(base)-1]) + `,"group_test":` + section + "}" }
+	const group = `{"mode":"single-ephemeral-v1","kind":"guild","channel":"owned-world-guild"}`
+	if cfg, err := readConfig(strings.NewReader(gwrap(group))); err != nil || cfg.Group == nil || cfg.Group.Channel != "owned-world-guild" {
+		t.Fatal("explicit owned group profile was not decoded", err)
+	}
 	const directory = `{"mode":"directory-pairs-v1","authority_table":"nexvox-private-test-abc","messages_table":"nexvox-private-test-def","writer_id":"fixture-owner","writer_epoch":"1"}`
 	if cfg, err := readConfig(strings.NewReader(wrap(directory))); err != nil || cfg.Private == nil || cfg.Private.First != nil || cfg.Private.Mode != privateDirectoryPairs {
 		t.Fatal("explicit directory private profile was not decoded", err)
 	}
 	for _, bad := range []string{
+		gwrap("null"), gwrap(strings.Replace(group, "guild", "world", 1)), gwrap(strings.Replace(group, "single-ephemeral-v1", "production", 1)),
+		gwrap(group + `,"group_test":` + group), gwrap(group[:len(group)-1] + `,"authority_table":"wrong"}`),
 		wrap(directory[:len(directory)-1] + `,"first":null}`),
 		wrap(directory[:len(directory)-1] + `,"second":{}}`),
 		wrap(strings.Replace(fixture, "fixed-pair-v1", "directory-pairs-v1", 1)),

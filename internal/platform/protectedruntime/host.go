@@ -66,6 +66,7 @@ type Config struct {
 	WorldSend           *WorldSendConfig
 	WorldAudience       *WorldAudienceConfig
 	PrivateTest         *PrivateTestConfig
+	GroupTest           *GroupTestConfig
 	// LocalRegistry must read the same authority as Sessions, without needing write capability.
 	// LocalRegistry 须读取与 Sessions 相同的权威来源，无需写入权限。
 	LocalRegistry *sessionregistry.Registry
@@ -95,6 +96,16 @@ type PrivateTestConfig struct {
 	Sessions   *identity.ProtectedSessions
 	Operations httpapi.PrivateTestOperations
 	Timeout    time.Duration
+}
+
+// GroupTestConfig binds one owned route to separate subscribe and ephemeral send authority.
+// GroupTestConfig 将一个自有路由绑定到独立的订阅与临时发送权威。
+type GroupTestConfig struct {
+	Route         channel.RoutingKey
+	Observe       func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	AuthorizeSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) error
+	Lease         time.Duration
+	Timeout       time.Duration
 }
 
 // WorldAudienceConfig opts the local protected host into one revisioned subscribed route.
@@ -144,6 +155,14 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if p := cfg.PrivateTest; p != nil {
 		if cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
 			!p.Sessions.PrivateAudienceIsolatedFrom(cfg.Session) || p.Timeout <= 0 || p.Timeout >= cfg.Write {
+			return nil, ErrConfig
+		}
+	}
+	if g := cfg.GroupTest; g != nil {
+		if cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
+			cfg.WorldAudience == nil || cfg.WorldAudience.Broker == nil || g.Observe == nil || g.AuthorizeSend == nil ||
+			!g.Route.Valid() || g.Route.Scope().Tenant() != cfg.Session.Tenant ||
+			g.Route.Scope().World() != cfg.WorldAudience.Route.World() || g.Timeout <= 0 || g.Timeout >= cfg.Write {
 			return nil, ErrConfig
 		}
 	}
@@ -216,6 +235,15 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			return nil, ErrConfig
 		}
 	}
+	var group *centrifuge.OwnedGroup
+	var groupSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) error
+	if g := cfg.GroupTest; g != nil {
+		group, err = centrifuge.NewRenewingOwnedGroup(g.Route, g.Observe, g.Lease)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		groupSend = g.AuthorizeSend
+	}
 	var phase lifecycle.Lifecycle
 	unavailable := func(w http.ResponseWriter) {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -232,6 +260,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
 			Bind: application.Bind, Authorize: application.AuthorizeSubscription, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
+			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := authorityGate.Acquire()
 				return authority, complete, accepted
@@ -259,6 +288,13 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	}
 	if sendIngress != nil {
 		mux.Handle(httpapi.SendMessagePath, ownedRequest(sendIngress))
+	}
+	if g := cfg.GroupTest; g != nil {
+		ingress, err := httpapi.NewProtectedGroupTestHandler(g.Route, g.Timeout, rt.SendOwnedGroup)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		mux.Handle(httpapi.GroupTestSendPath, ownedRequest(ingress))
 	}
 	if privateExchange != nil {
 		mux.Handle(httpapi.PrivateTestExchangePath, ownedRequest(privateExchange))
