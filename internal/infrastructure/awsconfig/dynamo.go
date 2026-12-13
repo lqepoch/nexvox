@@ -50,36 +50,43 @@ func newDynamo(ctx context.Context, approved preflight.ApprovedDynamoTarget, loa
 }
 
 func buildDynamo(ctx context.Context, target preflight.DynamoTarget, load loadConfig) (Dynamo, *dynamodb.Client, error) {
-	if ctx == nil || ctx.Err() != nil || load == nil {
+	client, err := guardedDynamoClient(ctx, target.Region, target.Role, load)
+	if err != nil {
+		return Dynamo{}, nil, err
+	}
+	adapters, err := dynamo.NewRuntimeTables(client, target.AuthorityTable, target.MessageTable)
+	if err != nil {
 		return Dynamo{}, nil, ErrConfiguration
 	}
-	metadata := guardedHTTP(func(r *http.Request) bool { return allowIMDS(r, target.Role) })
+	return adapters, client, nil
+}
+
+func guardedDynamoClient(ctx context.Context, region, role string, load loadConfig) (*dynamodb.Client, error) {
+	if ctx == nil || ctx.Err() != nil || load == nil {
+		return nil, ErrConfiguration
+	}
+	metadata := guardedHTTP(func(r *http.Request) bool { return allowIMDS(r, role) })
 	sdk, err := load(ctx,
-		config.WithRegion(target.Region), config.WithDefaultsMode(aws.DefaultsModeStandard),
+		config.WithRegion(region), config.WithDefaultsMode(aws.DefaultsModeStandard),
 		config.WithAccountIDEndpointMode(aws.AccountIDEndpointModeDisabled),
 		config.WithEndpointDiscovery(aws.EndpointDiscoveryDisabled),
 		config.WithSharedConfigFiles([]string{}), config.WithSharedCredentialsFiles([]string{}),
 		config.WithEC2IMDSEndpoint("http://"+imdsHost),
 		config.WithHTTPClient(metadata), config.WithClientLogMode(0), config.WithLogger(logging.Nop{}),
 	)
-	if err != nil || ctx.Err() != nil || sdk.Region != target.Region {
-		return Dynamo{}, nil, ErrConfiguration
+	if err != nil || ctx.Err() != nil || sdk.Region != region {
+		return nil, ErrConfiguration
 	}
 	source, ok := sdk.Credentials.(interface{ ProviderSources() []aws.CredentialSource })
 	if !ok {
-		return Dynamo{}, nil, ErrConfiguration
+		return nil, ErrConfiguration
 	}
 	available := source.ProviderSources()
 	if len(available) != 1 || available[0] != aws.CredentialSourceIMDS {
-		return Dynamo{}, nil, ErrConfiguration
+		return nil, ErrConfiguration
 	}
 
-	client := dynamoClient(sdk, target.Region)
-	adapters, err := dynamo.NewRuntimeTables(client, target.AuthorityTable, target.MessageTable)
-	if err != nil {
-		return Dynamo{}, nil, ErrConfiguration
-	}
-	return adapters, client, nil
+	return dynamoClient(sdk, region), nil
 }
 
 func dynamoClient(sdk aws.Config, region string) *dynamodb.Client {

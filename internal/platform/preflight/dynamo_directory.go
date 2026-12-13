@@ -44,19 +44,27 @@ func ApproveDynamoDirectoryTarget(c Config, a Approval, proposed, approved Dynam
 		proposed.Timeout <= 0 || proposed.Timeout > c.Timeouts.Authority || proposed.Timeout > 3*time.Second {
 		return ApprovedDynamoDirectoryTarget{}, ErrDynamoTarget
 	}
-	binding, err := projectValidatedIssuerBinding(c, a, proposed.Issuer)
+	binding, err := projectRegionalDynamoIssuer(c, a, proposed.Issuer, proposed.Dynamo.Region, proposed.Tenant)
 	if err != nil {
 		return ApprovedDynamoDirectoryTarget{}, err
 	}
-	if binding.Tenant != proposed.Tenant {
-		return ApprovedDynamoDirectoryTarget{}, ErrIssuers
+	return ApprovedDynamoDirectoryTarget{target: proposed, binding: binding}, nil
+}
+
+func projectRegionalDynamoIssuer(c Config, a Approval, issuerURL, region string, tenant channel.TenantID) (IssuerBinding, error) {
+	binding, err := projectValidatedIssuerBinding(c, a, issuerURL)
+	if err != nil {
+		return IssuerBinding{}, err
+	}
+	if binding.Tenant != tenant {
+		return IssuerBinding{}, ErrIssuers
 	}
 	// The projection already validates canonical Cognito URL and pool Region. Narrow its host to the workload Region.
 	// 投影已验证规范 Cognito URL 和用户池区域；这里将主机限定于工作负载区域。
 	issuer, err := url.Parse(binding.Cognito.Issuer)
-	host := "cognito-idp." + proposed.Dynamo.Region + ".amazonaws.com"
+	host := "cognito-idp." + region + ".amazonaws.com"
 	if err != nil || (issuer.Host != host && issuer.Host != "issuer-"+host) {
-		return ApprovedDynamoDirectoryTarget{}, ErrIssuers
+		return IssuerBinding{}, ErrIssuers
 	}
-	return ApprovedDynamoDirectoryTarget{target: proposed, binding: binding}, nil
+	return binding, nil
 }

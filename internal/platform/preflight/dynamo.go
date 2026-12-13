@@ -38,13 +38,16 @@ func ApproveDynamoTarget(c Config, a Approval, proposed, approved DynamoTarget) 
 	if err := Validate(c, a); err != nil {
 		return ApprovedDynamoTarget{}, err
 	}
-	if proposed != approved || c.Deployment.Profile != Standalone ||
-		proposed.Partition != "aws" || proposed.Region != c.Deployment.Region ||
-		!commercialRegion.MatchString(proposed.Region) || strings.HasPrefix(proposed.Region, "cn-") ||
-		!awsAccount.MatchString(proposed.Account) || !awsRole.MatchString(proposed.Role) ||
+	if proposed != approved || !validDynamoWorkload(c, proposed.Partition, proposed.Region, proposed.Account, proposed.Role) ||
 		!dynamoTable.MatchString(proposed.AuthorityTable) || !dynamoTable.MatchString(proposed.MessageTable) ||
 		proposed.AuthorityTable == proposed.MessageTable {
 		return ApprovedDynamoTarget{}, ErrDynamoTarget
 	}
 	return ApprovedDynamoTarget{target: proposed}, nil
+}
+
+func validDynamoWorkload(c Config, partition, region, account, role string) bool {
+	return c.Deployment.Profile == Standalone && partition == "aws" && region == c.Deployment.Region &&
+		commercialRegion.MatchString(region) && !strings.HasPrefix(region, "cn-") &&
+		awsAccount.MatchString(account) && awsRole.MatchString(role)
 }

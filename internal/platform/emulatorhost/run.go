@@ -78,13 +78,20 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	}
 	defer source.Close()
 	client := dynamodb.NewFromConfig(source.SDK())
+	issuer := "https://cognito-idp." + awsemulator.Region + ".amazonaws.com/" + c.Pool
+	directoryConfig := dynamo.CognitoBindingConfig{
+		Issuer: issuer, Tenant: tenant, Table: c.DirectoryTable, Timeout: time.Second,
+	}
 	var authority *dynamo.SessionAuthority
+	var directory *dynamo.CognitoBindingResolver
+	var subs *dynamo.ProtectedWorldSubscription
 	var writer *dynamo.ProtectedWorldAppender
 	if c.WorldRole == servingGateway {
-		authority, err = dynamo.NewSessionAuthority(c.AuthorityTable, client)
+		tables, err := dynamo.NewGatewayTables(client, c.AuthorityTable, directoryConfig)
 		if err != nil {
 			return errConfig
 		}
+		authority, directory, subs = tables.Authority, tables.Directory, tables.Subscriptions
 	} else {
 		tables, err := dynamo.NewRuntimeTables(client, c.AuthorityTable, c.MessagesTable)
 		if err != nil {
@@ -95,10 +102,14 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		if err != nil {
 			return errConfig
 		}
-	}
-	subs, err := dynamo.NewProtectedWorldSubscription(c.AuthorityTable, client)
-	if err != nil {
-		return errConfig
+		subs, err = dynamo.NewProtectedWorldSubscription(c.AuthorityTable, client)
+		if err != nil {
+			return errConfig
+		}
+		directory, err = dynamo.NewCognitoBindingResolver(directoryConfig, client)
+		if err != nil {
+			return errConfig
+		}
 	}
 	registry, err := authority.NewReadOnlyLocalRegistry(tenant, sessionregistry.Config{
 		GlobalLimit: 256, PerUserLimit: 8, ConcurrentNotify: 4, Timeout: time.Second,
@@ -107,13 +118,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	if err != nil {
 		return errConfig
 	}
-	issuer := "https://cognito-idp." + awsemulator.Region + ".amazonaws.com/" + c.Pool
-	directory, err := dynamo.NewCognitoBindingResolver(dynamo.CognitoBindingConfig{
-		Issuer: issuer, Tenant: tenant, Table: c.DirectoryTable, Timeout: time.Second,
-	}, client)
-	if err != nil {
-		return errConfig
-	}
+
 	identityConfig := identity.Config{
 		Cognito: cognito.Config{Issuer: issuer, ClientID: c.ClientID, RequiredScopes: []string{c.Scope}, MaxKeyAge: 2 * time.Minute},
 		Tenant:  tenant, Resolver: directory, RefreshInterval: 30 * time.Second,
