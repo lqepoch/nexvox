@@ -24,12 +24,13 @@ import (
 	"github.com/lqepoch/nexvox/internal/observability"
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 	"github.com/lqepoch/nexvox/internal/platform/localops"
+	"github.com/lqepoch/nexvox/internal/platform/transporthost"
 )
 
 func TestLocalCommandAdmissionClosesBeforeDrainCompletes(t *testing.T) {
 	var phase lifecycle.Lifecycle
 	started, release, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	handler := commandAdmission(t.Context(), &phase, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := testLocalAdmission(t, t.Context(), &phase).Command(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		close(started)
 		<-release
 	}))
@@ -52,7 +53,7 @@ func TestLocalCommandAdmissionClosesBeforeDrainCompletes(t *testing.T) {
 		t.Fatal("draining command still admitted a new request")
 	}
 	socket := httptest.NewRecorder()
-	socketAdmission(t.Context(), &phase, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	testLocalAdmission(t, t.Context(), &phase).Upgrade(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("draining command delegated a socket upgrade")
 	})).ServeHTTP(socket, httptest.NewRequest(http.MethodGet, socketPath, nil))
 	if socket.Code != http.StatusServiceUnavailable {
@@ -80,8 +81,8 @@ func TestLocalOwnerCancellationFencesReadyEdges(t *testing.T) {
 		method  string
 		handler http.Handler
 	}{
-		{"command", restPath, http.MethodPost, commandAdmission(owner, &phase, next)},
-		{"socket", socketPath, http.MethodGet, socketAdmission(owner, &phase, next)},
+		{"command", restPath, http.MethodPost, testLocalAdmission(t, owner, &phase).Command(next)},
+		{"socket", socketPath, http.MethodGet, testLocalAdmission(t, owner, &phase).Upgrade(next)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
@@ -254,4 +255,13 @@ func TestActualLocalCLIProbeMountAndWitnessedPublication(t *testing.T) {
 	if start.String() != origin+"\n" || strings.Contains(stderr.String(), token) {
 		t.Fatal("host emitted logs containing fixture credentials")
 	}
+}
+
+func testLocalAdmission(t *testing.T, owner context.Context, phase *lifecycle.Lifecycle) *transporthost.IngressAdmission {
+	t.Helper()
+	gate, err := transporthost.NewIngressAdmission(owner, phase, unavailable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gate
 }
