@@ -22,14 +22,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/infrastructure/awsconfig"
 	"github.com/lqepoch/nexvox/internal/platform/standalone"
 	adapter "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
 func TestLocalValkeyTLSRotatesDedicatedSubscriptionCredentials(t *testing.T) {
+	t.Run("acl-only", func(t *testing.T) { testLocalValkeyTLSRotates(t, false) })
+	t.Run("sdk-presigned-token", func(t *testing.T) { testLocalValkeyTLSRotates(t, true) })
+}
+
+func testLocalValkeyTLSRotates(t *testing.T, presign bool) {
+	t.Helper()
 	dir := t.TempDir()
 	binary := clusterLocalBinary(t, dir)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -96,6 +104,36 @@ func TestLocalValkeyTLSRotatesDedicatedSubscriptionCredentials(t *testing.T) {
 	if ack, err := f.call(0, "ACL", "SETUSER", username, "on", ">"+first, "~*", "&*", "+@all"); err != nil || ack != "OK" {
 		t.Fatal("owned synthetic ACL setup failed")
 	}
+	signed := map[string]*awsconfig.ElastiCachePresigner{}
+	if presign {
+		for _, u := range []string{username, successor} {
+			p, err := awsconfig.NewElastiCachePresigner(awsconfig.ElastiCacheScope{ReplicationGroup: "owned-cache", Region: "us-east-1", User: u},
+				aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+					return aws.Credentials{AccessKeyID: "OWNEDSYNTHETICKEY", SecretAccessKey: first, SessionToken: "owned-acl-fixture", CanExpire: true, Expires: time.Now().Add(time.Minute)}, nil
+				}), time.Second)
+			if err != nil {
+				t.Fatal("owned fixture presigner not admitted")
+			}
+			signed[u] = p
+		}
+	}
+	tokenFor := func(user, password string) (string, error) {
+		p := signed[user]
+		if p == nil {
+			return password, nil
+		}
+		token, err := p.Token(ctx)
+		if err != nil || token.Username != user || !strings.HasPrefix(token.Password(), "owned-cache/?") || !token.ExpiresAt.After(time.Now()) {
+			return "", errors.New("owned token is unavailable")
+		}
+		// Valkey's test ACL accepts the fixture token as a password; it does not implement IAM.
+		// 测试 ACL 将夹具令牌作为密码接受；Valkey 此处不实现 IAM。
+		ack, err := f.call(0, "ACL", "SETUSER", user, ">"+token.Password())
+		if err != nil || ack != "OK" {
+			return "", errors.New("owned token handoff was rejected")
+		}
+		return token.Password(), nil
+	}
 	var phase atomic.Bool
 	var refreshes atomic.Int32
 	next := time.Now().Add(2 * time.Second)
@@ -105,9 +143,11 @@ func TestLocalValkeyTLSRotatesDedicatedSubscriptionCredentials(t *testing.T) {
 		}
 		if phase.Load() {
 			refreshes.Add(1)
-			return upstream.RedisAuthCredentials{Username: successor, Password: second}, nil
+			password, err := tokenFor(successor, second)
+			return upstream.RedisAuthCredentials{Username: successor, Password: password}, err
 		}
-		return upstream.RedisAuthCredentials{Username: username, Password: first, RefreshAfter: next}, nil
+		password, err := tokenFor(username, first)
+		return upstream.RedisAuthCredentials{Username: username, Password: password, RefreshAfter: next}, err
 	}
 	const ns = "stable-tls-probe"
 	startApp := func() *standalone.Server {
