@@ -7,8 +7,8 @@ description: Review a change for integration in NexVox.
 
 - **Use:** Review a change for integration.
 - **Inputs:** exact PR diff, ADR and evidence.
-- **Steps:** Trace inputs to authority, read error paths and test through real entrypoint.
-- **Checks:** Read dependency diffs and untested claims; check bilingual comments.
+- **Steps:** Do a fresh [post-implementation self-review](../../../docs/development/workflow.md#independent-post-implementation-self-review) over the full exact-head diff after implementation. Compare to the approved design; trace actual access and lifecycle; inspect error paths, enqueued work, compatibility, cleanup, tests and deletions.
+- **Checks:** Check independent negative cases, resource bounds, unused layers, dependency drift, English-first bilingual comments and unverified claims. Do not delegate or call this an outside approval.
 - **Output:** Findings and independent approval/rejection reasons.
 - **Tests:** run affected tests and inspect candidate SHA.
 - **Risk / prohibited:** Don't use review as authorization bypass.
