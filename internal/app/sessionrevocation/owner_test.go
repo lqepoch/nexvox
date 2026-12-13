@@ -368,3 +368,35 @@ func TestAmbiguousOldReadDoesNotNotifyOrInventFailure(t *testing.T) {
 		t.Fatalf("same expected did not safely resume revocation: %+v %v", retry, err)
 	}
 }
+
+func TestSplitRegistryReaderMustObserveTheCommittedGeneration(t *testing.T) {
+	writer, reader := testStore(t), testStore(t)
+	principal := testPrincipal(t, "tenant")
+	initialize(t, writer, principal)
+	initialize(t, reader, principal)
+	owner, err := NewWithGenerationReader(writer, reader, testConfig(testNow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notices := 0
+	var handle *sessionregistry.Registration
+	handle = register(t, owner, principal, 1, func(context.Context) error {
+		notices++
+		handle.Release()
+		return nil
+	})
+	result, err := owner.Revoke(t.Context(), principal, 1)
+	if !errors.Is(err, ErrLocalPending) || result.Generation != 2 || result.Evidence != AdvancedByThisCall ||
+		result.Local != LocalUnconfirmed || notices != 0 || owner.Registry().Stats().Occupancy != 1 {
+		t.Fatalf("stale reader incorrectly confirmed local reconciliation: %+v %v", result, err)
+	}
+	requireCurrent(t, writer, principal, 2)
+	if _, err := reader.CompareAndAdvance(t.Context(), principal, 1); err != nil {
+		t.Fatal(err)
+	}
+	result, err = owner.Revoke(t.Context(), principal, 1)
+	if err != nil || result.Generation != 2 || result.Evidence != ObservedNewer || notices != 1 ||
+		owner.Registry().Stats().Occupancy != 0 {
+		t.Fatalf("confirmation did not resume after the committed generation became readable: %+v %v", result, err)
+	}
+}

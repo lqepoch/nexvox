@@ -117,7 +117,10 @@ send route. The test supplies an explicit send policy distinct from subscription
 permission, checks stable authorized replay, and denies replay after policy or
 session revocation. HTTP 202 only confirms acceptance. A separate same-process test verifies that
 a committed generation revocation physically closes an already-subscribed,
-idle WebSocket and releases its registration. It does not enable protected
+idle WebSocket and releases its registration. The host can register a second
+verified account in the same tenant using read-only generation access. The
+exact-account writer cannot revoke that peer, which remains connected and
+authorized on the wire after the target closes. It does not enable protected
 publication or prove cross-node revocation. This fixture does not
 enable the production route, provide production channel policy, run Valkey, or
 prove delivery.

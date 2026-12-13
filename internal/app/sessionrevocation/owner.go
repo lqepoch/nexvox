@@ -97,8 +97,8 @@ type Result struct {
 	Details    sessionregistry.Reconciliation
 }
 
-// Owner holds a registry built from the exact same authority as revocation writes.
-// Owner 管理由撤销写入所用的同一权威来源构建的注册表。
+// Owner holds scoped write authority and a local registry for the same durable generation state.
+// Owner 持有限定的写入权威及对应同一持久化代次状态的本地注册表。
 type Owner struct {
 	authority Authority
 	registry  *sessionregistry.Registry
@@ -108,11 +108,19 @@ type Owner struct {
 // New creates an owner and an empty bounded registry on the supplied trusted authority.
 // New 在给定可信权威来源上创建管理者及空的有界注册表。
 func New(authority Authority, cfg Config) (*Owner, error) {
-	if authority == nil || cfg.AuthorityTimeout <= 0 || cfg.AuthorityTimeout > maxPhaseTimeout ||
+	return NewWithGenerationReader(authority, authority, cfg)
+}
+
+// NewWithGenerationReader separates registration reads from scoped revocation writes.
+// The caller must bind both to the same underlying durable generation state.
+// NewWithGenerationReader 将登记读取与限定的撤销写入分开。
+// 调用方必须将两者绑定到同一个底层持久化代次状态。
+func NewWithGenerationReader(authority Authority, reader sessionregistry.GenerationAuthority, cfg Config) (*Owner, error) {
+	if authority == nil || reader == nil || cfg.AuthorityTimeout <= 0 || cfg.AuthorityTimeout > maxPhaseTimeout ||
 		cfg.ReconcileTimeout <= 0 || cfg.ReconcileTimeout > maxPhaseTimeout {
 		return nil, ErrInvalid
 	}
-	registry, err := sessionregistry.New(authority, cfg.Registry)
+	registry, err := sessionregistry.New(reader, cfg.Registry)
 	if err != nil {
 		return nil, ErrInvalid
 	}
@@ -159,7 +167,7 @@ func (o *Owner) revoke(ctx context.Context, principal sessionregistry.Principal,
 	}
 	localCtx, stop := context.WithTimeout(ctx, o.cfg.ReconcileTimeout)
 	defer stop()
-	details, err := o.registry.Reconcile(localCtx, principal)
+	details, err := o.registry.ReconcileAtLeast(localCtx, principal, result.Generation)
 	result.Details = details
 	if err != nil || localCtx.Err() != nil {
 		result.Local = LocalUnconfirmed

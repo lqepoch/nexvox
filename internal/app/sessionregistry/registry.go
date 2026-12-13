@@ -385,6 +385,19 @@ type Reconciliation struct {
 // It spends one shared time budget, uses no detached work, and leaves unconfirmed entries pending.
 // 使用统一时限，不启动脱离管理的工作，并保留未确认的待处理记录。
 func (r *Registry) Reconcile(ctx context.Context, p Principal) (Reconciliation, error) {
+	return r.reconcile(ctx, p, 0)
+}
+
+// ReconcileAtLeast refuses to report local reconciliation until the reader sees the committed generation.
+// ReconcileAtLeast 在读取方观察到已提交代次前拒绝报告本地协调结果。
+func (r *Registry) ReconcileAtLeast(ctx context.Context, p Principal, committed session.Generation) (Reconciliation, error) {
+	if committed == 0 {
+		return Reconciliation{}, ErrInvalid
+	}
+	return r.reconcile(ctx, p, committed)
+}
+
+func (r *Registry) reconcile(ctx context.Context, p Principal, committed session.Generation) (Reconciliation, error) {
 	if r == nil || r.authority == nil || ctx == nil || p.User() == "" || p.Tenant().String() == "" {
 		return Reconciliation{}, ErrInvalid
 	}
@@ -393,6 +406,9 @@ func (r *Registry) Reconcile(ctx context.Context, p Principal) (Reconciliation, 
 	gen, err := r.readGeneration(op, p)
 	if err != nil {
 		return Reconciliation{}, err
+	}
+	if gen < committed {
+		return Reconciliation{}, ErrUnavailable
 	}
 	now := r.sampleTime(op)
 	r.mu.Lock()
