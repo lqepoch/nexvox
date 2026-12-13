@@ -113,6 +113,23 @@ func Client(port string) (*dynamodb.Client, func(), error) {
 
 func Table(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
 	t.Helper()
+	return tableWithStream(t, ctx, client, nil)
+}
+
+// TableWithGenerationStream owns one emulator table with both stream images enabled.
+// TableWithGenerationStream 管理一张开启流旧镜像及新镜像的模拟器数据表。
+func TableWithGenerationStream(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
+	t.Helper()
+	if os.Getenv(AWSEmulatorDirEnv) == "" {
+		t.Fatal("the owned generation stream requires AWS Emulator")
+	}
+	return tableWithStream(t, ctx, client, &types.StreamSpecification{
+		StreamEnabled: aws.Bool(true), StreamViewType: types.StreamViewTypeNewAndOldImages,
+	})
+}
+
+func tableWithStream(t *testing.T, ctx context.Context, client *dynamodb.Client, stream *types.StreamSpecification) string {
+	t.Helper()
 	random := make([]byte, 8)
 	if _, err := rand.Read(random); err != nil {
 		t.Fatal(err)
@@ -128,7 +145,7 @@ func Table(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
 			{AttributeName: aws.String("pk"), KeyType: types.KeyTypeHash},
 			{AttributeName: aws.String("sk"), KeyType: types.KeyTypeRange},
 		},
-		BillingMode: types.BillingModePayPerRequest,
+		BillingMode: types.BillingModePayPerRequest, StreamSpecification: stream,
 	})
 	if err != nil {
 		t.Fatal(err)

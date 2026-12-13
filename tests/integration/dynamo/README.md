@@ -115,15 +115,21 @@ of current authority. A separate loopback-only TLS case uses a Cognito PKCE
 access token to obtain an opaque session and reach the opt-in protected REST
 send route. The test supplies an explicit send policy distinct from subscription
 permission, checks stable authorized replay, and denies replay after policy or
-session revocation. HTTP 202 only confirms acceptance. A separate same-process test verifies that
-a committed generation revocation physically closes an already-subscribed,
-idle WebSocket and releases its registration. The host can register a second
-verified account in the same tenant using read-only generation access. The
-exact-account writer cannot revoke that peer, which remains connected and
-authorized on the wire after the target closes. It does not enable protected
-publication or prove cross-node revocation. This fixture does not
-enable the production route, provide production channel policy, run Valkey, or
-prove delivery.
+session revocation. HTTP 202 only confirms acceptance. A separate loopback test runs two protected runtime instances with independent
+connection registries, one official AWS Emulator table, and four native WSS
+connections (the target and a same-tenant peer on each instance). An
+exact-account writer cannot revoke the peer. The target's already-subscribed
+idle socket closes on the writer instance after the generation transaction. A
+bounded fixture reader consumes the owned table's DynamoDB Streams old/new
+images. The remote registry checks the signal against a strong DynamoDB read
+before closing its idle target socket. An unconfirmed future generation does
+not notify either connection; both peer sockets retain unsubscribe/subscribe
+access. Registry capacity is reclaimed after each physical close.
+
+This exercises the AWS SDK stream and generation reconciliation boundaries, not
+a production stream consumer. It does not establish checkpoint or shard-split
+recovery, stream retention guarantees, production IAM, protected publication,
+Valkey fanout, or an AWS deployment.
 
 
 On Linux amd64 the same official AWS Emulator runner can opt into the existing
