@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -166,18 +167,21 @@ func TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions(t *testing.T) {
 	}
 	for _, codec := range codecs {
 		t.Run(codec.name, func(t *testing.T) {
-			testProtectedWorldWire(t, codec, false, "")
+			testProtectedWorldWire(t, codec, false, "", 0)
 		})
 	}
 	t.Run("centrifuge-json-drain-timeout", func(t *testing.T) {
-		testProtectedWorldWire(t, codecs[0], true, "")
+		testProtectedWorldWire(t, codecs[0], true, "", 0)
 	})
 	t.Run("named-tls-protobuf", func(t *testing.T) {
-		testProtectedWorldWire(t, codecs[1], false, "nexvox-wss.test")
+		testProtectedWorldWire(t, codecs[1], false, "nexvox-wss.test", 0)
+	})
+	t.Run("named-tls-protobuf-advertised-443", func(t *testing.T) {
+		testProtectedWorldWire(t, codecs[1], false, "nexvox-wss.test", 443)
 	})
 }
 
-func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeout bool, directName string) {
+func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeout bool, directName string, advertisedPort uint16) {
 	t.Helper()
 	holdSealed := codec.kind == websocket.TextMessage
 	drain, testBudget := 2*time.Second, 8*time.Second
@@ -300,7 +304,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 			}
 			return nil
 		},
-		Certificate: cert, DirectTLSName: directName, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
+		Certificate: cert, DirectTLSName: directName, AdvertisedHTTPSPort: advertisedPort, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 3 * time.Second, Idle: 3 * time.Second, Drain: drain,
 	})
 	if err != nil {
@@ -313,17 +317,30 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		}
 	})
 	target := host.Addr().String()
-	endpoint := target
+	endpoint, dialAddress := target, target
+	var backendAuthority string
 	if directName != "" {
 		_, port, err := net.SplitHostPort(target)
 		if err != nil {
 			t.Fatal("invalid owned listener address")
 		}
-		endpoint = net.JoinHostPort(directName, port)
+		backendAuthority = net.JoinHostPort(directName, port)
+		endpoint, dialAddress = backendAuthority, backendAuthority
+		if advertisedPort != 0 {
+			explicit := strconv.Itoa(int(advertisedPort))
+			if explicit == port {
+				t.Fatal("advertised test port must differ from the owned listener")
+			}
+			dialAddress = net.JoinHostPort(directName, explicit)
+			endpoint = dialAddress
+			if advertisedPort == 443 {
+				endpoint = directName
+			}
+		}
 	}
 	baseURL := "https://" + endpoint
 	dialOwned := func(ctx context.Context, network, address string) (net.Conn, error) {
-		if address != endpoint {
+		if address != dialAddress {
 			return nil, errors.New("unexpected protected fixture destination")
 		}
 		// Physically dial only the owned socket, never system DNS.
@@ -395,7 +412,17 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 				t.Fatal("named listener accepted unexpected or missing SNI")
 			}
 		}
-		for _, mismatch := range []struct{ host, origin string }{{host: target}, {origin: "https://other-wss.test"}} {
+		type authorityMismatch struct{ host, origin string }
+		mismatches := []authorityMismatch{{host: target}, {origin: "https://other-wss.test"}}
+		if advertisedPort != 0 {
+			mismatches = append(mismatches, authorityMismatch{host: backendAuthority},
+				authorityMismatch{origin: "https://" + backendAuthority})
+		}
+		if advertisedPort == 443 {
+			mismatches = append(mismatches, authorityMismatch{host: dialAddress},
+				authorityMismatch{origin: "https://" + dialAddress})
+		}
+		for _, mismatch := range mismatches {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+httpapi.ProtectedExchangePath, strings.NewReader(validBody))
 			if err != nil {
 				t.Fatal(err)
@@ -455,6 +482,19 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		socketHeaders = http.Header{"Origin": []string{baseURL}}
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: time.Second, Subprotocols: []string{codec.name}, TLSClientConfig: tlsClient, NetDialContext: dialOwned}
+	if advertisedPort != 0 {
+		bad, response, err := dialer.DialContext(ctx, wsURL, http.Header{"Origin": []string{"https://" + backendAuthority}})
+		if bad != nil {
+			_ = bad.Close()
+		}
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		if err == nil || response == nil || response.StatusCode != http.StatusForbidden ||
+			response.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatal("named WSS accepted the owned listener's physical Origin as advertised authority")
+		}
+	}
 	conn, _, err := dialer.DialContext(ctx, wsURL, socketHeaders)
 	if err != nil {
 		t.Fatal(err)
