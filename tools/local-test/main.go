@@ -32,13 +32,14 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return browserNode(ctx, args[1:], stdout)
 	}
 	if len(args) == 0 || args[0] != "dynamodb" {
-		return errors.New("usage: go run ./tools/local-test dynamodb (--archive PATH | --emulator-dir PATH) [--valkey-archive PATH], or local-test rest-interop, or local-test browser-node --go PATH --node PATH --tsc PATH")
+		return errors.New("usage: go run ./tools/local-test dynamodb (--archive PATH | --emulator-dir PATH) [--valkey-archive PATH] [--world-wss32], or local-test rest-interop, or local-test browser-node --go PATH --node PATH --tsc PATH")
 	}
 	flags := flag.NewFlagSet("local-test dynamodb", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	archive := flags.String("archive", "", "")
 	valkey := flags.String("valkey-archive", "", "")
 	emulator := flags.String("emulator-dir", "", "")
+	wss32 := flags.Bool("world-wss32", false, "")
 	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
 		return errors.New("invalid local DynamoDB test arguments")
 	}
@@ -55,6 +56,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	})
 	if emulatorSet && (*emulator == "" || archiveSet || (valkeySet && *valkey == "")) {
 		return errors.New("choose one DynamoDB source and pass an explicit Valkey archive path when selected")
+	}
+	if *wss32 && (*emulator == "" || !valkeySet || *valkey == "") {
+		return errors.New("the fixed 32-socket calibration requires an explicit signed emulator and Valkey archive")
 	}
 	if *emulator == "" {
 		if !archiveSet {
@@ -77,7 +81,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	if *emulator != "" {
-		return runAWSEmulator(ctx, root, *emulator, *valkey, stdout)
+		return runAWSEmulator(ctx, root, *emulator, *valkey, *wss32, stdout)
 	}
 	return runDynamo(ctx, root, *archive, *valkey, stdout)
 }
