@@ -111,7 +111,15 @@ an independent strong DynamoDB observation; stale or expired topic revisions
 are blocked on original TLS 1.3 JSON and Protobuf sockets while ordinary
 traffic still works. One serial route owner refreshes independently of
 socket writes; denied grants close the route locally and a held refresh does
-not extend its previous lease. This does not prove fleet-wide revocation.
+not extend its previous lease. The protected formal host test also uses the
+same pinned Valkey binary over authenticated TLS: an independent owned
+producer forwards one exact DynamoDB-claimed protected envelope, and the
+subscribed client checks the real frame. A reserved claim can be explicitly
+recovered after expiry only if no broker attempt started. Once a durable
+publishing marker exists, an uncertain result is held, not automatically
+replayed. Broker confirmation and peer receipt are checked independently;
+no polling worker or product publish switch is enabled. This does not prove
+fleet-wide revocation or exactly-once peer delivery.
 
 This verifies a local AWS API simulation, not live AWS, production IAM, or
 deployment readiness.

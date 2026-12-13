@@ -154,7 +154,7 @@ func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
 func (p *protectedWorldWrite) token(prior string) string {
 	a := p.issued.Actor
 	if p.grant.revision != 0 {
-		prior = hash(prior, protectedWorldSendGrantSchema, strconv.FormatUint(p.grant.revision, 10))
+		prior = hash(prior, protectedWorldSendGrantSchema, "grant-intent-revision-v1", strconv.FormatUint(p.grant.revision, 10))
 	}
 	return hash("protected-world-sender-snapshot-v1", prior, p.authority, hex.EncodeToString(p.digest[:]), a.Character.String(),
 		strconv.FormatUint(uint64(a.Generation), 10), strconv.FormatUint(a.Revision, 10), p.issued.Issuer.String(),
