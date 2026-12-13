@@ -102,10 +102,13 @@ type WorldAudienceConfig struct {
 	// Dispatch is an optional trusted owner, with no network-facing endpoint.
 	// Dispatch 是可选的可信所有者，不新增网络入口。
 	Dispatch worldruntime.ProtectedDispatch
+	// Stream is prepared before serving and run under the local host's authority lifecycle.
+	// Stream 在开始服务前准备，并在本地主机权威生命周期内运行。
+	Stream WorldStreamPrepare
 }
 
-// Host owns one local protected ingress listener; it never offers fanout or recovery.
-// Host 持有单一的本地受保护入口监听器，不提供扇出或恢复。
+// Host owns one local protected ingress listener and its opted-in delivery owners.
+// Host 持有单一的本地受保护入口监听器及显式启用的投递所有者。
 type Host struct {
 	addr     netip.AddrPort
 	done     chan struct{}
@@ -273,19 +276,6 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			return nil, nil
 		}
 	}
-	ownedTLS := tls.NewListener(listener, tlsConfig)
-	if ctx.Err() != nil || !phase.MarkReady() {
-		return nil, ErrConfig
-	}
-	host, err := transporthost.Start(server, ownedTLS, rt.Shutdown)
-	if err != nil {
-		return nil, ErrConfig
-	}
-	handedOff = true
-	var rechecked <-chan struct{}
-	if cfg.IdleRecheck != nil {
-		rechecked = startIdleRecheck(authority, cfg.LocalRevocations.Registry(), *cfg.IdleRecheck, cfg.Diagnostics)
-	}
 	h := &Host{addr: addr, done: make(chan struct{})}
 	if w := cfg.WorldAudience; w != nil && !absentOwner(w.Dispatch) {
 		trusted, exact := w.Dispatch, w.Route
@@ -317,17 +307,58 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			})
 		}
 	}
+	var runStream func(context.Context) error
+	if w := cfg.WorldAudience; w != nil && w.Stream != nil {
+		prepare, stop := context.WithTimeout(authority, cfg.Drain)
+		var prepareErr error
+		runStream, prepareErr = w.Stream(prepare, w.Route, h.DispatchProtected)
+		valid := prepare.Err() == nil
+		stop()
+		if !valid || prepareErr != nil || runStream == nil {
+			return nil, ErrWorldStream
+		}
+	}
+	ownedTLS := tls.NewListener(listener, tlsConfig)
+	if ctx.Err() != nil || !phase.MarkReady() {
+		return nil, ErrConfig
+	}
+	host, err := transporthost.Start(server, ownedTLS, rt.Shutdown)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	handedOff = true
+	var rechecked <-chan struct{}
+	if cfg.IdleRecheck != nil {
+		rechecked = startIdleRecheck(authority, cfg.LocalRevocations.Registry(), *cfg.IdleRecheck, cfg.Diagnostics)
+	}
+	var streamFinished <-chan error
+	if runStream != nil {
+		streamFinished = startWorldStream(authority, audience, cfg.WorldAudience.Route, runStream)
+	}
 	go func() {
 		defer close(h.done)
+		var streamFailed error
 		select {
 		case <-ctx.Done():
 		case <-host.Done():
+		case <-streamFinished:
+			streamFinished = nil
+			if authority.Err() == nil {
+				streamFailed = ErrWorldStream
+			}
 		}
 		drained := phase.BeginDrain()
 		cancelAuthority()
 		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Drain)
 		defer cancel()
-		h.result = host.Shutdown(stop)
+		h.result = errors.Join(streamFailed, host.Shutdown(stop))
+		if streamFinished != nil {
+			select {
+			case <-streamFinished:
+			case <-stop.Done():
+				h.result = errors.Join(h.result, stop.Err())
+			}
+		}
 		if rechecked != nil {
 			select {
 			case <-rechecked:
@@ -375,10 +406,10 @@ func (h *Host) Addr() netip.AddrPort { return h.addr }
 
 // Wait waits for the existing owner to cancel or Serve to finish, plus bounded cleanup.
 // Success confirms admitted HTTPS and synchronous WSS authority operations
-// drained, optional local authority readers exited, and the realtime node shut down.
+// drained, optional local authority and stream readers exited, and the realtime node shut down.
 // An error is not proof of drain; work owned by providers remains outside this contract.
 // Wait 等待现有所有者取消或 Serve 结束，以及有界清理。
-// 成功确认已准入的 HTTPS 及同步 WSS 权威操作排空、可选本地权威读取器退出、实时节点关闭。
+// 成功确认已准入的 HTTPS 及同步 WSS 权威操作排空、可选的本地权威和流读取器退出、实时节点关闭。
 // 错误不能证明排空，也不涵盖提供方自有的异步任务。
 func (h *Host) Wait() error { <-h.done; return h.result }
 
@@ -421,7 +452,8 @@ func validConfig(c Config) bool {
 	}
 	if w := c.WorldAudience; w != nil && (!w.Route.Valid() || w.Route.Tenant() != c.Session.Tenant || w.Read == nil ||
 		c.LocalRevocations == nil || c.LocalRevocations.Registry().FreshnessLease() == 0 || c.IdleRecheck == nil ||
-		(!absentOwner(w.Dispatch) && w.Broker == nil)) {
+		(!absentOwner(w.Dispatch) && w.Broker == nil) ||
+		(w.Stream != nil && (absentOwner(w.Dispatch) || c.WorldSend == nil))) {
 		return false
 	}
 	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||

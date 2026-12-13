@@ -79,6 +79,18 @@ func (c *ownedSendGrantRaceClient) TransactGetItems(ctx context.Context, in *dyn
 }
 
 func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
+	exerciseOwnedProtectedRESTSend(t, false)
+}
+
+func TestAWSEmulatorProtectedRESTSendHostStream(t *testing.T) {
+	if os.Getenv("NEXVOX_DYNAMO_VALKEY_SERVER") == "" {
+		t.Skip("requires the owned TLS Valkey integration runtime")
+	}
+	exerciseOwnedProtectedRESTSend(t, true)
+}
+
+func exerciseOwnedProtectedRESTSend(t *testing.T, hostOwnsStream bool) {
+	t.Helper()
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires an owned AWS Emulator integration run")
 	}
@@ -208,6 +220,28 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		broker = ownedProtectedClaimBroker(t, ctx, bin)
 		dispatch = appender
 	}
+	var prepareStream protectedruntime.WorldStreamPrepare
+	var streamBinding *ProtectedWorldShard
+	streamStopped := make(chan struct{})
+	if hostOwnsStream {
+		streamClient, arn, shard, closeStream := openOwnedTableStream(t, ctx, messageTable)
+		t.Cleanup(closeStream)
+		prepareStream = func(prepare context.Context, exact channel.WorldChannelKey, dispatch func(context.Context, channel.WorldChannelKey, message.ID, string) error) (func(context.Context) error, error) {
+			w, err := appender.OpenProtectedWorldShard(prepare, streamClient, arn, shard, exact, "formal-host-stream", "", dispatch)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := w.RestoreCheckpoint(prepare); err != nil {
+				return nil, err
+			}
+			streamBinding = w
+			return func(owner context.Context) error {
+				defer close(streamStopped)
+				_, err := w.Run(owner, 150*time.Millisecond)
+				return err
+			}, nil
+		}
+	}
 	host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
 		Accounts: durableProtectedAccountFixture{cognito.verifier, directory}, Sessions: authority,
 		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
@@ -218,7 +252,7 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
 		LocalRevocations: revocationOwner,
 		IdleRecheck:      &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 4},
-		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience, Broker: broker, Dispatch: dispatch,
+		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience, Broker: broker, Dispatch: dispatch, Stream: prepareStream,
 			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond}},
 		WorldSend: &protectedruntime.WorldSendConfig{
 			Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
@@ -439,6 +473,70 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	firstID, err := message.ParseID(receipt.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if hostOwnsStream {
+		if streamBinding == nil {
+			t.Fatal("formal host returned before preparing its stream")
+		}
+		kind, wire, err := socket.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("the host-owned loop did not deliver to the live local socket", err)
+		}
+		frame, err := protocol.NewJSONReplyDecoder(wire).Decode()
+		if err != nil || frame == nil || frame.Push == nil || frame.Push.Channel != currentTopic || frame.Push.Pub == nil {
+			t.Fatal("the owned stream did not deliver on the exact protected route", err)
+		}
+		var delivered struct {
+			ID         string    `json:"message_id"`
+			Body       string    `json:"body"`
+			AcceptedAt time.Time `json:"accepted_at"`
+		}
+		if err := json.Unmarshal(frame.Push.Pub.Data, &delivered); err != nil || delivered.ID != firstID.String() ||
+			delivered.Body != "first signed World message" || delivered.AcceptedAt.IsZero() {
+			t.Fatal("the host-owned loop did not deliver the exact committed frame", err)
+		}
+		probe, stopProbe := context.WithTimeout(ctx, 2*time.Second)
+		defer stopProbe()
+		tick := time.NewTicker(30 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			row, err := client.GetItem(probe, &dynamodb.GetItemInput{
+				TableName: &authorityTable, Key: streamBinding.cursorKey(), ConsistentRead: aws.Bool(true),
+			})
+			if err == nil && validProtectedSequence(getString(row.Item, "sequence")) {
+				break
+			}
+			select {
+			case <-probe.Done():
+				t.Fatal("the host-owned stream did not persist its checkpoint")
+			case <-tick.C:
+			}
+		}
+		if err := socket.SetReadDeadline(time.Now().Add(1500 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		stopHost()
+		for {
+			_, _, err := socket.ReadMessage()
+			if err == nil {
+				continue
+			}
+			var closed *websocket.CloseError
+			if !errors.As(err, &closed) || closed.Code != int(upstream.DisconnectShutdown.Code) {
+				t.Fatal("native client did not complete the owned server shutdown handshake", err)
+			}
+			break
+		}
+		if err := host.Wait(); err != nil {
+			t.Fatal("the formal host did not drain its stream", err)
+		}
+		select {
+		case <-streamStopped:
+		default:
+			t.Fatal("the formal host returned while its configured stream reader was running")
+		}
+		t.Log("Formal host automatically dispatched Cognito-authorized input through Streams and TLS Valkey, then drained")
+		return
 	}
 	firstIntent, err := appender.Pending(ctx, route, firstID)
 	if err != nil || firstIntent.Route != route || firstIntent.Envelope.ID() != firstID ||
