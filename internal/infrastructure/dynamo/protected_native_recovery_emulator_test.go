@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	upstream "github.com/centrifugal/centrifuge"
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
 
@@ -213,6 +217,52 @@ func TestAWSEmulatorProtectedNativeWorldRecoveryFloor(t *testing.T) {
 				!bytes.Contains(reply.Subscribe.Publications[0].Data, []byte(label)) {
 				t.Fatalf("the exact protected frame was not recovered over %s", wire)
 			}
+			history := exchange(fresh, wire, &protocol.Command{Id: 3, History: &protocol.HistoryRequest{
+				Channel: topic, Limit: 1, Since: &protocol.StreamPosition{Epoch: epoch, Offset: offset},
+			}})
+			if history.Error != nil || history.History == nil || len(history.History.Publications) != 1 ||
+				!bytes.Contains(history.History.Publications[0].Data, []byte(label)) {
+				t.Fatalf("the exact protected history page was not served over %s", wire)
+			}
+			below := exchange(fresh, wire, &protocol.Command{Id: 4, History: &protocol.HistoryRequest{
+				Channel: topic, Limit: 1, Since: &protocol.StreamPosition{Epoch: epoch, Offset: offset - 1},
+			}})
+			if below.Error == nil || below.History != nil {
+				t.Fatal("protected native history bypassed its authorized lower bound")
+			}
+			if wire == protocol.TypeJSON {
+				const sweep = 66
+				for i := range sweep {
+					publish(fmt.Sprintf("owned-history-over-limit-%d", i), 1)
+				}
+				_ = fresh.SetReadDeadline(time.Now().Add(3 * time.Second))
+				seen := 0
+				for seen < sweep {
+					kind, raw, err := fresh.ReadMessage()
+					if err != nil || kind != websocket.TextMessage {
+						t.Fatal("bounded history rollover publications did not reach the owned socket", err)
+					}
+					dec := protocol.NewJSONReplyDecoder(raw)
+					for {
+						next, err := dec.Decode()
+						if errors.Is(err, io.EOF) {
+							break
+						}
+						if err != nil || next == nil || next.Push == nil || next.Push.Channel != topic || next.Push.Pub == nil ||
+							!bytes.Contains(next.Push.Pub.Data, []byte("owned-history-over-limit-")) {
+							t.Fatal("an unexpected frame interrupted the owned rollover sequence", err)
+						}
+						seen++
+					}
+				}
+				gap := exchange(fresh, wire, &protocol.Command{Id: 5, History: &protocol.HistoryRequest{
+					Channel: topic, Limit: 1, Since: &protocol.StreamPosition{Epoch: epoch, Offset: offset},
+				}})
+				if gap.Error == nil || gap.Error.Code != upstream.ErrorUnrecoverablePosition.Code || gap.History != nil {
+					t.Fatal("an authorized trimmed history cursor did not report a position gap")
+				}
+				t.Log("Owned native History distinguished an authorized trimmed position from permission denial")
+			}
 		}
 		try(bearer, ticket, res.Subscribe.Epoch, res.Subscribe.Offset-1, false)
 		try(bearer, ticket, "wrong-owned-epoch", res.Subscribe.Offset, false)
@@ -235,4 +285,5 @@ func TestAWSEmulatorProtectedNativeWorldRecoveryFloor(t *testing.T) {
 		}
 	}
 	t.Log("Owned native JSON and Protobuf recovered one exact protected World frame without crossing session, epoch, offset or audience scope")
+	t.Log("Owned native JSON and Protobuf History returned one contiguous authorized page and denied an older cursor")
 }
