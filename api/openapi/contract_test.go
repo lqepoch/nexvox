@@ -74,7 +74,7 @@ func TestOperationBoundary(t *testing.T) {
 	verifyRefs(t, doc, doc)
 	paths := at(t, doc, "paths")
 	p := at(t, paths, route)
-	if len(paths) != 1 || len(p) != 3 {
+	if len(paths) != 3 || len(p) != 3 {
 		t.Fatal("unexpected path or operation")
 	}
 	if !reflect.DeepEqual(doc["security"], []any{object{"BearerAuth": []any{}}}) ||
@@ -208,5 +208,35 @@ func TestLifecycleFixtures(t *testing.T) {
 	idPattern := regexp.MustCompile(at(t, schemas, "OpaqueId", "not")["pattern"].(string))
 	if idPattern.MatchString(id.(string)) || !idPattern.MatchString("invalid\n") {
 		t.Fatal("ID schema accepts an invalid route character")
+	}
+}
+
+func TestProtectedSelfConnectionOperationBoundaries(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	verifyRefs(t, doc, doc)
+	listing := at(t, doc, "paths", "/v1/chat/me/connections", "get")
+	if listing["operationId"] != "ListSelfConnections" || listing["requestBody"] != nil || listing["security"] != nil {
+		t.Fatal("self listing accepts an unexpected authority or body")
+	}
+	params := list(t, listing, "parameters")
+	if len(params) != 2 || params[0].(object)["name"] != "pageSize" || params[1].(object)["name"] != "after" {
+		t.Fatal("unexpected scope selectors in the inventory")
+	}
+	disconnect := at(t, doc, "paths", "/v1/chat/me/connections/{reference}/disconnect", "post")
+	if disconnect["operationId"] != "DisconnectSelfConnection" || disconnect["requestBody"] != nil || disconnect["security"] != nil {
+		t.Fatal("incorrect disconnect authority or body")
+	}
+	target := list(t, disconnect, "parameters")
+	if len(target) != 1 || target[0].(object)["name"] != "reference" || target[0].(object)["required"] != true {
+		t.Fatal("disconnect lacks an exact opaque target selector")
+	}
+	results := at(t, disconnect, "responses")
+	if results["200"] != nil || results["202"] == nil || results["503"] == nil {
+		t.Fatal("disconnect must expose acceptance, not physical closure")
+	}
+	page := at(t, doc, "components", "schemas", "SelfConnectionPage")
+	if page["additionalProperties"] != false || len(at(t, page, "properties")) != 4 ||
+		at(t, page, "properties", "scope")["const"] != "observed-chat-nodes" {
+		t.Fatal("inventory exposes optional data outside the approved contract")
 	}
 }

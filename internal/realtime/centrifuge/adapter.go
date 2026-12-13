@@ -138,6 +138,7 @@ type Adapter struct {
 	protectedBroker bool
 	audience        *worldruntime.AudienceOwner
 	recovery        *ownedNativeRecovery
+	connections     *connectionControl
 	handler         http.Handler
 	release         func()
 	draining        atomic.Bool
@@ -151,9 +152,10 @@ var errDraining = errors.New("centrifuge: transport shutting down")
 type subjectKey struct{}
 
 type connectionSubject struct {
-	subject   Subject
-	reference identity.SessionReference
-	delivery  *protectedDelivery
+	subject     Subject
+	reference   identity.SessionReference
+	delivery    *protectedDelivery
+	connectedAt time.Time
 }
 
 // New starts an authorized transport with its selected broker or returns a startup error.
@@ -304,6 +306,11 @@ func New(cfg Config) (*Adapter, error) {
 			return protectedAudienceWrite(protected.Audience, event) && protectedTransportWrite(client, event)
 		})
 	}
+	var connections *connectionControl
+	if protected.Bind != nil && protected.LocalRegistry != nil && protected.LocalRegistry.FreshnessLease() > 0 &&
+		(protected.LocalBroker != nil || protected.ManagedGatewayBroker != nil) {
+		connections = newConnectionControl(node)
+	}
 	node.OnConnecting(func(ctx context.Context, event upstream.ConnectEvent) (upstream.ConnectReply, error) {
 		if event.Token == "" {
 			recordAdmission(cfg.Diagnostics, false)
@@ -330,8 +337,18 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.Bind != nil && protected.LocalRegistry.FreshnessLease() != 0 {
 			connected.delivery = &protectedDelivery{}
 		}
+		var data []byte
+		if connections != nil {
+			active, sealed := connected.reference.Initial()
+			if !sealed || event.ClientID == "" {
+				return upstream.ConnectReply{}, upstream.ErrorPermissionDenied
+			}
+			connected.connectedAt = time.Now().UTC()
+			data = connections.connectData(active.Actor, event.ClientID)
+		}
 		recordAdmission(cfg.Diagnostics, true)
 		return upstream.ConnectReply{
+			Data:    data,
 			Context: context.WithValue(ctx, subjectKey{}, connected),
 			Credentials: &upstream.Credentials{
 				UserID:   namespacedUserID(subject),
@@ -510,7 +527,7 @@ func New(cfg Config) (*Adapter, error) {
 		ownedGroup:      protected.OwnedGroup,
 		ownedGroupSend:  groupSend,
 		ownedGroupLog:   cfg.Diagnostics,
-		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience, recovery: recovery,
+		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience, recovery: recovery, connections: connections,
 		release: release,
 		done:    make(chan struct{}),
 		handler: upstream.NewWebsocketHandler(node, upstream.WebsocketConfig{
@@ -743,6 +760,9 @@ func (a *Adapter) PublishProtectedAudienceAtRevision(ctx context.Context, route 
 func (a *Adapter) Shutdown(ctx context.Context) error {
 	a.stopOnce.Do(func() {
 		a.draining.Store(true)
+		if a.connections != nil {
+			a.connections.closed.Store(true)
+		}
 		go func() {
 			defer close(a.done)
 			if a.release != nil {
