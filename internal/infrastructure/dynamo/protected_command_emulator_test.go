@@ -26,6 +26,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	stream "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
+	upstream "github.com/centrifugal/centrifuge"
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
 
@@ -60,9 +61,14 @@ func TestAWSEmulatorProtectedNativeSnapshotWriter(t *testing.T) {
 	testOwnedNativeCommand(t, "snapshot")
 }
 
+func TestAWSEmulatorProtectedNativeSnapshotSharedPosition(t *testing.T) {
+	testOwnedNativeCommand(t, "position")
+}
+
 func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
-	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot"
+	position := mode == "position"
+	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position
 	due := mode == "due" || snapshot
 	if runtime.GOOS == "windows" {
 		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
@@ -191,6 +197,9 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		if snapshot {
 			settings["world_role"] = "owned-snapshot-writer-v1"
 			settings["snapshot_from"] = coverageStart.Format(time.RFC3339Nano)
+			if position {
+				settings["snapshot_position_sync"] = "owned-native-v1"
+			}
 		}
 		delete(settings, "stream_arn")
 		delete(settings, "shard")
@@ -324,6 +333,9 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		verifyOwnedDueNativeDelivery(t, ctx, client, authority, messages, route, oldDue, id, audienceRev)
 		if snapshot {
 			verifyFormalOwnedSnapshotBootstrap(t, ctx, client, authority, route, token, external.token, topic, id, oldDue, post, dialer, address, read)
+			if position {
+				verifyFormalOwnedSnapshotPosition(t, ctx, valkey, socket, dialer, address, token, topic, post)
+			}
 		} else {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+address+httpapi.ProtectedWorldBootstrapPath, nil)
 			if err != nil {
@@ -947,4 +959,100 @@ func verifyFormalOwnedSnapshotBootstrap(t *testing.T, ctx context.Context, clien
 	}
 	post(httpapi.ProtectedWorldBootstrapPath, bearer, "", "", http.StatusNotFound)
 	t.Log("Formal signed World bootstrap returned one authorized durable snapshot and recovered the next native WSS publication")
+}
+
+func verifyFormalOwnedSnapshotPosition(t *testing.T, ctx context.Context, fixture ownedBrokerLaunch, first *websocket.Conn,
+	dialer websocket.Dialer, address, token, topic string, post func(string, string, string, string, int) map[string]any,
+) {
+	t.Helper()
+	second, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	read := func(conn *websocket.Conn) *protocol.Reply {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+		kind, raw, err := conn.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("could not read shared-position wire reply", err)
+		}
+		decoded, err := protocol.NewJSONReplyDecoder(raw).Decode()
+		if err != nil || decoded == nil {
+			t.Fatal("invalid shared-position wire reply", err)
+		}
+		return decoded
+	}
+	do := func(conn *websocket.Conn, req *protocol.Command) *protocol.Reply {
+		t.Helper()
+		raw, err := protocol.NewJSONCommandEncoder().Encode(req)
+		if err != nil || conn.WriteMessage(websocket.TextMessage, raw) != nil {
+			t.Fatal("could not send shared-position wire command")
+		}
+		reply := read(conn)
+		if reply.Id != req.Id || reply.Error != nil {
+			t.Fatal("the owned shared-position subscription was rejected")
+		}
+		return reply
+	}
+	if do(second, &protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: token}}).Connect == nil {
+		t.Fatal("second owned WSS did not authenticate")
+	}
+	initial := do(second, &protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topic}}).Subscribe
+	if initial == nil || !initial.Positioned || !initial.Recoverable || initial.Epoch == "" || initial.Offset < 2 {
+		t.Fatal("second owned WSS did not obtain the current native stream position")
+	}
+
+	// Advance only the local broker history, without a live publication.
+	// 只推进本地中间件历史，不发送实时消息。
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(fixture.ca)) {
+		t.Fatal("could not trust the owned TLS Valkey")
+	}
+	shard, err := upstream.NewRedisShard(nil, upstream.RedisShardConfig{Address: fixture.endpoint, User: "default",
+		Password: fixture.password, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots},
+		ConnectTimeout: time.Second, IOTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shard.Close()
+	writerNode, err := upstream.New(upstream.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writerNode.Shutdown(ctx)
+	writer, err := upstream.NewRedisBroker(writerNode, upstream.RedisBrokerConfig{
+		Prefix: "protected-world-command", Shards: []*upstream.RedisShard{shard}, SkipPubSub: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close(ctx)
+	progress, err := writer.Publish(topic, []byte(`{"body":"withheld-local-gap-marker"}`), upstream.PublishOptions{
+		HistorySize: 64, HistoryTTL: 20 * time.Second,
+	})
+	if err != nil || progress.StreamPosition.Epoch != initial.Epoch || progress.StreamPosition.Offset != initial.Offset+1 {
+		t.Fatal("owned broker history did not advance the exact positioned stream", err)
+	}
+	for _, conn := range []*websocket.Conn{first, second} {
+		r := read(conn)
+		if r.Push == nil || r.Push.Channel != topic || r.Push.Unsubscribe == nil || r.Push.Pub != nil ||
+			r.Push.Unsubscribe.Code != upstream.UnsubscribeCodeInsufficient {
+			t.Fatal("a protected client did not receive native insufficient-state without the withheld frame")
+		}
+		if again := do(conn, &protocol.Command{Id: 93, Subscribe: &protocol.SubscribeRequest{Channel: topic}}).Subscribe; again == nil {
+			t.Fatal("the original WSS did not subscribe again after the exact gap")
+		}
+	}
+	const sendPath = "/v1/tenants/command-tenant/worlds/command-world/channels/command-room/messages"
+	accepted, _ := post(sendPath, token, "owned-shared-position-after-gap", `{"body":"owned native after the position gap"}`, http.StatusAccepted)["messageId"].(string)
+	for _, conn := range []*websocket.Conn{first, second} {
+		r := read(conn)
+		if accepted == "" || r.Push == nil || r.Push.Channel != topic || r.Push.Pub == nil ||
+			!bytes.Contains(r.Push.Pub.Data, []byte(accepted)) ||
+			!bytes.Contains(r.Push.Pub.Data, []byte("owned native after the position gap")) {
+			t.Fatal("resubscribed exact protected WSS did not receive the next authoritative frame")
+		}
+	}
+	t.Log("Formal signed World shared position withheld the local gap and recovered live delivery on both retained sockets")
 }

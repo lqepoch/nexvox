@@ -236,6 +236,9 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	if recovery != nil {
 		nodeConfig.RecoveryMaxPublicationLimit = ownedWorldReplayLimit
+		if protected.NativeWorldRecovery.SharedPositionSync {
+			configureOwnedWorldPositionSync(&nodeConfig, recovery.floors.route)
+		}
 	}
 	if protected.Audience != nil || protected.OwnedGroup != nil {
 		// The pinned transport only retains queue channel metadata with an explicit namespace callback.

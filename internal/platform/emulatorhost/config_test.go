@@ -199,7 +199,7 @@ func TestOwnedSnapshotWriterRequiresExclusiveCanonicalCoverage(t *testing.T) {
 		}
 		return readConfig(bytes.NewReader(data))
 	}
-	if got, err := read(); err != nil || got.WorldRole != servingSnapshotWriter || got.SnapshotFrom != fields["snapshot_from"] {
+	if got, err := read(); err != nil || got.WorldRole != servingSnapshotWriter || got.SnapshotFrom != fields["snapshot_from"] || got.SnapshotPositionSync != "" {
 		t.Fatal("exact snapshot role without a stream was rejected", err)
 	}
 	for _, tc := range []struct {
@@ -229,5 +229,36 @@ func TestOwnedSnapshotWriterRequiresExclusiveCanonicalCoverage(t *testing.T) {
 		} else {
 			delete(fields, tc.key)
 		}
+	}
+}
+
+func TestOwnedSnapshotPositionIsAnExplicitPrivateOptIn(t *testing.T) {
+	fields := map[string]any{"world_role": servingSnapshotWriter, "snapshot_from": "2026-12-13T13:00:00Z",
+		"snapshot_position_sync": ownedSharedPosition}
+	for _, key := range strings.Fields("emulator_directory listen tenant world channel authority_table directory_table messages_table pool client_id scope certificate_pem private_key_pem broker_endpoint broker_ca_pem broker_namespace broker_username broker_password") {
+		fields[key] = "owned"
+	}
+	read := func() (config, error) {
+		t.Helper()
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readConfig(bytes.NewReader(data))
+	}
+	if cfg, err := read(); err != nil || cfg.SnapshotPositionSync != ownedSharedPosition {
+		t.Fatal("the explicit owned snapshot opt-in was rejected", err)
+	}
+	for _, invalid := range []any{true, nil, "", "on", "managed"} {
+		fields["snapshot_position_sync"] = invalid
+		if cfg, err := read(); !errors.Is(err, errConfig) || cfg != (config{}) {
+			t.Fatal("an ambiguous shared position opt-in was accepted")
+		}
+	}
+	fields["snapshot_position_sync"] = ownedSharedPosition
+	fields["world_role"] = servingDueWriter
+	delete(fields, "snapshot_from")
+	if cfg, err := read(); !errors.Is(err, errConfig) || cfg != (config{}) {
+		t.Fatal("stock due writer inherited the owned position option")
 	}
 }

@@ -111,3 +111,15 @@ complete bounded page with its native epoch/offset and opaque subscription
 ticket, not an unbounded export or a guarantee that previously disclosed
 bytes can be revoked. Stock due, leased, receive-only, and managed gateway
 profiles do not mount this route.
+
+The owned snapshot writer may explicitly select
+`snapshot_position_sync: "owned-native-v1"`. The existing adapter then uses
+Centrifuge's channel medium only for canonical audience topics for that
+exact typed World route; every audience revision has a separate medium.
+The shorter protocol maintenance cadence makes the position probe observable
+within the owned 30-second session. It is not a new authority check, and it
+does not change the application's lease, history grant, delivery fences,
+broker profile, managed gateway, or the default writer. An unavailable
+broker can defer a probe. A confirmed position gap invalidates the
+subscription; it does not backfill data or heal the gap on the node.
+Process-wide `UseSingleFlight` remains off.
