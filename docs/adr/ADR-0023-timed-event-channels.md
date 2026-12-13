@@ -31,8 +31,11 @@ connection and typed topic. Share a bounded refresh and expiry loop instead of
 creating a refresher per channel. Do not let failed or over-budget refresh extend
 any proof. Old arcs keep their wire behavior; rejected subscriptions do not
 consume a permanent slot. Native write-side checks prevent a queued event from
-using an expired proof; this is an authorization boundary, not a promise about
-the time of arrival of a frame already written.
+using an expired proof. Each admitted proof also retains a non-extending local
+monotonic deadline and permanent stamp retirement on observed expiration, so
+a wall-clock correction cannot revive that already-issued subscription. This
+is an authorization boundary, not a promise about the time of arrival of a
+frame already written or cross-host clock synchronization.
 
 ## Separate workload and player authority
 

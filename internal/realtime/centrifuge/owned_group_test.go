@@ -215,14 +215,17 @@ func TestTimedEventGroupCutoffDoesNotFenceUnrelatedRoute(t *testing.T) {
 	if got, ok := g.resolve(eventTopic); !ok || got != event || g.matches(foreignTopic) || g.matches("v1:ev:owned-tenant:world:event-a") {
 		t.Fatal("timed event topic was not exact or isolated")
 	}
-	eventProof := ownedGroupProof{route: event, actor: actor, version: eventVersion, until: now.Add(200 * time.Millisecond), sessionUntil: now.Add(time.Second), stamp: 1}
-	controlProof := ownedGroupProof{route: control, actor: actor, version: controlVersion, until: now.Add(time.Second), sessionUntil: now.Add(time.Second), stamp: 2}
+	eventProof := ownedGroupProof{route: event, actor: actor, version: eventVersion, until: now.Add(200 * time.Millisecond), sessionUntil: now.Add(time.Second), hardUntil: cutoff, stamp: 1}
+	controlProof := ownedGroupProof{route: control, actor: actor, version: controlVersion, until: now.Add(time.Second), sessionUntil: now.Add(time.Second), hardUntil: controlVersion.EventUntil, stamp: 2}
 	ek, ck := g.proofSubject(&eventProof), g.proofSubject(&controlProof)
 	g.watched[ek], g.watched[ck] = eventProof, controlProof
 	g.checkWatched(t.Context(), now)
 	if !g.watched[ek].until.Equal(cutoff) || !g.deliver(&eventProof, cutoff.Add(-time.Nanosecond)) ||
 		g.deliver(&eventProof, cutoff) || !g.deliver(&controlProof, cutoff) {
 		t.Fatal("renewal ignored the hard cutoff or fenced the unrelated route")
+	}
+	if g.deliver(&eventProof, cutoff.Add(-time.Nanosecond)) {
+		t.Fatal("a wall-clock rollback revived the expired native subscription")
 	}
 	g.mu.Lock()
 	g.fenceLocked(ek, cutoff)

@@ -226,6 +226,7 @@ type ownedGroupProof struct {
 	version      channel.GroupMembershipVersion
 	until        time.Time
 	sessionUntil time.Time
+	hardUntil    time.Time
 	stamp        uint64
 }
 
@@ -250,6 +251,12 @@ func (g *OwnedGroup) deliver(proof *ownedGroupProof, now time.Time) bool {
 	if g == nil || proof == nil {
 		return false
 	}
+	subject := g.proofSubject(proof)
+	if subject.route.Kind() == channel.KindEvent &&
+		(!proof.version.ValidAt(subject.route.Kind(), now) || proof.hardUntil.IsZero() || !now.Before(proof.hardUntil)) {
+		g.expireEventStamp(subject, proof, now)
+		return false
+	}
 	until := proof.until
 	if g.renew {
 		until = proof.sessionUntil
@@ -259,10 +266,18 @@ func (g *OwnedGroup) deliver(proof *ownedGroupProof, now time.Time) bool {
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	subject := g.proofSubject(proof)
 	current, ok := g.watched[subject]
 	return !g.stopped && !g.fenced(subject, now) && proof.version.ValidAt(subject.route.Kind(), now) && ok && current.actor == proof.actor && current.version == proof.version &&
 		current.stamp == proof.stamp && now.Before(current.until)
+}
+
+func (g *OwnedGroup) expireEventStamp(subject ownedGroupSubject, proof *ownedGroupProof, now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	current, ok := g.watched[subject]
+	if ok && current.stamp == proof.stamp && current.actor == proof.actor && current.version == proof.version {
+		g.fenceLocked(subject, now)
+	}
 }
 
 func (g *OwnedGroup) watch(owner context.Context, proof *ownedGroupProof) bool {
@@ -275,7 +290,7 @@ func (g *OwnedGroup) watch(owner context.Context, proof *ownedGroupProof) bool {
 	subject := g.proofSubject(proof)
 	if g.stopped || g.fenced(subject, now) || !now.Before(proof.until) || !proof.version.ValidAt(subject.route.Kind(), now) ||
 		(g.eventScope.Valid() && (subject.route.Kind() != channel.KindEvent || subject.route.Scope() != g.eventScope ||
-			proof.actor.Tenant != g.eventScope.Tenant() || proof.actor.World != g.eventScope.World())) {
+			proof.hardUntil.IsZero() || !now.Before(proof.hardUntil) || proof.actor.Tenant != g.eventScope.Tenant() || proof.actor.World != g.eventScope.World())) {
 		return false
 	}
 	for account, tracked := range g.watched {
@@ -300,7 +315,14 @@ func (g *OwnedGroup) watch(owner context.Context, proof *ownedGroupProof) bool {
 			return false
 		}
 		proof.stamp = current.stamp
+		if !current.hardUntil.IsZero() && current.hardUntil.Before(proof.hardUntil) {
+			proof.hardUntil = current.hardUntil
+		}
+		current.hardUntil = proof.hardUntil
 		current.until = maxGroupTime(current.until, proof.until)
+		if !current.hardUntil.IsZero() && current.hardUntil.Before(current.until) {
+			current.until = current.hardUntil
+		}
 		current.sessionUntil = maxGroupTime(current.sessionUntil, proof.sessionUntil)
 		g.watched[subject] = current
 	} else {
@@ -376,8 +398,8 @@ func (g *OwnedGroup) checkWatched(ctx context.Context, now time.Time) {
 				if live.sessionUntil.Before(until) {
 					until = live.sessionUntil
 				}
-				if !live.version.EventUntil.IsZero() && live.version.EventUntil.Before(until) {
-					until = live.version.EventUntil
+				if !live.hardUntil.IsZero() && live.hardUntil.Before(until) {
+					until = live.hardUntil
 				}
 				live.until = maxGroupTime(live.until, until)
 				g.watched[subject] = live
@@ -437,12 +459,18 @@ func (g *OwnedGroup) admit(ctx, owner context.Context, ref identity.SessionRefer
 		return nil, upstream.ErrorPermissionDenied
 	}
 	version, err := g.observe(ctx, active.Actor, route)
-	if err != nil || !version.ValidAt(route.Kind(), time.Now()) || owner.Err() != nil || ctx.Err() != nil || !g.allows(proof, time.Now()) {
+	observed := time.Now()
+	if err != nil || !version.ValidAt(route.Kind(), observed) || owner.Err() != nil || ctx.Err() != nil || !g.allows(proof, observed) {
 		return nil, upstream.ErrorPermissionDenied
 	}
 	proof.version = version
-	if !version.EventUntil.IsZero() && version.EventUntil.Before(proof.until) {
-		proof.until = version.EventUntil
+	if !version.EventUntil.IsZero() {
+		// Convert the observed wall deadline into a local monotonic bound; another grant cannot extend this stamp.
+		// 将观测到的墙钟截止时间转换为本地单调时限；其他授权不能延长此观测编号。
+		proof.hardUntil = observed.Add(version.EventUntil.Sub(observed))
+		if proof.hardUntil.Before(proof.until) {
+			proof.until = proof.hardUntil
+		}
 	}
 	return proof, nil
 }
