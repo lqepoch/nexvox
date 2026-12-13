@@ -22,6 +22,7 @@ import (
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/protectedchat"
 	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
@@ -41,10 +42,7 @@ var ErrConfig = errors.New("invalid protected ingress configuration")
 
 // SessionStore is one authority for issuing, binding, and sealed revalidation.
 // SessionStore 是统一负责签发、关联和密封复核的权威提供方。
-type SessionStore interface {
-	identity.ProtectedSessionStore
-	identity.SealedSessionStore
-}
+type SessionStore = protectedchat.SessionStore
 
 // Config requires independently owned authority and a trusted certificate.
 // Config 要求独立管理的权威和可信证书。
@@ -156,7 +154,18 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			return nil, ErrConfig
 		}
 	}
-	sessions, err := identity.NewProtectedSessions(cfg.Accounts, cfg.Sessions, cfg.Session)
+	applicationConfig := protectedchat.Config{
+		Accounts: cfg.Accounts, Store: cfg.Sessions, Session: cfg.Session, Subscribe: cfg.Authorize,
+	}
+	if w := cfg.WorldSend; w != nil {
+		if w.Timeout <= 0 || w.Timeout >= cfg.Write {
+			return nil, ErrConfig
+		}
+		applicationConfig.WorldSend = &protectedchat.WorldSendConfig{
+			Authorize: w.Authorize, Append: w.Append, Settings: w.Settings,
+		}
+	}
+	application, err := protectedchat.New(applicationConfig)
 	if err != nil {
 		return nil, ErrConfig
 	}
@@ -184,17 +193,14 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 			return nil, ErrConfig
 		}
 	}
-	exchange, err := httpapi.NewProtectedExchangeHandler(ownedExchange{authority, sessions}, cfg.Exchange, cfg.Diagnostics)
+	exchange, err := httpapi.NewProtectedExchangeHandler(ownedExchange{authority, application}, cfg.Exchange, cfg.Diagnostics)
 	if err != nil {
 		return nil, ErrConfig
 	}
 	var sendIngress http.Handler
 	if cfg.WorldSend != nil {
 		w := cfg.WorldSend
-		if absentOwner(w.Authorize) || absentOwner(w.Append) || w.Timeout <= 0 || w.Timeout >= cfg.Write {
-			return nil, ErrConfig
-		}
-		sendIngress, err = worldruntime.NewProtectedIngress(sessions, w.Authorize, w.Append, w.Settings, w.Timeout, cfg.Diagnostics)
+		sendIngress, err = worldruntime.NewProtectedIngress(application, w.Timeout, cfg.Diagnostics)
 		if err != nil {
 			return nil, ErrConfig
 		}
@@ -225,7 +231,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	}
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
-			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
+			Bind: application.Bind, Authorize: application.AuthorizeSubscription, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := authorityGate.Acquire()
 				return authority, complete, accepted
@@ -418,8 +424,8 @@ func (h *Host) Wait() error { <-h.done; return h.result }
 // ownedExchange cancels only provider work, preserving HTTP response and WSS drain ownership.
 // ownedExchange 仅取消提供方工作，保留 HTTP 响应及 WSS 排空的所有权。
 type ownedExchange struct {
-	owner    context.Context
-	sessions *identity.ProtectedSessions
+	owner       context.Context
+	application *protectedchat.Application
 }
 
 func (e ownedExchange) Exchange(request context.Context, credential string, character message.ID) (identity.SessionBearer, time.Time, error) {
@@ -430,7 +436,7 @@ func (e ownedExchange) Exchange(request context.Context, credential string, char
 	defer cancel()
 	unlink := context.AfterFunc(e.owner, cancel)
 	defer unlink()
-	bearer, expiry, err := e.sessions.Exchange(op, credential, character)
+	bearer, expiry, err := e.application.Exchange(op, credential, character)
 	// Check synchronously rather than depending on the cancellation callback being scheduled.
 	// 同步检查，不依赖取消回调是否已被调度。
 	if e.owner.Err() != nil {
@@ -458,8 +464,7 @@ func validConfig(c Config) bool {
 		(w.Stream != nil && (absentOwner(w.Dispatch) || c.WorldSend == nil))) {
 		return false
 	}
-	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
-		absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
+	if absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
 		c.Exchange > 5*time.Second || c.Exchange > c.Write || c.ReadHeader > c.ReadRequest ||
 		c.DirectTLSName != "" && !validDirectTLSName(c.DirectTLSName) || c.AdvertisedHTTPSPort != 0 && c.DirectTLSName == "" {
 		return false

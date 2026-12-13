@@ -8,29 +8,23 @@ import (
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/protectedchat"
 	"github.com/lqepoch/nexvox/internal/app/send"
 )
 
-// NewProtectedIngress composes v1 REST sending with a request-bound protected session.
-// NewProtectedIngress 使用请求绑定的受保护会话组装 v1 REST 发送。
-func NewProtectedIngress(sessions *identity.ProtectedSessions, policy send.ProtectedAuthorizer, store send.ProtectedAppender, cfg send.Config, httpTimeout time.Duration, diagnostics httpapi.SendDiagnostics) (http.Handler, error) {
-	if sessions == nil {
+// NewProtectedIngress mounts the already assembled World command use case on v1 REST.
+// NewProtectedIngress 将已组装的世界频道命令用例挂载到 v1 REST。
+func NewProtectedIngress(app *protectedchat.Application, httpTimeout time.Duration, diagnostics httpapi.SendDiagnostics) (http.Handler, error) {
+	if !app.WorldSendEnabled() {
 		return nil, send.ErrInvalid
 	}
-	service, err := send.NewProtected(policy, store, cfg)
-	if err != nil {
-		return nil, err
-	}
-	return httpapi.NewBoundSendHandler(protectedBinder{sessions: sessions, service: service}, httpTimeout, diagnostics)
+	return httpapi.NewBoundSendHandler(protectedBinder{application: app}, httpTimeout, diagnostics)
 }
 
-type protectedBinder struct {
-	sessions *identity.ProtectedSessions
-	service  *send.ProtectedService
-}
+type protectedBinder struct{ application *protectedchat.Application }
 
 func (p protectedBinder) BindSend(ctx context.Context, bearer string) (httpapi.Actor, httpapi.Sender, error) {
-	ref, err := p.sessions.Bind(ctx, bearer)
+	ref, err := p.application.Bind(ctx, bearer)
 	if errors.Is(err, identity.ErrUnauthenticated) {
 		return httpapi.Actor{}, nil, httpapi.ErrUnauthenticated
 	}
@@ -42,19 +36,19 @@ func (p protectedBinder) BindSend(ctx context.Context, bearer string) (httpapi.A
 		return httpapi.Actor{}, nil, httpapi.ErrUnauthenticated
 	}
 	actor := httpapi.Actor{Tenant: active.Actor.Tenant, Subject: active.Actor.Account.String()}
-	return actor, protectedRESTSender{service: p.service, session: ref, actor: actor}, nil
+	return actor, protectedRESTSender{application: p.application, session: ref, actor: actor}, nil
 }
 
 type protectedRESTSender struct {
-	service *send.ProtectedService
-	session identity.SessionReference
-	actor   httpapi.Actor
+	application *protectedchat.Application
+	session     identity.SessionReference
+	actor       httpapi.Actor
 }
 
 func (s protectedRESTSender) SendMessage(ctx context.Context, req httpapi.SendCommand) (httpapi.SendReceipt, error) {
 	if req.Actor != s.actor {
 		return httpapi.SendReceipt{}, httpapi.ErrUnauthenticated
 	}
-	result, err := s.service.Send(ctx, s.session, send.Command{Route: req.Channel, IdempotencyKey: req.IdempotencyKey, Body: req.Body})
+	result, err := s.application.Send(ctx, s.session, send.Command{Route: req.Channel, IdempotencyKey: req.IdempotencyKey, Body: req.Body})
 	return sendRESTReceipt(result, err)
 }
