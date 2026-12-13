@@ -31,9 +31,10 @@ func protectedWorldAddresses(tenant channel.TenantID, id message.ID) (messagePK,
 // ProtectedWorldAppender 通过同一提供方客户端，在会话栅栏下写入世界频道记录。
 // 调用者必须执行实际频道发送策略；此适配器不是公开运行时。
 type ProtectedWorldAppender struct {
-	messages  *Repository
-	client    SessionAuthorityClient
-	authority string
+	messages          *Repository
+	client            SessionAuthorityClient
+	authority         string
+	requireRouteGrant bool
 }
 
 // NewProtectedWorldAppender reuses one client for both caller-approved tables.
@@ -49,6 +50,17 @@ func NewProtectedWorldAppender(messages *Repository, authorityTable string) (*Pr
 		return nil, ErrInvalid
 	}
 	return &ProtectedWorldAppender{messages: messages, client: client, authority: authorityTable}, nil
+}
+
+// NewRouteFencedProtectedWorldAppender additionally requires a current explicit World send grant.
+// NewRouteFencedProtectedWorldAppender 额外要求当前有效且明确的世界频道发送授权。
+func NewRouteFencedProtectedWorldAppender(messages *Repository, authorityTable string) (*ProtectedWorldAppender, error) {
+	w, err := NewProtectedWorldAppender(messages, authorityTable)
+	if err != nil {
+		return nil, err
+	}
+	w.requireRouteGrant = true
+	return w, nil
 }
 
 // Append requires a sealed World session, not caller-selected identity or account.
@@ -69,6 +81,21 @@ func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.Worl
 	write := &protectedWorldWrite{
 		authority: a.authority, client: a.client, digest: digest, issued: issued, deadline: deadline,
 	}
+	if a.requireRouteGrant {
+		bounded, stop := context.WithTimeout(ctx, requestBudget)
+		defer stop()
+		ctx = bounded
+		grantRow, err := a.client.GetItem(ctx, &dynamodb.GetItemInput{
+			TableName: &a.authority, Key: protectedWorldSendGrantKey(route), ConsistentRead: aws.Bool(true),
+		}, singleAttempt)
+		if err != nil || grantRow == nil || ctx.Err() != nil || !time.Now().Before(deadline) {
+			return Receipt{}, ErrUnknown
+		}
+		write.grant, err = readProtectedWorldSendGrant(grantRow.Item, route)
+		if err != nil {
+			return Receipt{}, err
+		}
+	}
 	return a.messages.append(ctx, route, account.String(), key, envelope, write)
 }
 
@@ -78,6 +105,7 @@ type protectedWorldWrite struct {
 	digest    identity.SessionDigest
 	issued    identity.IssuedSession
 	deadline  time.Time
+	grant     protectedWorldSendGrant
 }
 
 func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
@@ -105,7 +133,7 @@ func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
 	binding := facts(bindingSchema)
 	binding[":v"] = protectedInt(p.deadline.UnixNano())
 	binding[":b"] = &types.AttributeValueMemberBOOL{Value: true}
-	return []types.TransactWriteItem{
+	conditions := []types.TransactWriteItem{
 		{ConditionCheck: &types.ConditionCheck{
 			TableName: &p.authority, Key: protectedSessionKey(p.digest),
 			ConditionExpression:      aws.String("#s = :s AND #t = :t AND #a = :a AND #c = :c AND #w = :w AND #g = :g AND #r = :r AND #i = :i AND #u = :u AND #e = :e AND #ttl = :ttl"),
@@ -117,10 +145,17 @@ func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
 			ExpressionAttributeNames: bindingNames, ExpressionAttributeValues: binding,
 		}},
 	}
+	if p.grant.revision != 0 {
+		conditions = append(conditions, p.grant.condition(p.authority))
+	}
+	return conditions
 }
 
 func (p *protectedWorldWrite) token(prior string) string {
 	a := p.issued.Actor
+	if p.grant.revision != 0 {
+		prior = hash(prior, protectedWorldSendGrantSchema, strconv.FormatUint(p.grant.revision, 10))
+	}
 	return hash("protected-world-sender-snapshot-v1", prior, p.authority, hex.EncodeToString(p.digest[:]), a.Character.String(),
 		strconv.FormatUint(uint64(a.Generation), 10), strconv.FormatUint(a.Revision, 10), p.issued.Issuer.String(),
 		p.issued.Audience.String(), strconv.FormatInt(p.issued.ExpiresAt.UnixNano(), 10),
@@ -128,9 +163,13 @@ func (p *protectedWorldWrite) token(prior string) string {
 }
 
 func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route channel.WorldChannelKey, pk, intent, body string, writeErr error) (Receipt, error) {
+	grantChecks := 2
+	if p.grant.revision != 0 {
+		grantChecks++
+	}
 	var canceled *types.TransactionCanceledException
 	if errors.As(writeErr, &canceled) {
-		for _, reason := range canceled.CancellationReasons[:min(2, len(canceled.CancellationReasons))] {
+		for _, reason := range canceled.CancellationReasons[:min(grantChecks, len(canceled.CancellationReasons))] {
 			if aws.ToString(reason.Code) == "ConditionalCheckFailed" {
 				return Receipt{}, identity.ErrUnauthenticated
 			}
@@ -140,12 +179,16 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 	// 在同一序列化读取点确认回执及当前会话。
 	sessionKey := protectedSessionKey(p.digest)
 	bindingKey := protectedBindingKey(p.issued.Actor.Tenant, p.issued.Actor.Account)
-	out, err := p.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: []types.TransactGetItem{
+	reads := []types.TransactGetItem{
 		{Get: &types.Get{TableName: &p.authority, Key: sessionKey}},
 		{Get: &types.Get{TableName: &p.authority, Key: bindingKey}},
 		{Get: &types.Get{TableName: &table, Key: map[string]types.AttributeValue{"pk": str(pk), "sk": str(receiptSK)}}},
-	}}, singleAttempt)
-	if err != nil || ctx.Err() != nil || out == nil || len(out.Responses) != 3 || !time.Now().Before(p.deadline) {
+	}
+	if p.grant.revision != 0 {
+		reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &p.authority, Key: protectedWorldSendGrantKey(route)}})
+	}
+	out, err := p.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: reads}, singleAttempt)
+	if err != nil || ctx.Err() != nil || out == nil || len(out.Responses) != len(reads) || !time.Now().Before(p.deadline) {
 		return Receipt{}, ErrUnknown
 	}
 	session, se := readIssuedSession(out.Responses[0].Item, sessionKey)
@@ -159,8 +202,24 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 	if session != p.issued || binding.Actor != p.issued.Actor || !binding.Active || binding.ValidUntil.Before(p.deadline) {
 		return Receipt{}, identity.ErrUnauthenticated
 	}
-	if len(out.Responses[2].Item) == 0 {
+	if p.grant.revision != 0 {
+		current, err := readProtectedWorldSendGrant(out.Responses[3].Item, route)
+		switch {
+		case errors.Is(err, identity.ErrUnauthenticated):
+			return Receipt{}, identity.ErrUnauthenticated
+		case err != nil:
+			return Receipt{}, ErrUnknown
+		case current != p.grant:
+			return Receipt{}, identity.ErrUnauthenticated
+		}
+	}
+	prior := out.Responses[2].Item
+	if len(prior) == 0 {
 		return Receipt{}, classify(writeErr)
 	}
-	return replay(out.Responses[2].Item, route, pk, intent, body)
+	storedGrant := prior["send_grant_revision"]
+	if (p.grant.revision == 0 && storedGrant != nil) || (p.grant.revision != 0 && protectedReadUint(storedGrant) != p.grant.revision) {
+		return Receipt{}, identity.ErrUnauthenticated
+	}
+	return replay(prior, route, pk, intent, body)
 }

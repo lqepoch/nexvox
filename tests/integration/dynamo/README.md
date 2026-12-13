@@ -122,8 +122,13 @@ account binding together in one DynamoDB transaction for each new WebSocket
 subscription. An absent or disabled grant denies even a valid Cognito-backed
 session; an explicitly enabled, positive-revision grant allows its exact
 tenant/world/channel. Provisioning is operator-owned, not exposed by this
-reader. The independent send policy still checks stable authorized replay and
-denies replay after policy or session revocation. HTTP 202 only confirms
+reader. The separate protected send fixture requires an independent grant on
+the same exact route. Its positive revision participates in the acceptance
+transaction and the coherent receipt replay check. A grant changed before
+commit or before an uncertain replay is confirmed cannot disclose an old
+receipt. A reopened grant uses a new revision and does not reuse an earlier
+grant's receipt. This opt-in writer must not share a writable deployment with
+an older writer that does not enforce the route fence. HTTP 202 only confirms
 acceptance. The subscription grant is not active delivery, history, or send
 authority. A separate loopback test runs two protected runtime instances with independent
 connection registries, one official AWS Emulator table, and four native WSS
