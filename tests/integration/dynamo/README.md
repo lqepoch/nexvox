@@ -111,7 +111,11 @@ deployment readiness.
 The protected World write check uses exact issued-session and account binding
 conditions in the same transaction as the message, outbox, and receipt. Failed
 or uncertain writes cannot expose an earlier receipt without a coherent snapshot
-of current authority. A separate loopback-only TLS case uses a Cognito PKCE
+of current authority. Its protected message and pending outbox rows are
+physically separate from the ordinary v1 and v2 keyspaces; neither ordinary
+lease adapter can claim the protected intent. The protected writer cannot use
+the ordinary history writer profile. This does not activate protected
+dispatch or migrate existing fixture data. A separate loopback-only TLS case uses a Cognito PKCE
 access token to obtain an opaque session and reach the opt-in protected REST
 send route. The test supplies an explicit send policy distinct from subscription
 permission, checks stable authorized replay, and denies replay after policy or

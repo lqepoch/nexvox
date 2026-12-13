@@ -111,7 +111,8 @@ func (r *Repository) Append(ctx context.Context, route channel.WorldChannelKey, 
 func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, actor, idempotencyKey string, envelope message.Envelope, protected *protectedWorldWrite) (Receipt, error) {
 	body := envelope.Body()
 	accepted, err := envelope.AcceptedAt().MarshalText()
-	if err != nil || !route.Valid() || (r.writeFence != nil && route != r.writeFence.route) || !validID(actor) || !validID(idempotencyKey) ||
+	if err != nil || !route.Valid() || (r.writeFence != nil && (route != r.writeFence.route || protected != nil)) ||
+		!validID(actor) || !validID(idempotencyKey) ||
 		envelope.ID().String() == "" || envelope.AcceptedAt().IsZero() || len(body) > maxBodyBytes || !utf8.ValidString(body) {
 		return Receipt{}, ErrInvalid
 	}
@@ -131,10 +132,21 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	receiptPK := "TENANT#" + tenant + receiptNS + hash(actor, idempotencyKey)
 	messagePK := messagePartitionKey(route.Tenant(), envelope.ID())
 	outboxPK, outboxSchema := r.layout.address(route.Tenant(), envelope.ID())
+	messageSchema := schemaVersion
+	if protected != nil {
+		// A legacy reader must not be able to claim or hydrate a protected intent.
+		// 旧版读取器不得认领受保护意图或获取其消息正文。
+		messagePK, outboxPK = protectedWorldAddresses(route.Tenant(), envelope.ID())
+		messageSchema, outboxSchema = protectedWorldMessageSchema, protectedWorldOutboxSchema
+	}
 	acceptedAt := string(accepted)
 	token := r.layout.writeToken(r.table, receiptPK, messagePK, outboxPK, intent, acceptedAt)
+	if protected != nil {
+		token = hash(r.table, receiptPK, messagePK, outboxPK, outboxSchema, intent, acceptedAt)[:32]
+	}
 
 	msg := item(messagePK, messageSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
+	msg["schema"] = str(messageSchema)
 	msg["body"] = str(body)
 	outbox := item(outboxPK, outboxSK, tenant, world, topic, envelope.ID().String(), acceptedAt)
 	outbox["schema"], outbox["state"] = str(outboxSchema), str("pending")

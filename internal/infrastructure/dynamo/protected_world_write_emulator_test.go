@@ -42,6 +42,12 @@ func (f *worldReceiptFixture) GetItem(ctx context.Context, in *dynamodb.GetItemI
 }
 
 func TestAWSEmulatorProtectedWorldSendFencing(t *testing.T) {
+	t.Run("legacy-ordinary-layout", func(t *testing.T) { verifyProtectedWorldFencingAndIsolation(t, OutboxLayoutV1) })
+	t.Run("v2-ordinary-layout", func(t *testing.T) { verifyProtectedWorldFencingAndIsolation(t, OutboxLayoutV2) })
+}
+
+func verifyProtectedWorldFencingAndIsolation(t *testing.T, layout OutboxLayout) {
+	t.Helper()
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires the owned AWS Emulator integration runner")
 	}
@@ -99,9 +105,16 @@ func TestAWSEmulatorProtectedWorldSendFencing(t *testing.T) {
 		t.Fatal(err)
 	}
 	observed := &worldReceiptFixture{Client: client}
-	repo, err := NewRepository(observed, messagesTable)
+	repo, err := NewRepositoryWithLayout(observed, messagesTable, layout)
 	if err != nil {
 		t.Fatal(err)
+	}
+	legacyFenced, err := NewFencedLegacyRepository(observed, messagesTable, route, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unsafe, err := NewProtectedWorldAppender(legacyFenced, authorityTable); !errors.Is(err, ErrInvalid) || unsafe != nil {
+		t.Fatal("ordinary writer fencing/history ownership must not be reused for protected writes")
 	}
 	writer, err := NewProtectedWorldAppender(repo, authorityTable)
 	if err != nil {
@@ -124,6 +137,41 @@ func TestAWSEmulatorProtectedWorldSendFencing(t *testing.T) {
 	legacy := envelope("legacy-same-key", "legacy message")
 	if ordinary, err := repo.Append(ctx, route, account.String(), "protected-key", legacy); err != nil || ordinary.Envelope.ID() != legacy.ID() {
 		t.Fatal("the protected receipt must not occupy the existing legacy receipt namespace", err)
+	}
+	protectedMessagePK, protectedOutboxPK := protectedWorldAddresses(tenant, accepted.ID())
+	readRow := func(pk, sk string) map[string]types.AttributeValue {
+		t.Helper()
+		row, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &messagesTable, Key: map[string]types.AttributeValue{
+			"pk": str(pk), "sk": str(sk),
+		}, ConsistentRead: aws.Bool(true)})
+		if err != nil || row == nil {
+			t.Fatal("could not inspect the owned storage row")
+		}
+		return row.Item
+	}
+	if row := readRow(protectedMessagePK, messageSK); getString(row, "schema") != protectedWorldMessageSchema || getString(row, "body") != accepted.Body() {
+		t.Fatal("protected append did not persist the original body")
+	}
+	if row := readRow(protectedOutboxPK, outboxSK); getString(row, "schema") != protectedWorldOutboxSchema || getString(row, "state") != "pending" {
+		t.Fatal("protected append did not persist a separate unpublished intent")
+	}
+	if len(readRow(messagePartitionKey(tenant, accepted.ID()), messageSK)) != 0 {
+		t.Fatal("ordinary message hydration key can read a protected body")
+	}
+	for _, ordinary := range []OutboxLayout{OutboxLayoutV1, OutboxLayoutV2} {
+		leaseRepo, err := NewLeaseRepositoryWithLayout(client, messagesTable, time.Now, ordinary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := leaseRepo.Claim(ctx, tenant, accepted.ID(), "ordinary-worker", time.Second); !errors.Is(err, ErrNotClaimable) {
+			t.Fatal("ordinary worker did not exclude the protected intent", err)
+		}
+		if ordinary == layout {
+			lease, err := leaseRepo.Claim(ctx, tenant, legacy.ID(), "ordinary-worker", time.Second)
+			if err != nil || lease.MessageID() != legacy.ID() {
+				t.Fatal("the ordinary layout no longer claims its own valid intent", err)
+			}
+		}
 	}
 	retry := envelope("protected-retry", accepted.Body())
 	if r, err = writer.Append(ctx, proof, route, "protected-key", retry); err != nil || r.Envelope.ID() != accepted.ID() ||
@@ -153,10 +201,11 @@ func TestAWSEmulatorProtectedWorldSendFencing(t *testing.T) {
 		r.Envelope.ID().String() != "" || observed.coherentReads != 3 || observed.pointReads != 0 {
 		t.Fatal("ambiguous write recovery exposed a receipt under stale authority", err)
 	}
-	for _, sk := range []string{messageSK, outboxSK} {
+	rejectedMessagePK, rejectedOutboxPK := protectedWorldAddresses(tenant, rejected.ID())
+	for _, key := range [][2]string{{rejectedMessagePK, messageSK}, {rejectedOutboxPK, outboxSK}} {
 		out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
 			TableName: &messagesTable, Key: map[string]types.AttributeValue{
-				"pk": str(messagePartitionKey(tenant, rejected.ID())), "sk": str(sk),
+				"pk": str(key[0]), "sk": str(key[1]),
 			}, ConsistentRead: aws.Bool(true),
 		})
 		if err != nil || out == nil || len(out.Item) != 0 {
