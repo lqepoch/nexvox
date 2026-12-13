@@ -605,11 +605,12 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		}
 		stopped <- failed
 	}()
-	scheme := "http://"
-	if tlsConfig != nil {
-		scheme = "https://"
+	var announceErr error
+	if tlsConfig == nil {
+		_, announceErr = fmt.Fprintln(output, "http://"+address)
+	} else {
+		_, announceErr = fmt.Fprintln(output, "https://"+address)
 	}
-	_, announceErr := fmt.Fprintln(output, scheme+address)
 	if announceErr != nil {
 		outputFailed()
 	} else if ctx.Err() == nil && phase.State() == lifecycle.Ready {
