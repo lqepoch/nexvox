@@ -65,6 +65,7 @@ type Config struct {
 	AdvertisedHTTPSPort uint16
 	Diagnostics         httpapi.SendDiagnostics
 	WorldSend           *WorldSendConfig
+	WorldAudience       *WorldAudienceConfig
 	// LocalRevocations must be backed by the same authority as Sessions. It is local only.
 	// LocalRevocations 须以与 Sessions 相同的权威来源为后端，仅在本进程生效。
 	LocalRevocations *sessionrevocation.Owner
@@ -86,6 +87,14 @@ type WorldSendConfig struct {
 	Append    send.ProtectedAppender
 	Settings  send.Config
 	Timeout   time.Duration
+}
+
+// WorldAudienceConfig opts the local protected host into one revisioned subscribed route.
+// WorldAudienceConfig 显式让本地受保护宿主使用一个版本化订阅路由。
+type WorldAudienceConfig struct {
+	Route  channel.WorldChannelKey
+	Read   worldruntime.AudienceReader
+	Timing worldruntime.AudienceConfig
 }
 
 // Host owns one local protected ingress listener; it never offers fanout or recovery.
@@ -129,11 +138,27 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		return nil, ErrConfig
 	}
 	authority, cancelAuthority := context.WithCancel(ctx)
+	var audience *worldruntime.AudienceOwner
 	defer func() {
 		if !handedOff {
 			cancelAuthority()
+			if audience != nil {
+				wait, stop := context.WithTimeout(context.WithoutCancel(ctx), cfg.Drain)
+				defer stop()
+				select {
+				case <-audience.Done():
+				case <-wait.Done():
+				}
+			}
 		}
 	}()
+	if cfg.WorldAudience != nil {
+		w := cfg.WorldAudience
+		audience, err = worldruntime.StartAudience(authority, w.Route, w.Read, w.Timing)
+		if err != nil {
+			return nil, ErrConfig
+		}
+	}
 	exchange, err := httpapi.NewProtectedExchangeHandler(ownedExchange{authority, sessions}, cfg.Exchange, cfg.Diagnostics)
 	if err != nil {
 		return nil, ErrConfig
@@ -152,7 +177,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	var phase lifecycle.Lifecycle
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
-			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRevocations.Registry(),
+			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRevocations.Registry(), Audience: audience,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := phase.Admit()
 				return authority, complete, accepted
@@ -270,6 +295,13 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 				h.result = errors.Join(h.result, stop.Err())
 			}
 		}
+		if audience != nil {
+			select {
+			case <-audience.Done():
+			case <-stop.Done():
+				h.result = errors.Join(h.result, stop.Err())
+			}
+		}
 		select {
 		case <-drained:
 		case <-stop.Done():
@@ -285,10 +317,10 @@ func (h *Host) Addr() netip.AddrPort { return h.addr }
 
 // Wait waits for the existing owner to cancel or Serve to finish, plus bounded cleanup.
 // Success confirms admitted HTTPS and synchronous WSS authority operations
-// drained, the optional idle recheck exited, and the realtime node shut down.
+// drained, optional local authority readers exited, and the realtime node shut down.
 // An error is not proof of drain; work owned by providers remains outside this contract.
 // Wait 等待现有所有者取消或 Serve 结束，以及有界清理。
-// 成功确认已准入的 HTTPS 及同步 WSS 权威操作排空、可选空闲复核退出、实时节点关闭。
+// 成功确认已准入的 HTTPS 及同步 WSS 权威操作排空、可选本地权威读取器退出、实时节点关闭。
 // 错误不能证明排空，也不涵盖提供方自有的异步任务。
 func (h *Host) Wait() error { <-h.done; return h.result }
 
@@ -327,6 +359,10 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 
 func validConfig(c Config) bool {
 	if c.IdleRecheck != nil && (c.LocalRevocations == nil || !c.IdleRecheck.valid(c.Drain)) {
+		return false
+	}
+	if w := c.WorldAudience; w != nil && (!w.Route.Valid() || w.Route.Tenant() != c.Session.Tenant || w.Read == nil ||
+		c.LocalRevocations == nil || c.LocalRevocations.Registry().FreshnessLease() == 0 || c.IdleRecheck == nil) {
 		return false
 	}
 	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
