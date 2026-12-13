@@ -49,6 +49,10 @@ func NewPrivateSend(authority *SessionAuthority, messages string, tenant channel
 // Send freshly checks the caller's sealed reference and an independently resolved recipient.
 // Send 对调用者的密封会话引用及独立解析的接收者执行实时核验。
 func (s *PrivateSend) Send(ctx context.Context, reference identity.SessionReference, peerRef privatepolicy.PeerReference, req privatemessage.Request) (privatemessage.Receipt, error) {
+	return s.send(ctx, reference, peerRef, req, privatePairEpoch{})
+}
+
+func (s *PrivateSend) send(ctx context.Context, reference identity.SessionReference, peerRef privatepolicy.PeerReference, req privatemessage.Request, expected privatePairEpoch) (privatemessage.Receipt, error) {
 	if s == nil || s.authority == nil || ctx == nil {
 		return privatemessage.Receipt{}, privatemessage.ErrInvalid
 	}
@@ -84,6 +88,9 @@ func (s *PrivateSend) Send(ctx context.Context, reference identity.SessionRefere
 	anchor, err := readPrivateSenderAnchor(digest, issued.Actor, discovery.Responses[1].Item)
 	if err != nil {
 		return privatemessage.Receipt{}, err
+	}
+	if expected != (privatePairEpoch{}) && expected != privatePairEpochFor(scope.Pair, scope.Actor, anchor.incarnation, discovered.incarnation) {
+		return privatemessage.Receipt{}, privatemessage.ErrDenied
 	}
 	id, err := message.ParseID("pm-" + rand.Text())
 	if err != nil {

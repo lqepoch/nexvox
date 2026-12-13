@@ -87,7 +87,7 @@ func (h *PrivateHistory) ReadLatest(ctx context.Context, reference identity.Sess
 }
 
 func (h *PrivateHistory) read(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64) (PrivateHistoryResult, error) {
-	rows, err := h.readWindow(ctx, reference, pair, viewer, peerRef, ordinal, 1)
+	rows, err := h.readWindow(ctx, reference, pair, viewer, peerRef, ordinal, 1, privatePairEpoch{})
 	if err != nil {
 		return PrivateHistoryResult{}, err
 	}
@@ -99,10 +99,10 @@ func (h *PrivateHistory) read(ctx context.Context, reference identity.SessionRef
 // ReadRecent 按提交顺序倒序返回最近连续且获准的私信。
 // 授权、可见性世代或完整性检查失败时，不返回部分结果或元数据。
 func (h *PrivateHistory) ReadRecent(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, limit int) ([]PrivateHistoryResult, error) {
-	return h.readWindow(ctx, reference, pair, viewer, peerRef, 0, limit)
+	return h.readWindow(ctx, reference, pair, viewer, peerRef, 0, limit, privatePairEpoch{})
 }
 
-func (h *PrivateHistory) readWindow(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64, limit int) ([]PrivateHistoryResult, error) {
+func (h *PrivateHistory) readWindow(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64, limit int, expected privatePairEpoch) ([]PrivateHistoryResult, error) {
 	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant || peerRef.String() == "" || limit < 1 || limit > privatemessage.MaxRecent {
 		return nil, privatemessage.ErrDenied
 	}
@@ -132,7 +132,7 @@ func (h *PrivateHistory) readWindow(ctx context.Context, reference identity.Sess
 		return nil, privatemessage.ErrDenied
 	}
 	first, _, ok := h.readFacts(ctx, req, anchor, ordinal, nil)
-	if !ok {
+	if !ok || expected != (privatePairEpoch{}) && expected != first.epoch {
 		return nil, privatemessage.ErrDenied
 	}
 	if ordinal == 0 {

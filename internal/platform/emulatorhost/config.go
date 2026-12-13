@@ -4,6 +4,7 @@ package emulatorhost
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 )
@@ -23,6 +24,7 @@ type config struct {
 	Certificate, PrivateKey                       string
 	BrokerEndpoint, BrokerCA, BrokerNamespace     string
 	BrokerUsername, BrokerPassword                string
+	Private                                       *privateConfig
 }
 
 func readConfig(input io.Reader) (config, error) {
@@ -48,6 +50,18 @@ func readConfig(input io.Reader) (config, error) {
 	for d.More() {
 		name, err := d.Token()
 		key, isString := name.(string)
+		if err == nil && isString && key == "private_test" {
+			if c.Private != nil {
+				return empty, errConfig
+			}
+			var raw json.RawMessage
+			var private privateConfig
+			if d.Decode(&raw) != nil || jsonv2.Unmarshal(raw, &private, jsonv2.RejectUnknownMembers(true)) != nil || !private.complete() {
+				return empty, errConfig
+			}
+			c.Private = &private
+			continue
+		}
 		dst := fields[key]
 		if err != nil || !isString || dst == nil {
 			return empty, errConfig

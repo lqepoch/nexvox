@@ -109,11 +109,12 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	if err != nil {
 		return errConfig
 	}
-	auth, err := identity.StartCognitoLocal(owner, identity.Config{
+	identityConfig := identity.Config{
 		Cognito: cognito.Config{Issuer: issuer, ClientID: c.ClientID, RequiredScopes: []string{c.Scope}, MaxKeyAge: 2 * time.Minute},
 		Tenant:  tenant, Resolver: directory, RefreshInterval: 30 * time.Second,
 		RefreshTimeout: 2 * time.Second, BindingTimeout: time.Second, MaxBindingAge: localSessionLifetime,
-	}, source)
+	}
+	auth, err := identity.StartCognitoLocal(owner, identityConfig, source)
 	if err != nil {
 		return errRuntime
 	}
@@ -123,6 +124,11 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		defer close()
 		_ = auth.Close(stop)
 	}()
+	privateTest, releasePrivate, err := c.privateTest(owner, client, identityConfig, source)
+	if err != nil {
+		return err
+	}
+	defer releasePrivate()
 	listener, err := (&net.ListenConfig{}).Listen(owner, "tcp4", bind.String())
 	if err != nil {
 		return errRuntime
@@ -135,6 +141,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
 		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
+		PrivateTest: privateTest,
 		WorldAudience: &protectedruntime.WorldAudienceConfig{
 			Route: route, Read: subs.Observe, Broker: broker, Dispatch: writer,
 			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond},

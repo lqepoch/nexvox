@@ -330,6 +330,23 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	aliceRef, _ := privatepolicy.ParsePeerReference("alice-history-reference")
+	aliceMember := PrivateRouteMember{Participant: alice, Reference: aliceRef, Incarnation: actorIncarnation}
+	bobMember := PrivateRouteMember{Participant: bob, Reference: peerRef, Incarnation: peerIncarnation}
+	fixed, err := NewFixedPrivateRoute(sender, history, aliceMember, bobMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired, _ := message.ParseID("retired-bob-profile")
+	retiredMember := bobMember
+	retiredMember.Incarnation = retired
+	stale, err := NewFixedPrivateRoute(sender, history, aliceMember, retiredMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := stale.Send(ctx, reference, peerRef, request.RetryKey, request.Body); !errors.Is(err, privatemessage.ErrDenied) || r.ID.String() != "" {
+		t.Fatal("the fixed route did not require the configured lifecycle pins", err)
+	}
+	count(0)
 	cert, roots := ownedProtectedTLS(t)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -348,19 +365,12 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: time.Second,
 		PrivateTest: &protectedruntime.PrivateTestConfig{Sessions: v2Sessions, Timeout: 3 * time.Second, Operations: httpapi.PrivateTestOperations{
 			Send: func(call context.Context, ref identity.SessionReference, input httpapi.PrivateTestRequest, retry message.ID, body string) (message.ID, error) {
-				active, ok := ref.Initial()
-				if !ok || active.Actor.Tenant != tenant || active.Actor.Account.String() != alice.Account() || input.Peer != peerRef {
-					return message.ID{}, privatemessage.ErrDenied
-				}
-				receipt, err := sender.Send(call, ref, peerRef, privatemessage.Request{Scope: scope, RetryKey: retry, Body: body})
+				receipt, err := fixed.Send(call, ref, input.Peer, retry, body)
 				return receipt.ID, err
 			},
 			Read: func(call context.Context, ref identity.SessionReference, input httpapi.PrivateTestRequest, limit int) ([]httpapi.PrivateTestMessage, error) {
-				active, ok := ref.Initial()
-				if !ok || active.Actor.Tenant != tenant || active.Actor.Account.String() != bob.Account() || input.Peer != aliceRef {
-					return nil, privatemessage.ErrDenied
-				}
-				items, err := history.ReadRecent(call, ref, pair, bob, aliceRef, limit)
+				items, err := fixed.ReadRecent(call, ref, input.Peer, limit)
+
 				if err != nil {
 					return nil, err
 				}
@@ -491,6 +501,9 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	post(httpapi.PrivateTestRecentPath, wireBob, recentBody, http.StatusNotFound, nil)
 	post(httpapi.PrivateTestRecentPath, wireAlice, recentBody, http.StatusNotFound, nil)
 	grantHistory(ctx, 1, true)
+	if got, err := stale.ReadRecent(ctx, bobRef, aliceRef, 1); !errors.Is(err, privatemessage.ErrDenied) || got != nil {
+		t.Fatal("the fixed route released history for a retired configured lifecycle", err)
+	}
 	var received struct {
 		Messages []struct {
 			ID   string `json:"messageId"`

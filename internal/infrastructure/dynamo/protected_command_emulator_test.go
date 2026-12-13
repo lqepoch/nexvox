@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/centrifugal/protocol"
@@ -26,9 +27,11 @@ import (
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/privatepolicy"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/service/privatemessage"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
@@ -92,7 +95,11 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool := subject.Issuer[strings.LastIndex(subject.Issuer, "/")+1:]
-	cfg, err := json.Marshal(map[string]string{
+	privateAuthority, privateMessages := localfixture.PrivateTestTable(t, ctx, client), localfixture.PrivateTestTable(t, ctx, client)
+	pairConfig, addReceiver := seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external)
+	cfg, err := json.Marshal(map[string]any{
+		"private_test": pairConfig,
+
 		"emulator_directory": os.Getenv(localfixture.AWSEmulatorDirEnv), "listen": "127.0.0.1:0",
 		"tenant": tenant.String(), "world": world.String(), "channel": room.String(),
 		"authority_table": authority, "directory_table": directory, "messages_table": messages,
@@ -208,6 +215,26 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 		!bytes.Contains(frame.Push.Pub.Data, []byte(id)) || !bytes.Contains(frame.Push.Pub.Data, []byte("native command exact body")) {
 		t.Fatal("formal command did not deliver the accepted receipt")
 	}
+	privateToken, _ := post(httpapi.PrivateTestExchangePath, external.token, "", `{"characterId":"command-character"}`, http.StatusCreated)["sessionToken"].(string)
+	const privatePayload = `{"peer":"receiver-ref","retryKey":"private-command-send","body":"exact offline command body"}`
+	post(httpapi.PrivateTestSendPath, token, "", privatePayload, http.StatusUnauthorized)
+	receiptID, _ := post(httpapi.PrivateTestSendPath, privateToken, "", privatePayload, http.StatusOK)["messageId"].(string)
+	if receiptID == "" {
+		t.Fatal("formal command did not durably accept the private send")
+	}
+	if got := post(httpapi.PrivateTestSendPath, privateToken, "", privatePayload, http.StatusOK)["messageId"]; got != receiptID {
+		t.Fatal("the formal command did not preserve its private receipt on exact replay")
+	}
+	receiver := addReceiver()
+	receiverToken, _ := post(httpapi.PrivateTestExchangePath, receiver.token, "", `{"characterId":"receiver-character"}`, http.StatusCreated)["sessionToken"].(string)
+	items, ok := post(httpapi.PrivateTestRecentPath, receiverToken, "", `{"peer":"sender-ref","limit":1}`, http.StatusOK)["messages"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatal("formal command did not return the exact private history window")
+	}
+	item, ok := items[0].(map[string]any)
+	if !ok || item["messageId"] != receiptID || item["body"] != "exact offline command body" {
+		t.Fatal("fresh recipient did not read the exact message through the formal command")
+	}
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
@@ -220,4 +247,90 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 		t.Fatal("formal command did not terminate cleanly", err)
 	}
 	t.Log("Built formal executable served and drained the owned Cognito, DynamoDB Streams, TLS Valkey and WebSocket profile")
+}
+
+func seedCommandPrivate(t *testing.T, ctx context.Context, client *dynamodb.Client, authority, messages string, actor identity.ProtectedActor, issuer *emulatorAccessToken) (map[string]any, func() *emulatorAccessToken) {
+	t.Helper()
+	tenant := actor.Tenant
+	sender, _ := channel.NewPrivateParticipant(tenant, actor.Account.String())
+	receiver, _ := channel.NewPrivateParticipant(tenant, "command-receiver")
+	senderRef, _ := privatepolicy.ParsePeerReference("sender-ref")
+	receiverRef, _ := privatepolicy.ParsePeerReference("receiver-ref")
+	senderInc, _ := message.ParseID("command-sender-incarnation")
+	receiverInc, _ := message.ParseID("command-receiver-incarnation")
+	writer, _ := message.ParseID("command-private-writer")
+	put := func(row map[string]types.AttributeValue) {
+		t.Helper()
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authority, Item: row}); err != nil {
+			t.Fatal("private fixture authority could not be provisioned", err)
+		}
+	}
+	active := &types.AttributeValueMemberBOOL{Value: true}
+	seedMember := func(account channel.PrivateParticipant, ref privatepolicy.PeerReference, inc message.ID) {
+		row := privatePeerAccountKey(account)
+		row["schema"], row["tenant"], row["account"], row["incarnation"] = str(privatePeerAccountSchema), str(tenant.String()), str(account.Account()), str(inc.String())
+		row["active"], row["revision"] = active, protectedUint(1)
+		put(row)
+		row = privatePeerAliasKey(tenant, ref)
+		row["schema"], row["tenant"], row["account"], row["incarnation"] = str(privatePeerAliasSchema), str(tenant.String()), str(account.Account()), str(inc.String())
+		row["reference"], row["active"], row["revision"] = str(ref.String()), active, protectedUint(1)
+		put(row)
+	}
+	seedMember(sender, senderRef, senderInc)
+	seedMember(receiver, receiverRef, receiverInc)
+	bindSubject := func(who identity.ProtectedActor, inc message.ID, login *emulatorAccessToken) {
+		row := protectedActorItem(who)
+		key := protectedBindingKey(tenant, who.Account)
+		row["pk"], row["sk"], row["schema"], row["active"], row["valid_ns"] = key["pk"], key["sk"], str(bindingSchema), active, protectedInt(time.Now().Add(time.Minute).UnixNano())
+		put(row)
+		tag, err := privateCognitoTag(identity.IssuerSubject{Issuer: login.identity.Issuer, Subject: login.identity.Subject})
+		if err != nil {
+			t.Fatal(err)
+		}
+		row = privateSenderDirectoryKey(tenant, tag)
+		row["schema"], row["tenant"], row["account"], row["incarnation"] = str(privateSenderDirectorySchema), str(tenant.String()), str(who.Account.String()), str(inc.String())
+		row["directory_tag"], row["active"], row["revision"] = str(tag.String()), active, protectedUint(1)
+		put(row)
+	}
+	bindSubject(actor, senderInc, issuer)
+	pair, _ := channel.NewPrivatePair(sender, receiver)
+	row := privateSendGrantKey(privatemessage.Scope{Actor: sender, Peer: receiver, Pair: pair})
+	row["schema"], row["tenant"], row["sender"], row["recipient"] = str(privateSendGrantSchema), str(tenant.String()), str(sender.Account()), str(receiver.Account())
+	row["sender_incarnation"], row["recipient_incarnation"], row["revision"], row["allowed"] = str(senderInc.String()), str(receiverInc.String()), protectedUint(1), active
+	put(row)
+	row = privateSendWriterKey(tenant, writer)
+	row["schema"], row["tenant"], row["writer"], row["epoch"], row["enabled"] = str(privateSendWriterSchema), str(tenant.String()), str(writer.String()), protectedUint(1), active
+	put(row)
+	for _, direction := range [][2]channel.PrivateParticipant{{sender, receiver}, {receiver, sender}} {
+		row = privateBlockKey(direction[0], direction[1])
+		row["schema"], row["profile"], row["tenant"], row["owner"], row["peer"] = str(privateBlockSchema), str("explicit-block-only"), str(tenant.String()), str(direction[0].Account()), str(direction[1].Account())
+		row["revision"], row["blocked"], row["timed_mute"] = protectedUint(1), &types.AttributeValueMemberBOOL{}, &types.AttributeValueMemberBOOL{}
+		put(row)
+	}
+	row = privateHistoryGrantKey(receiver, sender)
+	row["schema"], row["tenant"], row["viewer"], row["peer"] = str(privateHistoryGrantSchema), str(tenant.String()), str(receiver.Account()), str(sender.Account())
+	row["viewer_incarnation"], row["peer_incarnation"], row["revision"], row["allowed"] = str(receiverInc.String()), str(senderInc.String()), protectedUint(1), active
+	put(row)
+	return map[string]any{
+		"mode": "fixed-pair-v1", "authority_table": authority, "messages_table": messages, "writer_id": writer.String(), "writer_epoch": "1",
+		"first":  map[string]string{"account": sender.Account(), "reference": senderRef.String(), "incarnation": senderInc.String()},
+		"second": map[string]string{"account": receiver.Account(), "reference": receiverRef.String(), "incarnation": receiverInc.String()},
+	}, func() *emulatorAccessToken {
+		t.Helper()
+		rows, err := client.Scan(ctx, &dynamodb.ScanInput{TableName: &authority, ConsistentRead: aws.Bool(true)})
+		if err != nil || rows == nil || len(rows.LastEvaluatedKey) != 0 {
+			t.Fatal("could not establish the receiver had no session before commit")
+		}
+		for _, item := range rows.Items {
+			if getString(item, "schema") == issuedSchema && getString(item, "account") == receiver.Account() {
+				t.Fatal("the receiver had a private session before the offline acceptance")
+			}
+		}
+		login := ownedEmulatorPoolUser(t, issuer.emulator, issuer.poolID, issuer.clientID, "command-offline-recipient")
+		bob := actor
+		bob.Account, _ = identity.ParseUserID(receiver.Account())
+		bob.Character, _ = message.ParseID("receiver-character")
+		bindSubject(bob, receiverInc, login)
+		return login
+	}
 }
