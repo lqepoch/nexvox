@@ -100,3 +100,21 @@ messages, with no extra terminal frame inside the bounded observation window.
 No shared resolver files or production defaults change. This is not
 replicated data, managed ElastiCache failover, cluster recovery, scalability,
 or a production downtime guarantee.
+
+### Owned TLS replica promotion before the named endpoint moves
+
+The same pinned Go launcher includes a separate diagnostic of a pre-synced
+Valkey replica. The fixture writes a synthetic key, observes that exact key
+and healthy replication on the second TLS process, stops the original
+process, and only then explicitly promotes the replica. The fixture checks
+that the replicated key is still readable before changing its isolated DNS
+answer. Both original applications remain running and the retained and a
+fresh native WebSocket receive the test markers, with a bounded terminal
+duplicate check. TLS protects the broker connection; the locally held
+WebSockets are separate from any public TLS edge.
+
+This verifies owned explicit promotion and DNS reconnection, not an
+automatic primary election, Sentinel, ElastiCache, application delivery
+during the outage, or production throughput. Do not count the replication
+seeding time as failover time or treat the replicated test key as durable
+Pub/Sub.
