@@ -57,8 +57,12 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, output 
 		return errors.New("cannot report AWS Emulator identity")
 	}
 	if valkeyPath != "" {
-		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath)
-		steps = append(steps, valkeyBaselineArgs(true))
+		// The formal host case now completes the owned TLS broker round trip as well.
+		// 正式宿主用例现在也完成自有 TLS 中间件往返。
+		steps[0][0] = "-timeout=90s"
+		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath, "NEXVOX_VALKEY_TLS_CLUSTER_SERVER="+valkeyPath)
+		steps = append(steps, valkeyBaselineArgs(true), []string{"-timeout=20s", "./internal/realtime/centrifuge/valkey",
+			"-run", "^TestOwnedProtectedValkeyProfileRequiresExclusiveTLSAndCredentials$"})
 	}
 	for _, step := range steps {
 		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)

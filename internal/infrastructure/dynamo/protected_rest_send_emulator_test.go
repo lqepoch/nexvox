@@ -15,13 +15,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	upstream "github.com/centrifugal/centrifuge"
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/app/sessionrevocation"
@@ -30,6 +33,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
 	adapter "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
@@ -182,6 +186,10 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		}
 		return worldruntime.AudienceObservation{}, readCtx.Err()
 	}
+	var broker *valkey.ProtectedLoopback
+	if bin := os.Getenv("NEXVOX_DYNAMO_VALKEY_SERVER"); bin != "" {
+		broker = ownedProtectedClaimBroker(t, ctx, bin)
+	}
 	host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
 		Accounts: durableProtectedAccountFixture{cognito.verifier, directory}, Sessions: authority,
 		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
@@ -192,7 +200,7 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
 		LocalRevocations: revocationOwner,
 		IdleRecheck:      &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 4},
-		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience,
+		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience, Broker: broker,
 			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond}},
 		WorldSend: &protectedruntime.WorldSendConfig{
 			Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
@@ -410,6 +418,18 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		string(post(path, issued.Token, key, payload, http.StatusAccepted)) != string(accepted) {
 		t.Fatal("protected REST did not return only the exact stable accepted receipt")
 	}
+	firstID, err := message.ParseID(receipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstIntent, err := appender.Pending(ctx, route, firstID)
+	if err != nil || firstIntent.Route != route || firstIntent.Envelope.ID() != firstID ||
+		firstIntent.Envelope.Body() != "first signed World message" || firstIntent.Sender != actor || firstIntent.Revision != 1 {
+		t.Fatal("the protected pending snapshot did not match the actual accepted write", err)
+	}
+	if _, err := appender.Pending(ctx, otherRoute, firstID); err == nil {
+		t.Fatal("a sibling route recovered a protected pending body")
+	}
 	allowed.Store(false)
 	denied := post(path, issued.Token, key, payload, http.StatusForbidden)
 	if strings.Contains(string(denied), receipt.ID) {
@@ -421,6 +441,9 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if guarded.intercept.Load() || strings.Contains(string(raced), receipt.ID) {
 		t.Fatal("grant change after admission did not fence receipt exposure")
 	}
+	if item, err := appender.Pending(ctx, route, firstID); err == nil || item.Envelope.ID().String() != "" {
+		t.Fatal("a revoked grant exposed an accepted pending body")
+	}
 	post(path, issued.Token, "disabled-new-key", payload, http.StatusForbidden)
 	if err := setSendGrant(ctx, 3, true); err != nil {
 		t.Fatal("could not reopen the owned route with a new revision", err)
@@ -429,12 +452,216 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if strings.Contains(string(changed), receipt.ID) {
 		t.Fatal("a new grant revision exposed the earlier revision's receipt")
 	}
+	if item, err := appender.Pending(ctx, route, firstID); err == nil || item.Envelope.ID().String() != "" {
+		t.Fatal("a reopened grant recovered a retired pending intent")
+	}
 	newAccepted := post(path, issued.Token, "new-grant-key", payload, http.StatusAccepted)
 	var newReceipt struct {
 		ID string `json:"messageId"`
 	}
 	if err := json.Unmarshal(newAccepted, &newReceipt); err != nil || newReceipt.ID == "" || newReceipt.ID == receipt.ID {
 		t.Fatal("new route grant did not create an independent accepted receipt")
+	}
+	newID, err := message.ParseID(newReceipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item, err := appender.Pending(ctx, route, newID); err != nil || item.Envelope.ID() != newID || item.Revision != 3 {
+		t.Fatal("the new authorized grant could not independently read its exact accepted intent", err)
+	}
+	type outcome struct {
+		c   *ProtectedWorldClaim
+		err error
+	}
+	claimed := make(chan outcome, 2)
+	for _, writer := range []string{"owned-first-worker", "owned-second-worker"} {
+		go func() { c, err := appender.ClaimOnce(ctx, route, newID, writer); claimed <- outcome{c, err} }()
+	}
+	var winner *ProtectedWorldClaim
+	for range 2 {
+		got := <-claimed
+		if got.err != nil {
+			if !errors.Is(got.err, ErrNotClaimable) || got.c != nil {
+				t.Fatal("unexpected competing claim outcome", got.err)
+			}
+			continue
+		}
+		if got.c == nil || winner != nil {
+			t.Fatal("the same protected intent was claimed twice")
+		}
+		winner = got.c
+	}
+	if winner == nil {
+		t.Fatal("no contender acquired the protected intent")
+	}
+	copyOfWinner := *winner
+	var producer *upstream.Node
+	if broker != nil {
+		producer, err = upstream.New(upstream.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, err := broker.Attach(producer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			stopped, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := producer.Shutdown(stopped); err != nil {
+				t.Error(err)
+			}
+			release()
+		})
+		if err := producer.Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkStatus := func(id message.ID, want string) {
+		t.Helper()
+		_, pk := protectedWorldAddresses(route.Tenant(), id)
+		read, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &messageTable, ConsistentRead: aws.Bool(true),
+			Key: map[string]types.AttributeValue{"pk": str(pk), "sk": str(outboxSK)}})
+		if err != nil || read == nil || getString(read.Item, "state") != want {
+			t.Fatal("protected claim state did not match the broker evidence", err)
+		}
+	}
+	publish := func(expected message.ID, body *[]byte) func(context.Context, ProtectedWorldIntent) error {
+		return func(call context.Context, item ProtectedWorldIntent) error {
+			if item.Route != route || item.Envelope.ID() != expected || item.Revision != 3 {
+				t.Fatal("claimed protected envelope was not exact")
+			}
+			checkStatus(expected, "publishing")
+			if producer == nil {
+				return ErrUnknown
+			}
+			witnessRoute, err := worldSubs.Observe(call, route)
+			if err != nil || !witnessRoute.Enabled || witnessRoute.Revision != 4 {
+				t.Fatal("owned producer did not confirm the independent audience revision", err)
+			}
+			*body, err = publication.Encode(item.Envelope)
+			if err != nil {
+				return err
+			}
+			_, err = producer.Publish(currentTopic, *body)
+			return err
+		}
+	}
+	expectWire := func(body []byte) {
+		t.Helper()
+		kind, frame, err := socket.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("formal protected WSS did not receive a frame", err)
+		}
+		out, err := protocol.NewJSONReplyDecoder(frame).Decode()
+		if err != nil || out == nil || out.Push == nil || out.Push.Channel != currentTopic || out.Push.Pub == nil ||
+			string(out.Push.Pub.Data) != string(body) {
+			t.Fatal("formal protected WSS did not receive the exact claimed envelope", err)
+		}
+	}
+	var knownBody []byte
+	err = appender.PublishClaim(ctx, winner, publish(newID, &knownBody))
+	if producer != nil {
+		if err != nil {
+			t.Fatal("owned protected producer did not confirm the exact attempt", err)
+		}
+		checkStatus(newID, "broker-confirmed")
+		expectWire(knownBody)
+		t.Log("The owned TLS broker confirmation and formal WSS receipt were verified independently")
+	} else if !errors.Is(err, ErrUnknown) {
+		t.Fatal("an unavailable broker was incorrectly confirmed", err)
+	} else {
+		checkStatus(newID, "publishing")
+	}
+	if err := appender.PublishClaim(ctx, &copyOfWinner, func(context.Context, ProtectedWorldIntent) error {
+		t.Fatal("a copied protected handoff entered the broker twice")
+		return ErrUnknown
+	}); !errors.Is(err, ErrNotClaimable) {
+		t.Fatal("a copied protected handoff did not fail closed", err)
+	}
+	if _, err := appender.Pending(ctx, route, newID); !errors.Is(err, ErrNotClaimable) {
+		t.Fatal("protected claimed record still appeared pending", err)
+	}
+	unreported := post(path, issued.Token, "unreported-broker-key", payload, http.StatusAccepted)
+	var unreportedReceipt struct {
+		ID string `json:"messageId"`
+	}
+	if err := json.Unmarshal(unreported, &unreportedReceipt); err != nil || unreportedReceipt.ID == "" {
+		t.Fatal("could not prepare unreported test receipt")
+	}
+	unknownID, err := message.ParseID(unreportedReceipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownScope, stopUnknown := context.WithTimeout(ctx, 700*time.Millisecond)
+	defer stopUnknown()
+	unknownClaim, err := appender.ClaimOnce(unknownScope, route, unknownID, "owned-unreported")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unknownBody []byte
+	if err := appender.PublishClaim(ctx, unknownClaim, func(call context.Context, i ProtectedWorldIntent) error {
+		if err := publish(unknownID, &unknownBody)(call, i); producer != nil && err != nil {
+			t.Fatal("the owned unreported witness broker did not accept the frame", err)
+		}
+		return ErrUnknown
+	}); !errors.Is(err, ErrUnknown) {
+		t.Fatal("ambiguous broker result was treated as confirmed", err)
+	}
+	checkStatus(unknownID, "publishing")
+	if _, err := appender.ClaimOnce(ctx, route, unknownID, "owned-retry"); !errors.Is(err, ErrNotClaimable) {
+		t.Fatal("an unconfirmed broker attempt could be blindly reclaimed", err)
+	}
+	if producer != nil {
+		expectWire(unknownBody)
+	}
+	<-unknownScope.Done()
+	if _, err := appender.RecoverExpiredClaim(ctx, route, unknownID, "owned-no-replay"); !errors.Is(err, ErrNotClaimable) {
+		t.Fatal("an expired, unconfirmed publishing marker could be recovered as a reservation", err)
+	}
+	abandoned := post(path, issued.Token, "abandoned-before-broker", payload, http.StatusAccepted)
+	var abandonedReceipt struct {
+		ID string `json:"messageId"`
+	}
+	if err := json.Unmarshal(abandoned, &abandonedReceipt); err != nil || abandonedReceipt.ID == "" {
+		t.Fatal("could not prepare abandoned reservation")
+	}
+	abandonedID, err := message.ParseID(abandonedReceipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, releaseShort := context.WithTimeout(ctx, 400*time.Millisecond)
+	oldClaim, err := appender.ClaimOnce(short, route, abandonedID, "owned-abandoned")
+	if err != nil {
+		releaseShort()
+		t.Fatal(err)
+	}
+	if _, err := appender.RecoverExpiredClaim(ctx, route, abandonedID, "owned-too-early"); !errors.Is(err, ErrNotClaimable) {
+		releaseShort()
+		t.Fatal("unexpired reservation was replaced", err)
+	}
+	<-short.Done()
+	releaseShort()
+	recovered, err := appender.RecoverExpiredClaim(ctx, route, abandonedID, "owned-replacement")
+	if err != nil {
+		t.Fatal("never-started reservation could not be recovered", err)
+	}
+	if err := appender.PublishClaim(ctx, oldClaim, func(context.Context, ProtectedWorldIntent) error {
+		t.Fatal("old reservation reached the broker after recovery")
+		return ErrUnknown
+	}); !errors.Is(err, ErrNotClaimable) {
+		t.Fatal("old reservation failed to fence", err)
+	}
+	var recoveredBody []byte
+	err = appender.PublishClaim(ctx, recovered, publish(abandonedID, &recoveredBody))
+	if producer != nil {
+		if err != nil {
+			t.Fatal("recovered reservation did not dispatch", err)
+		}
+		expectWire(recoveredBody)
+		checkStatus(abandonedID, "broker-confirmed")
+	} else if !errors.Is(err, ErrUnknown) {
+		t.Fatal("recovered claim without a broker was confirmed", err)
 	}
 	reads := guarded.coherent.Load()
 	revokeRevision.Store(4)
@@ -444,10 +671,30 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if guarded.coherent.Load() != reads+1 || guarded.uncertain.Load() || strings.Contains(string(uncertain), newReceipt.ID) {
 		t.Fatal("ambiguous response reused a receipt without a coherent current route grant")
 	}
+	if err := setSendGrant(ctx, 5, true); err != nil {
+		t.Fatal("could not confirm the send grant for the isolated binding fence")
+	}
+	actorAccepted := post(path, issued.Token, "actor-fence-key", payload, http.StatusAccepted)
+	var actorReceipt struct {
+		ID string `json:"messageId"`
+	}
+	if err := json.Unmarshal(actorAccepted, &actorReceipt); err != nil || actorReceipt.ID == "" {
+		t.Fatal("could not prepare the exact committed binding probe")
+	}
+	actorID, err := message.ParseID(actorReceipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	next := actor
 	next.Generation++
 	next.Revision++
 	seedActor(next)
+	if _, err := appender.Pending(ctx, route, actorID); err != nil {
+		t.Fatal("the independent route grant unexpectedly changed in the binding probe", err)
+	}
+	if c, err := appender.ClaimOnce(ctx, route, actorID, "owned-stale-sender"); !errors.Is(err, ErrNotClaimable) || c != nil {
+		t.Fatal("a retired sender granted a protected handoff", err)
+	}
 	stale := post(path, issued.Token, key, payload, http.StatusUnauthorized)
 	if strings.Contains(string(stale), receipt.ID) {
 		t.Fatal("revoked application session disclosed the old receipt")
