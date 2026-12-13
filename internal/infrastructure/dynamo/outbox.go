@@ -191,6 +191,16 @@ func (r *Repository) append(ctx context.Context, route channel.WorldChannelKey, 
 	if protected != nil {
 		items = append(protected.conditions(), items...)
 		token = protected.token(token)
+		if protected.grant.revision != 0 {
+			marker, err := protectedWorldDueMarker(route, envelope.ID(), envelope.AcceptedAt(), protected.grant.revision)
+			if err != nil {
+				return Receipt{}, err
+			}
+			items = append(items, r.put(marker))
+			// Keep the provider token bound to the exact transaction shape across rollout.
+			// 发布切换期间，将提供方幂等令牌绑定到确切的事务形态。
+			token = hash(protectedWorldDueSchema, token, getString(marker, "pk"), getString(marker, "sk"))[:32]
+		}
 	}
 	writeOut, writeErr := r.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
 		ClientRequestToken: &token,

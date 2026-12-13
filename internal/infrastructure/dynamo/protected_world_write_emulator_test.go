@@ -289,6 +289,18 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 		return route
 	}
 	second, unresolved := makeRoute("send-room-two"), makeRoute("send-room-unconfigured")
+	markers := make(map[message.ID]map[string]types.AttributeValue)
+	markerRow := func(marker map[string]types.AttributeValue) map[string]types.AttributeValue {
+		t.Helper()
+		out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
+			TableName: &repo.table, ConsistentRead: aws.Bool(true),
+			Key: map[string]types.AttributeValue{"pk": marker["pk"], "sk": marker["sk"]},
+		})
+		if err != nil || out == nil {
+			t.Fatalf("could not read the owned protected due row: %v", err)
+		}
+		return out.Item
+	}
 	accept := func(route channel.WorldChannelKey, key string) message.ID {
 		t.Helper()
 		grant, err := NewProtectedWorldGrantOwner(authorityTable, route, WorldGrantSend, client)
@@ -309,6 +321,25 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 		}
 		if receipt, err := a.Append(ctx, fence, route, key, e); err != nil || receipt.Envelope.ID() != id {
 			t.Fatalf("could not accept owned route: %v", err)
+		}
+		marker, err := protectedWorldDueMarker(route, id, e.AcceptedAt(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := markerRow(marker)
+		if len(row) != 5 || getString(row, "schema") != protectedWorldDueSchema ||
+			getString(row, "message_id") != id.String() || protectedReadUint(row["send_grant_revision"]) != 1 {
+			t.Fatal("guarded acceptance did not commit its exact content-free marker")
+		}
+		markers[id] = marker
+		again, _ := message.ParseID(key + "-retry")
+		retry, _ := message.NewEnvelope(again, key, e.AcceptedAt())
+		if receipt, err := a.Append(ctx, fence, route, key, retry); err != nil || receipt.Envelope.ID() != id {
+			t.Fatalf("guarded idempotency did not retain the first receipt: %v", err)
+		}
+		rolledBack, err := protectedWorldDueMarker(route, again, retry.AcceptedAt(), 1)
+		if err != nil || len(markerRow(rolledBack)) != 0 {
+			t.Fatal("a rolled-back guarded attempt left a due marker")
 		}
 		return id
 	}
@@ -356,7 +387,12 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 		}
 	}
 	poll(func(at string, err error) bool { return err == nil && at != "" && got[first] == 1 && got[second] == 1 })
-	accept(unresolved, "shard-route-unconfigured")
+	for _, id := range want {
+		if len(markerRow(markers[id])) != 0 {
+			t.Fatal("confirmed protected delivery was not settled with its due marker")
+		}
+	}
+	deferred := accept(unresolved, "shard-route-unconfigured")
 	poll(func(at string, err error) bool {
 		if !errors.Is(err, ErrInvalidWorldWake) {
 			return false
@@ -368,4 +404,22 @@ func verifyOwnedLeasedWorldRoutes(t *testing.T, ctx context.Context, client *dyn
 		return true
 	})
 	t.Log("One leased owned stream guarded two World routes and held an unresolved wake before checkpoint")
+	if len(markerRow(markers[deferred])) != 5 {
+		t.Fatal("held unowned-route intent lost its due marker")
+	}
+	if err := a.DispatchExact(ctx, unresolved, deferred, "owned-unknown-test", func(context.Context, channel.WorldChannelKey, message.Envelope) error {
+		return errors.New("owned broker reply withheld")
+	}); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("ambiguous attempt was not held: %v", err)
+	}
+	if len(markerRow(markers[deferred])) != 5 {
+		t.Fatal("ambiguous publishing lost its durable due marker")
+	}
+	if err := a.RecoverExact(ctx, unresolved, deferred, "owned-repair-test", func(context.Context, channel.WorldChannelKey, message.Envelope) error {
+		t.Fatal("ambiguous publishing must never be automatically replayed")
+		return nil
+	}); !errors.Is(err, ErrNotClaimable) {
+		t.Fatalf("ambiguous publishing unexpectedly became claimable: %v", err)
+	}
+	t.Log("Protected due evidence: atomic rollback, confirmed removal and held ambiguous publish")
 }

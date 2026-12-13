@@ -145,3 +145,31 @@ not enable TTL as a correctness mechanism.
    and due lag under realistic skew/load, alarms and rollback plus bounded
    teardown. Document numerical load and lag goals before running. No
    provisioning, IAM access or production rollout follows from this ADR.
+
+## Protected World: transaction-only prerequisite (#382)
+
+The owned protected writer uses a separate V1 namespace:
+`TENANT#<tenant>#PROTECTED-DUE#1#<route digest>#<hex lane>`. The full
+typed tenant/world/channel supplies the route digest; the server-assigned
+message ID selects one of sixteen fixed lanes. The sort key uses the same
+bounded UTC nanosecond convention as the ordinary due planner. Neither job
+schedule revisions nor resume cursors are interchangeable across domains.
+
+New grant-fenced writes put the content-free marker in the original
+message/outbox/receipt transaction. The marker keeps its original acceptance
+time during reservations and while publishing is uncertain. Exact durable
+broker confirmation removes it in the same transaction; this is not
+WebSocket delivery. Unindexed historical jobs may still drain through the
+existing fenced path. An absent marker does not imply all historical work
+was indexed. Do not enable a reader, scan the table, replay unfinished
+publishes, or publish based on the marker alone. An ambiguous send remains
+held; a future bounded repair pass must distinguish it from a reservation
+that never began publishing.
+
+Rollback to the older owned writer remains wire- and Streams-compatible,
+but can leave stale rows and newly unindexed jobs. Do not enable repair
+across mixed writer versions or restore until exact reconciliation and
+coverage of the in-scope inventory are demonstrated. This prerequisite
+does not change deployed IAM. The signed AWS Emulator is the allowed
+integration environment for this protected path; it proves neither AWS
+authorization nor managed retention, load, or multi-shard behavior.
