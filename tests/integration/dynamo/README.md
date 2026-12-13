@@ -109,8 +109,9 @@ With the pinned Valkey archive, the same Go runner also verifies a protected
 World audience grant across two native broker nodes. The receiving node uses
 an independent strong DynamoDB observation; stale or expired topic revisions
 are blocked on original TLS 1.3 JSON and Protobuf sockets while ordinary
-traffic still works. The fixture explicitly refreshes the observation, so it
-does not prove automatic propagation or fleet revocation.
+traffic still works. One serial route owner refreshes independently of
+socket writes; denied grants close the route locally and a held refresh does
+not extend its previous lease. This does not prove fleet-wide revocation.
 
 This verifies a local AWS API simulation, not live AWS, production IAM, or
 deployment readiness.

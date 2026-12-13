@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 )
 
@@ -80,47 +81,37 @@ func (g *ProtectedWorldSubscription) Authorize(ctx context.Context, actor identi
 	return nil
 }
 
-// WorldAudienceObservation is one strong observation, not permission to publish.
-// WorldAudienceObservation 表示一次强一致观察，不授予发布权限。
-type WorldAudienceObservation struct {
-	Revision uint64
-	Enabled  bool
-	// Started bounds the age from before provider I/O, not from response receipt.
-	// Started 从提供方 I/O 开始前约束观察时效，而不是从收到响应开始。
-	Started time.Time
-}
-
 // Observe returns the exact public World audience grant for a route-owned refresh.
 // Observe 返回确切的公开世界频道观众授权，供路由所有者刷新。
 // Callers must not use this provider read in a per-recipient write hook.
 // 调用方不得在逐接收者的写出回调里执行此提供方读取。
-func (g *ProtectedWorldSubscription) Observe(ctx context.Context, route channel.WorldChannelKey) (WorldAudienceObservation, error) {
+func (g *ProtectedWorldSubscription) Observe(ctx context.Context, route channel.WorldChannelKey) (worldruntime.AudienceObservation, error) {
 	if g == nil || !route.Valid() || ctx == nil {
-		return WorldAudienceObservation{}, identity.ErrUnavailable
+		return worldruntime.AudienceObservation{}, identity.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestBudget)
 	defer cancel()
 	started := time.Now()
 	deadline, _ := ctx.Deadline()
 	if ctx.Err() != nil || !started.Before(deadline) {
-		return WorldAudienceObservation{}, identity.ErrUnavailable
+		return worldruntime.AudienceObservation{}, identity.ErrUnavailable
 	}
 	key := protectedWorldSubscriptionKey(route)
 	row, err := g.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &g.table, Key: key, ConsistentRead: aws.Bool(true)}, singleAttempt)
 	if err != nil || row == nil || ctx.Err() != nil || !time.Now().Before(deadline) {
-		return WorldAudienceObservation{}, identity.ErrUnavailable
+		return worldruntime.AudienceObservation{}, identity.ErrUnavailable
 	}
 	observation, err := readProtectedWorldAudience(row.Item, route, key)
 	if err != nil {
-		return WorldAudienceObservation{}, err
+		return worldruntime.AudienceObservation{}, err
 	}
 	observation.Started = started
 	return observation, nil
 }
 
-func readProtectedWorldAudience(row map[string]types.AttributeValue, route channel.WorldChannelKey, key map[string]types.AttributeValue) (WorldAudienceObservation, error) {
+func readProtectedWorldAudience(row map[string]types.AttributeValue, route channel.WorldChannelKey, key map[string]types.AttributeValue) (worldruntime.AudienceObservation, error) {
 	if len(row) == 0 {
-		return WorldAudienceObservation{}, identity.ErrUnauthenticated
+		return worldruntime.AudienceObservation{}, identity.ErrUnauthenticated
 	}
 	allow, ok := row["public_live"].(*types.AttributeValueMemberBOOL)
 	revision := protectedReadUint(row["revision"])
@@ -130,9 +121,9 @@ func readProtectedWorldAudience(row map[string]types.AttributeValue, route chann
 		protectedText(row["world"]) != route.World().String() ||
 		protectedText(row["channel"]) != route.Channel().String() ||
 		revision == 0 || !ok || allow == nil {
-		return WorldAudienceObservation{}, identity.ErrUnavailable
+		return worldruntime.AudienceObservation{}, identity.ErrUnavailable
 	}
-	return WorldAudienceObservation{Revision: revision, Enabled: allow.Value}, nil
+	return worldruntime.AudienceObservation{Revision: revision, Enabled: allow.Value}, nil
 }
 
 func protectedWorldSubscriptionKey(route channel.WorldChannelKey) map[string]types.AttributeValue {

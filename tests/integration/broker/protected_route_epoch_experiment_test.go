@@ -17,6 +17,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
@@ -55,18 +57,58 @@ func verifyOwnedWorldRevision(t *testing.T, codec brokerWire) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	topic := func(revision uint64) string { return fmt.Sprintf("protected:%s:r%d", legacy, revision) }
-	type audienceLease struct {
-		revision uint64
-		until    time.Time
-	}
-	var installed atomic.Pointer[audienceLease]
-	current := func() uint64 {
-		lease := installed.Load()
-		if lease == nil || !time.Now().Before(lease.until) {
-			return 0
+	topic := func(revision uint64) string {
+		t.Helper()
+		name, err := worldruntime.AudienceTopic(route, revision)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return lease.revision
+		return name
+	}
+	var held atomic.Bool
+	var observedRevision atomic.Uint64
+	releaseRead := make(chan struct{})
+
+	lease, err := worldruntime.StartAudience(ctx, route, func(readCtx context.Context, route channel.WorldChannelKey) (worldruntime.AudienceObservation, error) {
+		if held.Load() {
+			// Hold only the single owned read; the transport must expire independently.
+			// 只挂起这一项自有读取，传输必须能够独立让租约到期。
+			<-releaseRead
+		}
+		current, err := audience.Observe(readCtx, route)
+		if err == nil {
+			observedRevision.Store(current.Revision)
+		}
+		return current, err
+	}, worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stop()
+		close(releaseRead)
+		select {
+		case <-lease.Done():
+		case <-time.After(time.Second):
+			t.Error("owned route observer did not stop")
+		}
+	})
+	current := func() uint64 { return lease.Revision(route) }
+	observe := func(want, observed uint64) {
+		t.Helper()
+		step := time.NewTicker(10 * time.Millisecond)
+		defer step.Stop()
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for current() != want || (observed > 0 && observedRevision.Load() != observed) {
+			select {
+			case <-step.C:
+			case <-timer.C:
+				t.Fatal("receiving node did not independently observe the expected route revision")
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
 	}
 	change := func(expected uint64, enable bool) uint64 {
 		t.Helper()
@@ -74,19 +116,12 @@ func verifyOwnedWorldRevision(t *testing.T, codec brokerWire) {
 		if err != nil || v != expected+1 {
 			t.Fatal("could not confirm the owned DynamoDB grant transition", err)
 		}
-		// The receiving node uses a separate strong read, not the mutation response.
-		// 接收节点独立进行强一致读取，不使用变更响应作为授权。
-		observed, err := audience.Observe(ctx, route)
-		if err != nil || observed.Revision != v || observed.Enabled != enable || observed.Started.IsZero() {
-			installed.Store(nil)
-			t.Fatal("receiver did not observe the exact current DynamoDB grant", err)
-		}
-		if !observed.Enabled {
-			installed.Store(nil)
+		if enable {
+			observe(v, v)
 		} else {
-			installed.Store(&audienceLease{observed.Revision, observed.Started.Add(3 * time.Second)})
+			observe(0, v)
 		}
-		return observed.Revision
+		return v
 	}
 	first := change(0, true)
 	address, password := ownFixtureEndpoint(t)
@@ -144,8 +179,8 @@ func verifyOwnedWorldRevision(t *testing.T, codec brokerWire) {
 		if event.Channel == legacy {
 			return true
 		}
-		v := current()
-		if v > 0 && event.Channel == topic(v) {
+		audience, revision, err := worldruntime.ParseAudienceTopic(event.Channel)
+		if err == nil && audience == route && revision == current() {
 			return true
 		}
 		select {
@@ -232,15 +267,8 @@ func verifyOwnedWorldRevision(t *testing.T, codec brokerWire) {
 	deny(topic(first))
 	send(topic(reopened), "protected-new")
 	fresh.expect(ctx, t, topic(reopened), "protected-new")
-	deadline := time.Now().Add(30 * time.Millisecond)
-	installed.Store(&audienceLease{reopened, deadline})
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
+	held.Store(true)
+	observe(0, 0)
 	send(topic(reopened), "protected-expired")
 	deny(topic(reopened))
 	fresh.command(ctx, t, &protocol.Command{Rpc: &protocol.RPCRequest{Method: "alive"}})
