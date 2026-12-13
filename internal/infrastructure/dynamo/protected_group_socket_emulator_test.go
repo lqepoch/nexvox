@@ -23,6 +23,8 @@ import (
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
+const ownedRenewedGroupLease = 900 * time.Millisecond
+
 type ownedGroupSocket struct {
 	publish        func(string)
 	expectBefore   func(string)
@@ -84,7 +86,12 @@ func openOwnedGroupSocket(t *testing.T, ctx context.Context, authority *SessionA
 		}
 		authorize = worldAuthority.Authorize
 	}
-	group, err := realtime.NewOwnedGroup(route, provider.Observe, 5*time.Second)
+	var group *realtime.OwnedGroup
+	if audience == nil {
+		group, err = realtime.NewOwnedGroup(route, provider.Observe, 5*time.Second)
+	} else {
+		group, err = realtime.NewRenewingOwnedGroup(route, provider.Observe, ownedRenewedGroupLease)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

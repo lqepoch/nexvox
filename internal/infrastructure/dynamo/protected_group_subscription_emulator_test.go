@@ -233,6 +233,21 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 			socket.expectWorld("world-before", "World before Guild removal")
 		}
 	}
+	if worldAuthority != nil {
+		elapsed := time.NewTimer(ownedRenewedGroupLease + 200*time.Millisecond)
+		defer elapsed.Stop()
+		select {
+		case <-elapsed.C:
+		case <-ctx.Done():
+			t.Fatal("the owned renewal observation exceeded its test budget")
+		}
+		const renewed = `{"marker":"after-original-membership-lease"}`
+		sockets[0].publish(renewed)
+		for _, socket := range sockets {
+			socket.expectBefore(renewed)
+		}
+		t.Log("Original native Guild subscriptions stayed live after their initial lease under unchanged signed authority")
+	}
 	type removal struct {
 		revision uint64
 		err      error
