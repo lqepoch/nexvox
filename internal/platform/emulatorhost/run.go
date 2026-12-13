@@ -16,7 +16,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
-	upstream "github.com/centrifugal/centrifuge"
 
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/send"
@@ -61,15 +60,11 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	if !trust.AppendCertsFromPEM([]byte(c.BrokerCA)) {
 		return errConfig
 	}
-	username, password := c.BrokerUsername, c.BrokerPassword
-	broker, err := valkey.NewProtectedLoopback(valkey.Config{
+	broker, err := valkey.NewProtectedLoopbackStatic(valkey.Config{
 		Mode: valkey.Standalone, Endpoints: []string{c.BrokerEndpoint}, Namespace: c.BrokerNamespace,
 		TLS:            &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: trust},
 		ConnectTimeout: 2 * time.Second, IOTimeout: 2 * time.Second, PresenceTTL: time.Minute,
-		AuthCredentials: func(upstream.RedisAuthCredentialsContext) (upstream.RedisAuthCredentials, error) {
-			return upstream.RedisAuthCredentials{Username: username, Password: password}, nil
-		},
-	})
+	}, c.BrokerUsername, c.BrokerPassword)
 	if err != nil {
 		return errConfig
 	}

@@ -18,6 +18,18 @@ type ProtectedLoopback struct {
 	config Config
 }
 
+// NewProtectedLoopbackStatic binds operator-supplied local credentials without exporting an SDK callback to callers.
+// NewProtectedLoopbackStatic 绑定运营方提供的本地凭证，不向调用方暴露 SDK 回调。
+func NewProtectedLoopbackStatic(cfg Config, username, password string) (*ProtectedLoopback, error) {
+	if cfg.AuthCredentials != nil || username == "" || password == "" {
+		return nil, errInvalid
+	}
+	cfg.AuthCredentials = func(centrifuge.RedisAuthCredentialsContext) (centrifuge.RedisAuthCredentials, error) {
+		return centrifuge.RedisAuthCredentials{Username: username, Password: password}, nil
+	}
+	return NewProtectedLoopback(cfg)
+}
+
 // NewProtectedLoopback requires exact loopback addressing, explicit trust, and protected-only scope.
 // NewProtectedLoopback 要求确切回环地址、显式信任和独立受保护命名空间。
 func NewProtectedLoopback(cfg Config) (*ProtectedLoopback, error) {
