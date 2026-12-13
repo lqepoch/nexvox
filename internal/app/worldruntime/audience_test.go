@@ -71,7 +71,21 @@ func TestAudienceOwnerNeverReopensOldOrContradictoryRevision(t *testing.T) {
 		}
 	}
 	check(2, true, 0, 2)
+	first := owner.Continuity(route)
+	check(2, true, 0, 2)
+	if first.Revision() != 2 || !first.Current() || owner.Continuity(route) != first {
+		t.Fatal("an uninterrupted observation unexpectedly invalidated its witness")
+	}
+	check(2, true, time.Second, 0)
+	check(2, true, 0, 2)
+	reopened := owner.Continuity(route)
+	if first.Current() || first == reopened || !reopened.Current() || reopened.Revision() != 2 {
+		t.Fatal("reacquiring the same viewer revision after an outage restored an older witness")
+	}
 	check(3, false, 0, 0)
+	if reopened.Current() || owner.Continuity(other).Revision() != 0 {
+		t.Fatal("a changed or foreign audience left a usable witness")
+	}
 	check(2, true, 0, 0)
 	check(4, true, 0, 4)
 	check(4, false, 0, 0)

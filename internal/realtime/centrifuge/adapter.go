@@ -102,6 +102,7 @@ type ProtectedWorldConfig struct {
 	// AuthorizeOwnedGroupSend permits the one programmatic group publisher only after exact live authorization.
 	// AuthorizeOwnedGroupSend 仅在确切实时授权后允许单个程序内群组发布方。
 	AuthorizeOwnedGroupSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) error
+	NativeWorldRecovery     *OwnedNativeRecoveryConfig
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -136,6 +137,7 @@ type Adapter struct {
 	ownedGroupLog   DiagnosticRecorder
 	protectedBroker bool
 	audience        *worldruntime.AudienceOwner
+	recovery        *ownedNativeRecovery
 	handler         http.Handler
 	release         func()
 	draining        atomic.Bool
@@ -181,6 +183,7 @@ func New(cfg Config) (*Adapter, error) {
 		tradeHistory = *cfg.TradeHistory
 	}
 	var protected ProtectedWorldConfig
+	var recovery *ownedNativeRecovery
 	if cfg.ProtectedWorld != nil {
 		protected = *cfg.ProtectedWorld
 		if protected.Admit == nil || protected.Bind == nil || protected.Authorize == nil || cfg.Authenticate != nil ||
@@ -210,6 +213,16 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
 			return nil, errors.New("centrifuge: protected audience requires a freshness registry")
 		}
+		if option := protected.NativeWorldRecovery; option != nil {
+			if protected.LocalBroker == nil || protected.Audience == nil || protected.OwnedGroup != nil || cfg.TradeHistory != nil {
+				return nil, errWorldRecoveryFloor
+			}
+			floors, err := newOwnedWorldRecoveryFloors(protected.Audience, option.Route)
+			if err != nil {
+				return nil, err
+			}
+			recovery = &ownedNativeRecovery{floors: floors, policy: protected}
+		}
 	} else if cfg.Authenticate == nil {
 		return nil, errors.New("centrifuge: authentication callback is required")
 	}
@@ -220,6 +233,9 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	if protected.Audience != nil {
 		nodeConfig.ChannelMaxLength = worldruntime.MaxAudienceTopicBytes
+	}
+	if recovery != nil {
+		nodeConfig.RecoveryMaxPublicationLimit = ownedWorldReplayLimit
 	}
 	if protected.Audience != nil || protected.OwnedGroup != nil {
 		// The pinned transport only retains queue channel metadata with an explicit namespace callback.
@@ -253,10 +269,16 @@ func New(cfg Config) (*Adapter, error) {
 		}
 	}
 	if protected.Bind != nil {
-		node.OnCommandRead(func(_ *upstream.Client, event upstream.CommandReadEvent) error {
+		node.OnCommandRead(func(client *upstream.Client, event upstream.CommandReadEvent) error {
+			if recovery != nil {
+				return recovery.command(client, event.Command)
+			}
 			return rejectUnapprovedProtectedRecovery(event.Command)
 		})
 		node.OnTransportWrite(func(client *upstream.Client, event upstream.TransportWriteEvent) bool {
+			if recovery != nil && !recovery.write(client, event) {
+				return false
+			}
 			if protected.OwnedGroup != nil && event.Channel == "" && event.FrameType == protocol.FrameTypePushPublication {
 				return false
 			}
@@ -357,6 +379,7 @@ func New(cfg Config) (*Adapter, error) {
 			var err error
 			var owner context.Context
 			var groupProof *ownedGroupProof
+			enableRecovery := recovery != nil && recovery.supports(event.Channel)
 			if protected.Bind != nil {
 				var complete func()
 				owner, complete = protected.acquire()
@@ -369,7 +392,11 @@ func New(cfg Config) (*Adapter, error) {
 				if protected.OwnedGroup != nil && event.Channel == protected.OwnedGroup.Topic() {
 					groupProof, err = protected.OwnedGroup.admit(policyCtx, owner, connected.reference, event)
 				} else {
-					err = authorizeProtectedWorld(policyCtx, owner, protected, connected.reference, event)
+					worldEvent := event
+					if enableRecovery {
+						worldEvent.Positioned, worldEvent.Recoverable = false, false
+					}
+					err = authorizeProtectedWorld(policyCtx, owner, protected, connected.reference, worldEvent)
 				}
 			} else {
 				err = authorizeStream(policyCtx, cfg, subject, event)
@@ -411,6 +438,10 @@ func New(cfg Config) (*Adapter, error) {
 				connected.delivery.group.Store(groupProof)
 			}
 			recordAdmission(cfg.Diagnostics, true)
+			if enableRecovery {
+				reply(upstream.SubscribeReply{Options: upstream.SubscribeOptions{EnableRecovery: true, EnablePositioning: true}}, nil)
+				return
+			}
 			reply(tradeV2Reply(cfg.TradeV2Route, event.Channel), nil)
 		})
 		if tradeHistory.Authorize != nil {
@@ -463,7 +494,7 @@ func New(cfg Config) (*Adapter, error) {
 		ownedGroup:      protected.OwnedGroup,
 		ownedGroupSend:  groupSend,
 		ownedGroupLog:   cfg.Diagnostics,
-		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience,
+		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience, recovery: recovery,
 		release: release,
 		done:    make(chan struct{}),
 		handler: upstream.NewWebsocketHandler(node, upstream.WebsocketConfig{
@@ -680,7 +711,11 @@ func (a *Adapter) PublishProtectedAudienceAtRevision(ctx context.Context, route 
 		a.draining.Load() || ctx.Err() != nil {
 		return errors.New("centrifuge: protected publication unavailable")
 	}
-	_, err = a.node.Publish(topic, body)
+	var opts []upstream.PublishOption
+	if a.recovery != nil && a.recovery.floors.route == route {
+		opts = append(opts, upstream.WithHistory(ownedWorldHistorySize, ownedWorldHistoryTTL))
+	}
+	_, err = a.node.Publish(topic, body, opts...)
 	if err != nil || ctx.Err() != nil {
 		return errors.New("centrifuge: protected broker outcome unconfirmed")
 	}

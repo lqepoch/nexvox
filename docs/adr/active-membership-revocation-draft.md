@@ -37,3 +37,31 @@ NexVox pins Centrifuge v0.40.1, upstream commit 79c893e8692d5caf29e4c1e5983191e6
 - [Client.Unsubscribe](https://github.com/centrifugal/centrifuge/blob/79c893e8692d5caf29e4c1e5983191e6e5ee3530/client.go#L1685-L1717) is topic-only and has no caller context or exact subscription-incarnation match. [Client.Disconnect](https://github.com/centrifugal/centrifuge/blob/79c893e8692d5caf29e4c1e5983191e6e5ee3530/client.go#L1746-L1766) targets the connection object but starts asynchronous cleanup. [Node.Disconnect](https://github.com/centrifugal/centrifuge/blob/79c893e8692d5caf29e4c1e5983191e6e5ee3530/node.go#L1487-L1515) sends broker control before local action. If a legacy fallback is justified, irreversibly fence the entire owned connection incarnation, request exact local disconnect once within bounded admission, hold capacity until actual cleanup, and do not permit a later re-add to reopen it. This interrupts unrelated subscriptions on that connection; it is not scoped revocation, does not prevent stock enqueue before teardown, and cannot retract items previously passed to transport.
 
 Prefer authoritative REST/gRPC pull for protected content, with optional non-sensitive coalesced hints that carry no protected payload, participant, or cursor information. Missed hints degrade latency only; consumers must independently poll under current authority, and a hint is never a grant. If full protected push is necessary, require application-owned bounded delivery with exact incarnation stamps at enqueue and dequeue, and test the actual transport handoff. Client.Send alone does not eliminate the upstream queue. The local session owner remains account-scoped, not a substitute per-channel gate. Until the selected handoff is proven, defer protected push rather than proposing a test that manually closes a socket and calls that enforcement.
+
+## Owned native World recovery boundary
+
+For an explicitly composed local World route, the protected adapter may
+qualify upstream Centrifuge recovery against bounded Valkey history. This
+does not add a wire-facing token endpoint, enable recovery for groups or
+other protected routes, or change any normal executable defaults.
+
+The local adapter grants a recovery floor only after fresh authorization
+for the exact sealed issued session and a body-free observation of the
+broker's current epoch and offset. The opaque handle is stored by digest
+in a bounded process-local registry for at most fifteen seconds and never
+survives restart. It is bound to the precise topic and uninterrupted local
+audience witness, not just the database revision. Reacquiring even the same
+revision after an authority gap does not reauthorize an older handle.
+The requested offset cannot precede the server floor; a mismatched epoch,
+unavailable authority, or unverifiable continuity requires ordinary
+authorized re-synchronization, not a wider replay.
+
+The trusted pre-command hook sees the actual resume options before the
+broker handles them. The same connection may not replace its accepted
+recovery witness. Native replay results are gated again using only trusted
+queue metadata (subscription frame and exact channel), a live session
+registration and the still-current witness. No raw encoded frame is parsed
+for authorization and no server subscription is recovered during CONNECT.
+Once bytes have passed the dequeue check, this contract cannot recall them.
+Both native encodings, older offsets, alternate sessions, changed viewer
+revisions and the default disabled profile require direct socket evidence.

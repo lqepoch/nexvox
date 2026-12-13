@@ -243,6 +243,13 @@ func TestSealedSessionReferencePinsExactRowAndDeadline(t *testing.T) {
 	if got, err := ref.Revalidate(t.Context()); err != nil || got != initial || store.reads != before+1 {
 		t.Fatal("renewal extended sealed connection or skipped current authority")
 	}
+	reconnected, err := s.Bind(t.Context(), token.Reveal())
+	if err != nil || !ref.SameIssuedSession(reconnected) {
+		t.Fatal("the original receipt could not bind a fresh connection to the same exact issued session")
+	}
+	if ref.SameIssuedSession(SessionReference{}) || (SessionReference{}).SameIssuedSession(SessionReference{}) {
+		t.Fatal("an unsealed reference was treated as an issued session")
+	}
 	room, _ := channel.ParseChannelID("room")
 	route, _ := channel.NewWorldChannelKey(tenant, world, room)
 	foreignWorld, _ := channel.ParseWorldID("world-b")
@@ -265,8 +272,12 @@ func TestSealedSessionReferencePinsExactRowAndDeadline(t *testing.T) {
 	store.binding.Actor = actor
 	old := store.row
 	store.row.ExpiresAt = old.ExpiresAt.Add(time.Second)
-	if _, err := s.Validate(t.Context(), token.Reveal()); err != nil {
+	replacement, err := s.Bind(t.Context(), token.Reveal())
+	if err != nil {
 		t.Fatal("fixture replacement is not independently admissible")
+	}
+	if ref.SameIssuedSession(replacement) {
+		t.Fatal("a different issued row inherited the original sealed recovery scope")
 	}
 	if _, err := ref.Revalidate(t.Context()); err != ErrUnauthenticated {
 		t.Fatal("sealed connection accepted a different issued row")
@@ -278,5 +289,14 @@ func TestSealedSessionReferencePinsExactRowAndDeadline(t *testing.T) {
 	}
 	if _, err := (SessionReference{}).Revalidate(t.Context()); err != ErrUnauthenticated {
 		t.Fatal("unsealed reference unexpectedly admitted work")
+	}
+	now = now.Add(time.Second)
+	anotherBearer, _, err := s.Exchange(t.Context(), "synthetic", character)
+	if err != nil {
+		t.Fatal(err)
+	}
+	another, err := s.Bind(t.Context(), anotherBearer.Reveal())
+	if err != nil || reconnected.SameIssuedSession(another) {
+		t.Fatal("a distinct bearer for the same actor inherited the previous recovery scope")
 	}
 }

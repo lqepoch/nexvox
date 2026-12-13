@@ -270,6 +270,18 @@ func (s *ProtectedSessions) Bind(ctx context.Context, token string) (SessionRefe
 	return SessionReference{owner: s, digest: digest, issued: row, deadline: active.ExpiresAt}, nil
 }
 
+// SameIssuedSession compares sealed, process-local references without revealing either credential.
+// Admission must still independently revalidate the current connection and its original deadline.
+// SameIssuedSession 比较进程内密封会话引用，不暴露任何凭据。
+// 准入仍须独立复核当前连接及其原始时限。
+func (r SessionReference) SameIssuedSession(other SessionReference) bool {
+	return r.owner != nil && r.owner == other.owner && r.digest == other.digest && sameIssuedRow(r.issued, other.issued)
+}
+
+func sameIssuedRow(a, b IssuedSession) bool {
+	return a.Actor == b.Actor && a.Issuer == b.Issuer && a.Audience == b.Audience && a.ExpiresAt.Equal(b.ExpiresAt)
+}
+
 // Initial yields the original verified snapshot only from a sealed reference.
 // Initial 仅从密封引用返回最初已验证的快照。
 func (r SessionReference) Initial() (ActiveSession, bool) {
@@ -313,8 +325,7 @@ func (s *ProtectedSessions) validateDigest(ctx context.Context, digest SessionDi
 	if ref != nil {
 		// The same digest may not rebind to a different, independently valid issued row.
 		// 同一摘要不能重新关联到另一条独立有效的签发行。
-		if row.Actor != ref.issued.Actor || row.Issuer != ref.issued.Issuer ||
-			row.Audience != ref.issued.Audience || !row.ExpiresAt.Equal(ref.issued.ExpiresAt) {
+		if !sameIssuedRow(row, ref.issued) {
 			return ActiveSession{}, IssuedSession{}, ErrUnauthenticated
 		}
 		expires = minTime(expires, ref.deadline)
