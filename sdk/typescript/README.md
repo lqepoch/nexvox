@@ -58,3 +58,19 @@ Observe a native close or a subsequent inventory response. A temporary error
 can have an unknown result, so do not turn it into a different target or an
 automatic bulk operation. Certified engine support is separate from this
 TypeScript transport contract.
+
+### Private conversations
+
+On a runtime explicitly configured with the private inbox, exchange a Cognito **access token** via
+`exchangePrivateSession(characterId, provider)`. Store the resulting short-lived session separately
+from any World session; supply it through `privateBearerToken`. Then use
+`sendPrivateMessage(peer, retryKey, body)`, `listPrivateConversations(limit, after)`,
+`readPrivateHistory(conversationId, limit)`, and `acknowledgePrivateMessage(conversationId, messageId, ordinal)`.
+Read ordinals are decimal strings. Preserve them as strings; a JavaScript number may lose precision.
+The inbox index is eventually consistent and only covers indexed activity from `indexedSince`.
+Refresh the first page for newer activity, use continuations with the original session, and
+deduplicate by conversation ID. A visible unread flag is not an unread count or a delivery receipt.
+
+运行时须显式启用私信收件箱。用 Cognito 访问令牌交换短期私信会话，并与世界频道凭证分开保存。
+序号保留十进制字符串，避免 JavaScript 数字精度损失。收件箱索引是最终一致的；刷新第一页
+可查询新活动，游标仅限原会话使用，按会话 ID 去重。未读标记不是未读计数或投递回执。

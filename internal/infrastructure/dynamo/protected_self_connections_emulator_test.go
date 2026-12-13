@@ -300,7 +300,13 @@ func TestAWSEmulatorProtectedSelfConnectionsAcrossNativeNodes(t *testing.T) {
 
 func runFormalSelfConnectionSDK(t *testing.T, ctx context.Context, entry string, ownedCA []byte, address, bearer, target, survivor string) {
 	t.Helper()
-	node := os.Getenv("NEXVOX_SELF_CONNECTION_SDK_NODE")
+	runFormalSDK(t, ctx, entry, os.Getenv("NEXVOX_SELF_CONNECTION_SDK_NODE"), ownedCA, map[string]string{
+		"origin": "https://" + address, "bearer": bearer, "target": target, "survivor": survivor,
+	}, "The real TypeScript SDK listed the owned sockets and requested targeted closure")
+}
+
+func runFormalSDK(t *testing.T, ctx context.Context, entry, node string, ownedCA []byte, inputs map[string]string, expected string) {
+	t.Helper()
 	if !filepath.IsAbs(entry) || !filepath.IsAbs(node) {
 		t.Fatal("expected absolute owned Node and compiled SDK paths")
 	}
@@ -309,9 +315,7 @@ func runFormalSelfConnectionSDK(t *testing.T, ctx context.Context, entry string,
 	if err := os.WriteFile(trust, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ownedCA}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := json.Marshal(map[string]string{
-		"origin": "https://" + address, "bearer": bearer, "target": target, "survivor": survivor,
-	})
+	cfg, err := json.Marshal(inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +324,7 @@ func runFormalSelfConnectionSDK(t *testing.T, ctx context.Context, entry string,
 	cmd := exec.CommandContext(bounded, node, entry)
 	cmd.Dir, cmd.Env, cmd.Stdin = root, []string{"HOME=" + root, "NODE_EXTRA_CA_CERTS=" + trust}, bytes.NewReader(cfg)
 	out, err := cmd.Output()
-	if err != nil || string(out) != "The real TypeScript SDK listed the owned sockets and requested targeted closure\n" {
+	if err != nil || string(out) != expected+"\n" {
 		t.Fatal("real TypeScript SDK did not complete the owned formal API flow")
 	}
 	t.Log(string(bytes.TrimSpace(out)))

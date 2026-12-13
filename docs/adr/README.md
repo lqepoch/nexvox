@@ -21,3 +21,4 @@
 - [Shared production application composition](ADR-0019-shared-production-composition.md)
 - [Accepted target, not enabled: durable private-send acceptance and expiry](ADR-0020-private-acceptance-linearization.md)
 - [Proposed: self-service chat connection management](ADR-0021-self-chat-connections.md)
+- [Proposed: private conversation inbox with current viewer authority](ADR-0022-private-conversation-inbox.md)

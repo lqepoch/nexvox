@@ -46,8 +46,12 @@ func privateForwardKey(pair channel.PrivatePair) map[string]types.AttributeValue
 }
 
 func privateReverseKey(pair channel.PrivatePair, id message.ID) map[string]types.AttributeValue {
+	return privateLocatorKey(pair.Tenant(), id)
+}
+
+func privateLocatorKey(tenant channel.TenantID, id message.ID) map[string]types.AttributeValue {
 	return map[string]types.AttributeValue{
-		"pk": str("private-locator#" + hash(pair.Tenant().String(), id.String())), "sk": str("v2"),
+		"pk": str("private-locator#" + hash(tenant.String(), id.String())), "sk": str("v2"),
 	}
 }
 

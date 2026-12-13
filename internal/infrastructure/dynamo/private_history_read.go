@@ -50,6 +50,7 @@ type privateHistoryReadRequest struct {
 	pair          channel.PrivatePair
 	viewer, other channel.PrivateParticipant
 	peerRef       privatepolicy.PeerReference
+	locator       message.ID
 	digest        identity.SessionDigest
 	issued        identity.IssuedSession
 	deadline      time.Time
@@ -106,6 +107,7 @@ type privateVerifiedHistory struct {
 	request    privateHistoryReadRequest
 	facts      privateHistoryFacts
 	mostRecent privateHistoryWitness
+	selfMarker uint64
 }
 
 func (h *PrivateHistory) readWindow(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64, limit int, expected privatePairEpoch, expectedAlias privatePeerAlias) ([]PrivateHistoryResult, error) {
@@ -114,7 +116,16 @@ func (h *PrivateHistory) readWindow(ctx context.Context, reference identity.Sess
 }
 
 func (h *PrivateHistory) readWindowProof(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64, limit int, expected privatePairEpoch, expectedAlias privatePeerAlias) ([]PrivateHistoryResult, privateVerifiedHistory, error) {
-	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant || peerRef.String() == "" || limit < 1 || limit > privatemessage.MaxRecent {
+	return h.readSelectedWindowProof(ctx, reference, pair, viewer, peerRef, message.ID{}, ordinal, limit, expected, expectedAlias)
+}
+
+func (h *PrivateHistory) readSelectedWindowProof(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair,
+	viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, locator message.ID, ordinal uint64, limit int,
+	expected privatePairEpoch, expectedAlias privatePeerAlias,
+) ([]PrivateHistoryResult, privateVerifiedHistory, error) {
+	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant ||
+		(peerRef.String() == "") == (locator.String() == "") || locator.String() != "" && expected == (privatePairEpoch{}) ||
+		limit < 1 || limit > privatemessage.MaxRecent {
 		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
 	}
 	other, ok := pair.Other(viewer)
@@ -132,17 +143,25 @@ func (h *PrivateHistory) readWindowProof(ctx context.Context, reference identity
 	if !ok || digest == (identity.SessionDigest{}) {
 		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
 	}
-	req := privateHistoryReadRequest{pair: pair, viewer: viewer, other: other, peerRef: peerRef, digest: digest, issued: issued, deadline: deadline}
+	req := privateHistoryReadRequest{pair: pair, viewer: viewer, other: other, peerRef: peerRef, locator: locator, digest: digest, issued: issued, deadline: deadline}
+	sourceFailure := privatemessage.ErrDenied
+	if locator.String() != "" {
+		sourceFailure = privatemessage.ErrUnconfirmed
+	}
 	row, err := h.authority.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &h.authority.authorityTable,
 		Key: privateSenderAnchorKey(digest), ConsistentRead: aws.Bool(true)}, singleAttempt)
 	if err != nil || row == nil {
-		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
+		return nil, privateVerifiedHistory{}, sourceFailure
 	}
 	anchor, err := readPrivateSenderAnchor(digest, issued.Actor, row.Item)
 	if err != nil {
 		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
 	}
-	first, _, ok := h.readFacts(ctx, req, anchor, ordinal, nil)
+	var unavailable bool
+	first, _, ok := h.readFacts(ctx, req, anchor, ordinal, nil, nil, &unavailable)
+	if unavailable {
+		return nil, privateVerifiedHistory{}, sourceFailure
+	}
 	if !ok || expected != (privatePairEpoch{}) && expected != first.epoch ||
 		expectedAlias != (privatePeerAlias{}) && expectedAlias != first.peer.alias {
 		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
@@ -155,7 +174,10 @@ func (h *PrivateHistory) readWindowProof(ctx context.Context, reference identity
 		keys = append(keys, privateHistoryPointer{viewer: viewer, incarnation: first.viewer.incarnation, locator: first.locator, ordinal: ordinal - uint64(i)})
 	}
 	pointerRows := h.readPointerRows(ctx, keys)
-	if len(keys) == 0 || len(pointerRows) != len(keys) || !privateHistoryLive(ctx, deadline) {
+	if len(keys) != 0 && len(pointerRows) != len(keys) {
+		return nil, privateVerifiedHistory{}, sourceFailure
+	}
+	if len(keys) == 0 || !privateHistoryLive(ctx, deadline) {
 		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
 	}
 	witnesses := make([]privateHistoryWitness, 0, len(keys))
@@ -163,6 +185,11 @@ func (h *PrivateHistory) readWindowProof(ctx context.Context, reference identity
 	for i, key := range keys {
 		witness, ok := confirmPrivateHistoryPointer(req, first, key, pointerRows[i].Item)
 		if !ok {
+			// The locator API returns a coherent prefix, not history from before a block change.
+			// 定位引用 API 返回一致的可见前缀，不返回屏蔽状态变更前的历史。
+			if locator.String() != "" && i != 0 && earlierPrivateVisibility(req, first, key, pointerRows[i].Item) {
+				break
+			}
 			return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
 		}
 		if _, duplicate := seen[witness.pointer.messageKey]; duplicate {
@@ -171,8 +198,16 @@ func (h *PrivateHistory) readWindowProof(ctx context.Context, reference identity
 		seen[witness.pointer.messageKey] = struct{}{}
 		witnesses = append(witnesses, witness)
 	}
-	again, bodies, ok := h.readFacts(ctx, req, anchor, ordinal, witnesses)
-	if !ok || len(bodies) != len(keys) || again.observedOrdinal < first.observedOrdinal || !privateHistoryLive(ctx, deadline) {
+	var marker uint64
+	var includeMarker *uint64
+	if req.locator.String() != "" {
+		includeMarker = &marker
+	}
+	again, bodies, ok := h.readFacts(ctx, req, anchor, ordinal, witnesses, includeMarker, &unavailable)
+	if unavailable {
+		return nil, privateVerifiedHistory{}, sourceFailure
+	}
+	if !ok || len(bodies) != len(witnesses) || again.observedOrdinal < first.observedOrdinal || !privateHistoryLive(ctx, deadline) {
 		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
 	}
 	// A later commit does not invalidate the already-selected, coherently verified window.
@@ -181,7 +216,7 @@ func (h *PrivateHistory) readWindowProof(ctx context.Context, reference identity
 	if again != first {
 		return nil, privateVerifiedHistory{}, privatemessage.ErrDenied
 	}
-	return bodies, privateVerifiedHistory{request: req, facts: first, mostRecent: witnesses[0]}, nil
+	return bodies, privateVerifiedHistory{request: req, facts: first, mostRecent: witnesses[0], selfMarker: marker}, nil
 }
 
 func (h *PrivateHistory) readPointerRows(ctx context.Context, keys []privateHistoryPointer) []types.ItemResponse {
@@ -222,7 +257,7 @@ func privateHistoryGrantKey(viewer, other channel.PrivateParticipant) map[string
 	}
 }
 
-func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRequest, anchor privateSenderAnchor, ordinal uint64, witnesses []privateHistoryWitness) (privateHistoryFacts, []PrivateHistoryResult, bool) {
+func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRequest, anchor privateSenderAnchor, ordinal uint64, witnesses []privateHistoryWitness, marker *uint64, unavailable *bool) (privateHistoryFacts, []PrivateHistoryResult, bool) {
 	var none privateHistoryFacts
 	var empty []PrivateHistoryResult
 	s := h.authority
@@ -231,22 +266,37 @@ func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRe
 	bindingKey := protectedBindingKey(req.issued.Actor.Tenant, req.issued.Actor.Account)
 	grantKey := privateHistoryGrantKey(req.viewer, req.other)
 	first, second := req.pair.Participants()
+	peerProof := get(s.authorityTable, privatePeerAliasKey(h.tenant, req.peerRef))
+	if req.locator.String() != "" {
+		peerProof = get(h.messages, privateLocatorKey(req.pair.Tenant(), req.locator))
+	}
 	items := []types.TransactGetItem{
 		get(s.authorityTable, rowKey), get(s.authorityTable, bindingKey), get(s.authorityTable, privateSenderAnchorKey(req.digest)),
 		get(s.authorityTable, privateSenderDirectoryKey(h.tenant, anchor.tag)), get(s.authorityTable, privatePeerAccountKey(req.viewer)),
-		get(s.authorityTable, privatePeerAliasKey(h.tenant, req.peerRef)), get(s.authorityTable, privatePeerAccountKey(req.other)), get(s.authorityTable, grantKey),
+		peerProof, get(s.authorityTable, privatePeerAccountKey(req.other)), get(s.authorityTable, grantKey),
 		get(s.authorityTable, privateBlockKey(first, second)), get(s.authorityTable, privateBlockKey(second, first)),
 		get(h.messages, privateForwardKey(req.pair)),
 	}
+	bodyBase := len(items)
 	if len(witnesses) != 0 {
-		items = append(items, get(h.messages, privateReverseKey(req.pair, witnesses[0].pointer.locator)))
+		if req.locator.String() == "" {
+			items = append(items, get(h.messages, privateReverseKey(req.pair, witnesses[0].pointer.locator)))
+			bodyBase++
+		}
 		for _, witness := range witnesses {
 			p := witness.pointer
 			items = append(items, get(h.messages, p.key()), get(h.messages, map[string]types.AttributeValue{"pk": str(p.messageKey), "sk": str("MESSAGE")}))
 		}
+		if marker != nil {
+			items = append(items, get(h.messages, privateReadMarkerKey(witnesses[0])))
+		}
 	}
 	out, err := s.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: items}, singleAttempt)
-	if err != nil || out == nil || len(out.Responses) != len(items) || !privateHistoryLive(ctx, req.deadline) {
+	if err != nil || out == nil || len(out.Responses) != len(items) {
+		*unavailable = true
+		return none, empty, false
+	}
+	if !privateHistoryLive(ctx, req.deadline) {
 		return none, empty, false
 	}
 	r := out.Responses
@@ -254,8 +304,17 @@ func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRe
 	binding, be := readProtectedBinding(r[1].Item, bindingKey)
 	current, ae := readPrivateSenderAnchor(req.digest, req.issued.Actor, r[2].Item)
 	viewer, ve := readPrivateCanonicalAccount(req.viewer, anchor.incarnation, r[4].Item)
-	alias, le := readPrivatePeerAlias(req.other, req.peerRef, r[5].Item)
-	peer, pe := readPrivatePeerAccount(alias, r[6].Item)
+	var peer privatePeerAccount
+	var le, pe error
+	if req.locator.String() == "" {
+		var alias privatePeerAlias
+		alias, le = readPrivatePeerAlias(req.other, req.peerRef, r[5].Item)
+		peer, pe = readPrivatePeerAccount(alias, r[6].Item)
+	} else {
+		incarnation, err := message.ParseID(getString(r[6].Item, "incarnation"))
+		peer.account, pe = readPrivateCanonicalAccount(req.other, incarnation, r[6].Item)
+		le = err
+	}
 	if ie != nil || be != nil || ae != nil || ve != nil || le != nil || pe != nil || issued != req.issued ||
 		!binding.Active || binding.Actor != issued.Actor || !time.Now().Before(binding.ValidUntil) ||
 		current != anchor || !anchor.currentDirectory(r[3].Item) {
@@ -276,20 +335,21 @@ func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRe
 		return none, empty, false
 	}
 	locator, err := readPrivateLocator(req.pair, epoch, r[10].Item)
-	if err != nil || locator.create || locator.ordinal < ordinal {
+	if err != nil || locator.create || locator.ordinal < ordinal ||
+		req.locator.String() != "" && (locator.id != req.locator || !confirmPrivateHistoryReverse(req.pair, epoch, req.locator, r[5].Item)) {
 		return none, empty, false
 	}
 	facts := privateHistoryFacts{anchor: anchor, viewer: viewer, peer: peer, blocks: blocks, grantRevision: revision, locator: locator.id, epoch: epoch, observedOrdinal: locator.ordinal}
 	if len(witnesses) == 0 {
 		return facts, empty, true
 	}
-	if !confirmPrivateHistoryReverse(req.pair, epoch, locator.id, r[11].Item) {
+	if req.locator.String() == "" && !confirmPrivateHistoryReverse(req.pair, epoch, locator.id, r[11].Item) {
 		return none, empty, false
 	}
 	bodies := make([]PrivateHistoryResult, 0, len(witnesses))
 	for i, witness := range witnesses {
 		p := witness.pointer
-		offset := 12 + 2*i
+		offset := bodyBase + 2*i
 		if verified, ok := confirmPrivateHistoryPointer(req, facts, p, r[offset].Item); !ok || verified != witness {
 			return none, empty, false
 		}
@@ -299,7 +359,30 @@ func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRe
 		}
 		bodies = append(bodies, body)
 	}
+	if marker != nil {
+		ordinal, ok := exactInboxMarker(witnesses[0], out.Responses[len(out.Responses)-1].Item, facts.observedOrdinal)
+		if !ok {
+			return none, empty, false
+		}
+		*marker = ordinal
+	}
 	return facts, bodies, privateHistoryLive(ctx, req.deadline)
+}
+
+func earlierPrivateVisibility(req privateHistoryReadRequest, current privateHistoryFacts, p privateHistoryPointer, row map[string]types.AttributeValue) bool {
+	older := current
+	changed := false
+	for idx, field := range [2]string{"first_block_revision", "second_block_revision"} {
+		n := protectedReadUint(row[field])
+		latest := current.blocks.directions[idx].revision
+		if n > latest || !exactInboxNumber(row[field], n) {
+			return false
+		}
+		changed = changed || n < latest
+		older.blocks.directions[idx].revision = n
+	}
+	_, exact := confirmPrivateHistoryPointer(req, older, p, row)
+	return changed && exact
 }
 
 func confirmPrivateHistoryPointer(req privateHistoryReadRequest, facts privateHistoryFacts, p privateHistoryPointer, row map[string]types.AttributeValue) (privateHistoryWitness, bool) {

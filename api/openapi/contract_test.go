@@ -74,7 +74,7 @@ func TestOperationBoundary(t *testing.T) {
 	verifyRefs(t, doc, doc)
 	paths := at(t, doc, "paths")
 	p := at(t, paths, route)
-	if len(paths) != 3 || len(p) != 3 {
+	if len(paths) != 8 || len(p) != 3 {
 		t.Fatal("unexpected path or operation")
 	}
 	if !reflect.DeepEqual(doc["security"], []any{object{"BearerAuth": []any{}}}) ||
@@ -238,5 +238,33 @@ func TestProtectedSelfConnectionOperationBoundaries(t *testing.T) {
 	if page["additionalProperties"] != false || len(at(t, page, "properties")) != 4 ||
 		at(t, page, "properties", "scope")["const"] != "observed-chat-nodes" {
 		t.Fatal("inventory exposes optional data outside the approved contract")
+	}
+}
+
+func TestPrivateInboxContractKeepsScopesAndOpaqueReferencesSeparate(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	for _, path := range []string{"/session/exchange", "/send", "/conversations", "/history", "/read"} {
+		post := at(t, doc, "paths", "/v1/chat/private"+path, "post")
+		credential := "PrivateSession"
+		if path == "/session/exchange" {
+			credential = "CognitoAccessToken"
+		}
+		if !reflect.DeepEqual(post["security"], []any{object{credential: []any{}}}) {
+			t.Fatalf("expected only %s on %s", credential, path)
+		}
+		req := at(t, post, "requestBody", "content", "application/json", "schema")
+		if req["additionalProperties"] != false {
+			t.Fatalf("unbounded private request at %s", path)
+		}
+		props := at(t, req, "properties")
+		for _, field := range []string{"account", "tenantId", "viewer", "sender", "recipient"} {
+			if props[field] != nil {
+				t.Fatalf("caller-supplied identity %s at %s", field, path)
+			}
+		}
+		at(t, post, "responses", "404")
+	}
+	if at(t, doc, "components", "schemas", "PrivateOrdinal")["type"] != "string" {
+		t.Fatal("a private ordinal must not be truncated by JSON number consumers")
 	}
 }

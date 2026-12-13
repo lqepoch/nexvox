@@ -67,6 +67,7 @@ type Config struct {
 	WorldAudience       *WorldAudienceConfig
 	WorldBootstrap      *WorldBootstrapConfig
 	PrivateTest         *PrivateTestConfig
+	PrivateInbox        *PrivateInboxConfig
 	GroupTest           *GroupTestConfig
 	// LocalRegistry must read the same authority as Sessions, without needing write capability.
 	// LocalRegistry 须读取与 Sessions 相同的权威来源，无需写入权限。
@@ -104,6 +105,14 @@ type WorldBootstrapConfig struct {
 type PrivateTestConfig struct {
 	Sessions   *identity.ProtectedSessions
 	Operations httpapi.PrivateTestOperations
+	Timeout    time.Duration
+}
+
+// PrivateInboxConfig mounts the product API with explicit anchored sessions and verified storage.
+// PrivateInboxConfig 使用显式锚点会话和经核验的存储挂载产品 API。
+type PrivateInboxConfig struct {
+	Sessions   *identity.ProtectedSessions
+	Operations httpapi.PrivateInboxOperations
 	Timeout    time.Duration
 }
 
@@ -187,6 +196,13 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 			return nil, ErrConfig
 		}
 	}
+	if p := cfg.PrivateInbox; p != nil {
+		if managed != nil || cfg.PrivateTest != nil || cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
+			!p.Sessions.PrivateAudienceIsolatedFrom(cfg.Session) || p.Timeout <= 0 || p.Timeout >= cfg.Write {
+			return nil, ErrConfig
+		}
+	}
+
 	if g := cfg.GroupTest; g != nil {
 		if cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
 			cfg.WorldAudience == nil || cfg.WorldAudience.Broker == nil || g.Observe == nil || g.AuthorizeSend == nil ||
@@ -264,6 +280,18 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 			return nil, ErrConfig
 		}
 	}
+	var inboxExchange, inboxOperations http.Handler
+	if p := cfg.PrivateInbox; p != nil {
+		inboxExchange, err = httpapi.NewPrivateExchangeHandler(p.Sessions, cfg.Exchange, cfg.Diagnostics)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		inboxOperations, err = httpapi.NewPrivateInboxHandler(p.Sessions, p.Operations, p.Timeout, cfg.Diagnostics)
+		if err != nil {
+			return nil, ErrConfig
+		}
+	}
+
 	var group *centrifuge.OwnedGroup
 	var groupSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) error
 	if g := cfg.GroupTest; g != nil {
@@ -371,6 +399,13 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 			mux.Handle(httpapi.PrivateTestAcknowledgePath, ownedRequest(privateOperations))
 		}
 	}
+	if inboxExchange != nil {
+		mux.Handle(httpapi.PrivateExchangePath, ownedRequest(inboxExchange))
+		for _, path := range []string{httpapi.PrivateSendPath, httpapi.PrivateInboxPath, httpapi.PrivateHistoryPath, httpapi.PrivateReadPath} {
+			mux.Handle(path, ownedRequest(inboxOperations))
+		}
+	}
+
 	mux.Handle("GET "+websocketPath, processGate.Upgrade(rt))
 	if managed != nil {
 		mux.HandleFunc("GET /healthz/ready", func(w http.ResponseWriter, _ *http.Request) {
@@ -596,7 +631,7 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 
 func validConfig(c Config) bool {
 	if b := c.WorldBootstrap; b != nil && (c.WorldAudience == nil || c.WorldAudience.Broker == nil ||
-		c.WorldAudience.DueRepair == nil || c.WorldSend == nil || c.GroupTest != nil || c.PrivateTest != nil ||
+		c.WorldAudience.DueRepair == nil || c.WorldSend == nil || c.GroupTest != nil || c.PrivateTest != nil || c.PrivateInbox != nil ||
 		b.Load == nil || b.Timeout <= 0 || b.Timeout > 5*time.Second || b.Timeout > c.Write) {
 		return false
 	}

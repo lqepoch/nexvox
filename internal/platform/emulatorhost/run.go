@@ -141,7 +141,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		defer close()
 		_ = auth.Close(stop)
 	}()
-	privateTest, releasePrivate, err := c.privateTest(owner, client, identityConfig, source)
+	private, releasePrivate, err := c.privateMount(owner, client, identityConfig, source)
 	if err != nil {
 		return err
 	}
@@ -251,7 +251,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
 		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
-		PrivateTest: privateTest, GroupTest: group,
+		PrivateTest: private.test, PrivateInbox: private.inbox, GroupTest: group,
 		WorldAudience: audience, WorldSend: worldSend, WorldBootstrap: worldBootstrap,
 	})
 	if err != nil {

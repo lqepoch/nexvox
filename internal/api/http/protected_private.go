@@ -54,7 +54,11 @@ type PrivateTestOperations struct {
 // NewProtectedPrivateTestHandler does not mount routes or choose a storage authority.
 // NewProtectedPrivateTestHandler 不挂载路由，也不选择存储权威。
 func NewProtectedPrivateTestHandler(sessions *identity.ProtectedSessions, ops PrivateTestOperations, timeout time.Duration, diagnostic SendDiagnostics) (http.Handler, error) {
-	if sessions == nil || ops.Send == nil || ops.Read == nil || timeout <= 0 || timeout > 3*time.Second {
+	return newProtectedPrivateHandler(sessions, ops, timeout, diagnostic, PrivateTestSendPath, PrivateTestRecentPath, PrivateTestAcknowledgePath)
+}
+
+func newProtectedPrivateHandler(sessions *identity.ProtectedSessions, ops PrivateTestOperations, timeout time.Duration, diagnostic SendDiagnostics, sendPath, readPath, markerPath string) (http.Handler, error) {
+	if sessions == nil || ops.Send == nil || (readPath != "" && ops.Read == nil) || timeout <= 0 || timeout > 3*time.Second {
 		return nil, ErrUnavailable
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,8 +75,8 @@ func NewProtectedPrivateTestHandler(sessions *identity.ProtectedSessions, ops Pr
 			diagnostic.TryLog(logging.Event{Module: logging.Message, Code: logging.RequestRejected, Reason: reason})
 		}
 		path := r.URL.Path
-		marker := path == PrivateTestAcknowledgePath && ops.Acknowledge != nil
-		if (path != PrivateTestSendPath && path != PrivateTestRecentPath && !marker) || r.URL.EscapedPath() != path {
+		marker := markerPath != "" && path == markerPath && ops.Acknowledge != nil
+		if (path != sendPath && (readPath == "" || path != readPath) && !marker) || r.URL.EscapedPath() != path {
 			fail(ErrNotFound)
 			return
 		}
@@ -110,7 +114,7 @@ func NewProtectedPrivateTestHandler(sessions *identity.ProtectedSessions, ops Pr
 				diagnostic.TryLog(logging.Event{Module: logging.Message, Code: logging.WorkCompleted})
 			}
 		}
-		if path == PrivateTestSendPath {
+		if path == sendPath {
 			var in struct {
 				Peer  string `json:"peer"`
 				Retry string `json:"retryKey"`
