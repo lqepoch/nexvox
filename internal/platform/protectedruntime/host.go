@@ -30,6 +30,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/platform/lifecycle"
 	"github.com/lqepoch/nexvox/internal/platform/transporthost"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
 const websocketPath = "/connection/websocket"
@@ -95,6 +96,9 @@ type WorldAudienceConfig struct {
 	Route  channel.WorldChannelKey
 	Read   worldruntime.AudienceReader
 	Timing worldruntime.AudienceConfig
+	// Broker is explicitly local and optional; no generic attachment is admitted.
+	// Broker 明确限于本地且为可选项，不接受通用连接工厂。
+	Broker *valkey.ProtectedLoopback
 }
 
 // Host owns one local protected ingress listener; it never offers fanout or recovery.
@@ -139,6 +143,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	}
 	authority, cancelAuthority := context.WithCancel(ctx)
 	var audience *worldruntime.AudienceOwner
+	var localBroker *valkey.ProtectedLoopback
 	defer func() {
 		if !handedOff {
 			cancelAuthority()
@@ -154,6 +159,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	}()
 	if cfg.WorldAudience != nil {
 		w := cfg.WorldAudience
+		localBroker = w.Broker
 		audience, err = worldruntime.StartAudience(authority, w.Route, w.Read, w.Timing)
 		if err != nil {
 			return nil, ErrConfig
@@ -177,7 +183,7 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	var phase lifecycle.Lifecycle
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
-			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRevocations.Registry(), Audience: audience,
+			Bind: sessions.Bind, Authorize: cfg.Authorize, LocalRegistry: cfg.LocalRevocations.Registry(), Audience: audience, LocalBroker: localBroker,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := phase.Admit()
 				return authority, complete, accepted

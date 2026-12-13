@@ -38,65 +38,9 @@ func TestLocalValkeyTLSRotatesDedicatedSubscriptionCredentials(t *testing.T) {
 
 func testLocalValkeyTLSRotates(t *testing.T, presign bool) {
 	t.Helper()
-	dir := t.TempDir()
-	binary := clusterLocalBinary(t, dir)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	ca := issueClusterCert(t, dir, 1, nil)
-	cert := issueClusterCert(t, dir, 2, &ca)
-	client := issueClusterCert(t, dir, 3, &ca)
-	pair, err := tls.LoadX509KeyPair(client.certPath, client.keyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(ca.cert)
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{pair}}
-	reserved, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := reserved.Addr().String()
-	_, port, err := net.SplitHostPort(address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reserved.Close(); err != nil {
-		t.Fatal(err)
-	}
-	f := &clusterLocalFixture{ctx: ctx, tls: tlsConfig, nodes: []clusterLocalPeer{{addr: address, cert: cert.cert}}}
-	startBroker := func() func() {
-		t.Helper()
-		directory := t.TempDir()
-		config := fmt.Sprintf("bind 127.0.0.1\nprotected-mode yes\nport 0\ntls-port %s\ntls-protocols \"TLSv1.2 TLSv1.3\"\ntls-cert-file %q\ntls-key-file %q\ntls-ca-cert-file %q\ntls-auth-clients yes\ncluster-enabled no\nsave \"\"\nappendonly no\ndaemonize no\n", port, cert.certPath, cert.keyPath, ca.certPath)
-		path := filepath.Join(directory, "fixture.conf")
-		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
-			t.Fatal(err)
-		}
-		process := exec.CommandContext(ctx, binary, path)
-		process.Dir = directory
-		process.Env = []string{"HOME=" + directory, "TMPDIR=" + directory}
-		process.Stdout, process.Stderr = io.Discard, io.Discard
-		if err := process.Start(); err != nil {
-			t.Fatal(err)
-		}
-		exited := make(chan struct{})
-		go func() { _ = process.Wait(); close(exited) }()
-		var once sync.Once
-		stop := func() { once.Do(func() { _ = process.Process.Kill(); <-exited }) }
-		t.Cleanup(stop)
-		waitCluster(t, ctx, func() bool {
-			select {
-			case <-exited:
-				t.Fatal("owned TLS broker did not start")
-			default:
-			}
-			got, err := f.call(0, "PING")
-			return err == nil && got == "PONG"
-		})
-		return stop
-	}
-	startBroker()
+	f, tlsConfig, address := startOwnedStandaloneTLSValkey(t, ctx)
 	const username, successor = "owned-rotate", "owned-renewed"
 	var raw [48]byte
 	rand.Read(raw[:])
@@ -293,4 +237,64 @@ func testLocalValkeyTLSRotates(t *testing.T, presign bool) {
 	t.Logf("original subscription sockets reauthenticated %d/%d; other original sockets %d/%d", subscriptionRotated, subscriptions, otherRotated, others)
 	old.expect(t, topic, marker("after-in-place-refresh"))
 	t.Logf("native retained WebSocket and all %d broker TLS connection IDs preserved across fresh AUTH", len(before))
+}
+
+func startOwnedStandaloneTLSValkey(t *testing.T, ctx context.Context) (*clusterLocalFixture, *tls.Config, string) {
+	t.Helper()
+	dir := t.TempDir()
+	binary := clusterLocalBinary(t, dir)
+	ca := issueClusterCert(t, dir, 1, nil)
+	cert := issueClusterCert(t, dir, 2, &ca)
+	client := issueClusterCert(t, dir, 3, &ca)
+	pair, err := tls.LoadX509KeyPair(client.certPath, client.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{pair}}
+	reserved, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := reserved.Addr().String()
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reserved.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f := &clusterLocalFixture{ctx: ctx, tls: tlsConfig, nodes: []clusterLocalPeer{{addr: address, cert: cert.cert}}}
+	func() {
+		t.Helper()
+		directory := t.TempDir()
+		config := fmt.Sprintf("bind 127.0.0.1\nprotected-mode yes\nport 0\ntls-port %s\ntls-protocols \"TLSv1.2 TLSv1.3\"\ntls-cert-file %q\ntls-key-file %q\ntls-ca-cert-file %q\ntls-auth-clients yes\ncluster-enabled no\nsave \"\"\nappendonly no\ndaemonize no\n", port, cert.certPath, cert.keyPath, ca.certPath)
+		path := filepath.Join(directory, "fixture.conf")
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		process := exec.CommandContext(ctx, binary, path)
+		process.Dir = directory
+		process.Env = []string{"HOME=" + directory, "TMPDIR=" + directory}
+		process.Stdout, process.Stderr = io.Discard, io.Discard
+		if err := process.Start(); err != nil {
+			t.Fatal(err)
+		}
+		exited := make(chan struct{})
+		go func() { _ = process.Wait(); close(exited) }()
+		var once sync.Once
+		stop := func() { once.Do(func() { _ = process.Process.Kill(); <-exited }) }
+		t.Cleanup(stop)
+		waitCluster(t, ctx, func() bool {
+			select {
+			case <-exited:
+				t.Fatal("owned TLS broker did not start")
+			default:
+			}
+			got, err := f.call(0, "PING")
+			return err == nil && got == "PONG"
+		})
+	}()
+	return f, tlsConfig, address
 }

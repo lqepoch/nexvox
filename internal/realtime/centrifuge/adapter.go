@@ -20,6 +20,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -83,6 +84,9 @@ type ProtectedWorldConfig struct {
 	// Audience opts an exact protected route into revisioned subscription and write fencing.
 	// Audience 为单个确切受保护路由启用版本化订阅与写出栅栏。
 	Audience *worldruntime.AudienceOwner
+	// LocalBroker is a typed exclusive TLS broker; a generic broker factory is still forbidden.
+	// LocalBroker 是类型明确的独占 TLS 中间件，仍禁止通用中间件工厂。
+	LocalBroker *valkey.ProtectedLoopback
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -164,6 +168,9 @@ func New(cfg Config) (*Adapter, error) {
 			cfg.AuthorizeSubscribe != nil || hasTypedSubscribe(&cfg) || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
+		if protected.LocalBroker != nil && protected.Audience == nil {
+			return nil, errors.New("centrifuge: protected broker requires a route audience")
+		}
 		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
 			return nil, errors.New("centrifuge: protected audience requires a freshness registry")
 		}
@@ -189,8 +196,12 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, err
 	}
 	var release func()
-	if cfg.AttachBroker != nil {
-		release, err = cfg.AttachBroker(node)
+	attach := cfg.AttachBroker
+	if protected.LocalBroker != nil {
+		attach = protected.LocalBroker.Attach
+	}
+	if attach != nil {
+		release, err = attach(node)
 		if err != nil {
 			if release != nil {
 				release()

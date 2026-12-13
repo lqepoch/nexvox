@@ -78,3 +78,12 @@ On pinned Centrifuge v0.40.1 and Valkey 9.2.2, three local race runs passed.
 The demoted primary hosted the witnessed ordinary subscription for the moved
 route before handoff in one of those exact-range runs. This is not a sharded Pub/Sub recovery
 fix, abrupt failure test, capacity measurement or production adoption.
+
+### Owned protected loopback profile
+
+The opt-in protected World host may use the typed standalone loopback profile
+with an exact literal endpoint, explicit CA trust, TLS 1.3, endpoint-bound
+nonempty authentication, and an independent `protected-world-` namespace.
+It requires active audience and session-freshness owners. It does not enable
+the publisher, ordinary namespace fallback, remote broker addresses,
+production deployment, or a claim about managed ElastiCache behavior.
