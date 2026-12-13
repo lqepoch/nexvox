@@ -108,7 +108,7 @@ func runDynamo(ctx context.Context, root, archive, valkey string, output io.Writ
 	}
 	if valkeyPath != "" {
 		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath)
-		steps = append(steps, valkeyBaselineArgs())
+		steps = append(steps, valkeyBaselineArgs(false))
 	}
 	for _, step := range steps {
 		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)
@@ -145,7 +145,11 @@ func stageValkeyArchive(ctx context.Context, root, work, archive string) (string
 	return filepath.Join(work, "valkey-server"), nil
 }
 
-func valkeyBaselineArgs() []string {
+func valkeyBaselineArgs(emulator bool) []string {
+	if emulator {
+		return []string{"-timeout=45s", "./tests/integration/broker", "-run",
+			"^(TestDynamoDBLocalV2ToValkeyCrossNode|TestOwnedWorldRevisionThroughNativeValkeyBroker)$"}
+	}
 	return []string{"-timeout=30s", "./tests/integration/broker", "-run", "^TestDynamoDBLocalV2ToValkeyCrossNode$"}
 }
 

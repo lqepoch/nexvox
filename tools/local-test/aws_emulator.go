@@ -58,7 +58,7 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, output 
 	}
 	if valkeyPath != "" {
 		env = append(env, "NEXVOX_DYNAMO_VALKEY_SERVER="+valkeyPath)
-		steps = append(steps, valkeyBaselineArgs())
+		steps = append(steps, valkeyBaselineArgs(true))
 	}
 	for _, step := range steps {
 		cmd := exec.Command(goPath, append([]string{"test", "-mod=readonly", "-race", "-count=1", "-v"}, step...)...)

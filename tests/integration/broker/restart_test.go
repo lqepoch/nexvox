@@ -250,10 +250,33 @@ func sendFixturePublication(ctx context.Context, t *testing.T, host *standalone.
 	}
 }
 
+type brokerWire struct {
+	name   string
+	kind   int
+	encode protocol.CommandEncoder
+	decode func([]byte) protocol.ReplyDecoder
+}
+
+var brokerJSON = brokerWire{"json", websocket.TextMessage, protocol.NewJSONCommandEncoder(), func(data []byte) protocol.ReplyDecoder {
+	return protocol.NewJSONReplyDecoder(data)
+}}
+
+var brokerProtobuf = brokerWire{"protobuf", websocket.BinaryMessage, protocol.NewProtobufCommandEncoder(), func(data []byte) protocol.ReplyDecoder {
+	return protocol.NewProtobufReplyDecoder(data)
+}}
+
 type appPeer struct {
 	conn    *websocket.Conn
 	nextID  uint32
-	decoder *protocol.JSONReplyDecoder
+	wire    brokerWire
+	decoder protocol.ReplyDecoder
+}
+
+func (p *appPeer) codec() brokerWire {
+	if p.wire.name == "" {
+		return brokerJSON
+	}
+	return p.wire
 }
 
 func fixturePeer(ctx context.Context, t *testing.T, node *standalone.Server, who string) *appPeer {
@@ -306,11 +329,12 @@ func (p *appPeer) command(ctx context.Context, t *testing.T, cmd *protocol.Comma
 	if err := p.conn.SetWriteDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}
-	packet, err := protocol.NewJSONCommandEncoder().Encode(cmd)
+	codec := p.codec()
+	packet, err := codec.encode.Encode(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.conn.WriteMessage(websocket.TextMessage, packet); err != nil {
+	if err := p.conn.WriteMessage(codec.kind, packet); err != nil {
 		t.Fatal(err)
 	}
 	reply, err := p.next(ctx)
@@ -335,10 +359,11 @@ func (p *appPeer) next(ctx context.Context) (*protocol.Reply, error) {
 		if err != nil {
 			return nil, err
 		}
-		if kind != websocket.TextMessage {
+		codec := p.codec()
+		if kind != codec.kind {
 			return nil, errors.New("unexpected websocket frame type")
 		}
-		p.decoder = protocol.NewJSONReplyDecoder(packet)
+		p.decoder = codec.decode(packet)
 	}
 }
 
