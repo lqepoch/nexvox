@@ -16,6 +16,16 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/message"
 )
 
+const (
+	protectedWorldMessageSchema = "nexvox-protected-world-message-v1"
+	protectedWorldOutboxSchema  = "nexvox-protected-world-outbox-v1"
+)
+
+func protectedWorldAddresses(tenant channel.TenantID, id message.ID) (messagePK, outboxPK string) {
+	prefix := "TENANT#" + tenant.String()
+	return prefix + "#PROTECTED-MESSAGE#" + id.String(), prefix + "#PROTECTED-OUTBOX#" + id.String()
+}
+
 // ProtectedWorldAppender writes World records under a fenced session on one provider client.
 // The caller must enforce the channel's actual send policy; this is not a public runtime.
 // ProtectedWorldAppender 通过同一提供方客户端，在会话栅栏下写入世界频道记录。
@@ -27,9 +37,11 @@ type ProtectedWorldAppender struct {
 }
 
 // NewProtectedWorldAppender reuses one client for both caller-approved tables.
+// It refuses the legacy writer/history mode; protected intent has its own addresses.
 // NewProtectedWorldAppender 对调用方获准的两张表使用同一客户端。
+// 受保护意图使用单独地址；此适配器拒绝旧版写入及历史模式。
 func NewProtectedWorldAppender(messages *Repository, authorityTable string) (*ProtectedWorldAppender, error) {
-	if messages == nil || !validSessionAuthorityTable(authorityTable) || messages.table == authorityTable {
+	if messages == nil || messages.writeFence != nil || !validSessionAuthorityTable(authorityTable) || messages.table == authorityTable {
 		return nil, ErrInvalid
 	}
 	client, ok := messages.client.(SessionAuthorityClient)
