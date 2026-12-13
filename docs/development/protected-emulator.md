@@ -1,0 +1,31 @@
+# Protected local emulator mode
+
+Use this mode to run the formal protected service against an operator-owned local AWS Emulator. It is distinct from the `local` fixture mode. It does not start a production profile, create cloud resources, use the AWS credential chain, or contact an AWS service endpoint. It does not start or provision the local emulator or broker.
+
+Start the binary with:
+
+```text
+nexvox --mode protected-emulator --stdin-config
+```
+
+Provide one JSON object on standard input, then close the input. Use an owner-controlled configuration source or a private process pipe; do not put PEM keys or broker passwords in arguments, logs, or the repository. Every field below is required, is a string, and occurs once. Unknown fields and trailing data are rejected.
+
+| JSON fields | Required configuration |
+| --- | --- |
+| `emulator_directory`, `listen` | Absolute state directory for the authenticated AWS Emulator run, whose basename is its canonical port. It contains the run CA and emulator credentials. The NexVox listener is a literal `127.0.0.1:PORT`; port `0` requests an available port. |
+| `tenant`, `world`, `channel` | The exact World route this process will serve. |
+| `authority_table`, `directory_table`, `messages_table` | Three different local DynamoDB tables with string `pk` and `sk` keys. Provision the issuer/subject directory binding, active character binding, and independent World send and subscribe grants before serving. |
+| `pool`, `client_id`, `scope` | The local Cognito `us-east-1` pool, intended app client, and required access-token scope. The logical Cognito issuer is fixed by the pool; keys are fetched over verified emulator loopback rather than from that issuer's public network address. |
+| `stream_arn`, `shard` | The current generation of the message table's enabled `NEW_AND_OLD_IMAGES` stream and its sole shard. The checkpoint is written to the authority table, not to the stream being consumed. |
+| `certificate_pem`, `private_key_pem` | NexVox server certificate including a `127.0.0.1` IP SAN and its matching private key. Install the intended CA at clients. |
+| `broker_endpoint`, `broker_ca_pem`, `broker_namespace`, `broker_username`, `broker_password` | One literal loopback standalone Valkey endpoint using TLS 1.3 and authentication. Use its explicit CA and an isolated namespace beginning with `protected-world-`. |
+
+A successful startup line reports the bound HTTPS address. It does not mean a client has authenticated or a World route is authorized. Clients exchange a Cognito access token for an opaque session, then open TLS WebSockets with that session. The stream reader waits for a fresh route grant before dispatching. Runtime exits on an unresolved stream outcome instead of advancing past it. A persisted checkpoint acknowledges only the classified broker-side result, not delivery to every peer.
+
+Run the signed, authenticated local integration lane using the repository's Go launcher:
+
+```text
+go run ./tools/local-test dynamodb --emulator-dir PATH --valkey-archive PINNED_ARCHIVE
+```
+
+This builds the formal command and exercises real Cognito login, HTTPS, DynamoDB Streams, TLS Valkey, native WebSocket delivery and process shutdown on supported test hosts. The child interrupt assertion is not wired on Windows. One pinned shard and a loopback listener do not qualify multi-shard scaling, managed AWS deployment, or broker failover.

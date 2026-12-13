@@ -20,7 +20,17 @@ import (
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
+type ownedBrokerLaunch struct {
+	profile                *valkey.ProtectedLoopback
+	endpoint, ca, password string
+}
+
 func ownedProtectedClaimBroker(t *testing.T, ctx context.Context, binary string) *valkey.ProtectedLoopback {
+	t.Helper()
+	return launchOwnedProtectedClaimBroker(t, ctx, binary).profile
+}
+
+func launchOwnedProtectedClaimBroker(t *testing.T, ctx context.Context, binary string) ownedBrokerLaunch {
 	t.Helper()
 	info, err := os.Lstat(binary)
 	if err != nil || !filepath.IsAbs(binary) || !info.Mode().IsRegular() {
@@ -32,8 +42,9 @@ func ownedProtectedClaimBroker(t *testing.T, ctx context.Context, binary string)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
 	certFile, keyFile := filepath.Join(dir, "tls.pem"), filepath.Join(dir, "tls.key")
-	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0600); err != nil {
+	if err := os.WriteFile(certFile, ca, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600); err != nil {
@@ -100,5 +111,5 @@ func ownedProtectedClaimBroker(t *testing.T, ctx context.Context, binary string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return broker
+	return ownedBrokerLaunch{broker, address, string(ca), password}
 }

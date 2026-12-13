@@ -1,0 +1,187 @@
+package emulatorhost
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
+	upstream "github.com/centrifugal/centrifuge"
+
+	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/send"
+	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+	"github.com/lqepoch/nexvox/internal/identity/cognito"
+	"github.com/lqepoch/nexvox/internal/infrastructure/awsemulator"
+	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
+	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
+	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
+)
+
+var errRuntime = errors.New("protected emulator runtime failed")
+
+// Run serves one explicitly configured local profile until its owner stops it.
+// Run 服务一个显式配置的本地配置，直至其所有者停止它。
+func Run(ctx context.Context, input io.Reader, output io.Writer) error {
+	if ctx == nil || ctx.Err() != nil || output == nil {
+		return errConfig
+	}
+	c, err := readConfig(input)
+	if err != nil {
+		return errConfig
+	}
+	bind, err := netip.ParseAddrPort(c.Listen)
+	if err != nil || bind.String() != c.Listen || bind.Addr() != netip.MustParseAddr("127.0.0.1") ||
+		!filepath.IsAbs(c.EmulatorDirectory) || !strings.HasPrefix(c.Pool, awsemulator.Region+"_") ||
+		c.AuthorityTable == c.DirectoryTable || c.AuthorityTable == c.MessagesTable || c.DirectoryTable == c.MessagesTable {
+		return errConfig
+	}
+	tenant, te := channel.ParseTenantID(c.Tenant)
+	world, we := channel.ParseWorldID(c.World)
+	room, ce := channel.ParseChannelID(c.Channel)
+	route, re := channel.NewWorldChannelKey(tenant, world, room)
+	cert, err := tls.X509KeyPair([]byte(c.Certificate), []byte(c.PrivateKey))
+	if te != nil || we != nil || ce != nil || re != nil || err != nil {
+		return errConfig
+	}
+	trust := x509.NewCertPool()
+	if !trust.AppendCertsFromPEM([]byte(c.BrokerCA)) {
+		return errConfig
+	}
+	username, password := c.BrokerUsername, c.BrokerPassword
+	broker, err := valkey.NewProtectedLoopback(valkey.Config{
+		Mode: valkey.Standalone, Endpoints: []string{c.BrokerEndpoint}, Namespace: c.BrokerNamespace,
+		TLS:            &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: trust},
+		ConnectTimeout: 2 * time.Second, IOTimeout: 2 * time.Second, PresenceTTL: time.Minute,
+		AuthCredentials: func(upstream.RedisAuthCredentialsContext) (upstream.RedisAuthCredentials, error) {
+			return upstream.RedisAuthCredentials{Username: username, Password: password}, nil
+		},
+	})
+	if err != nil {
+		return errConfig
+	}
+	owner, cancel := context.WithCancel(ctx)
+	defer cancel()
+	source, err := awsemulator.Open(owner, c.EmulatorDirectory)
+	if err != nil {
+		return errRuntime
+	}
+	defer source.Close()
+	client := dynamodb.NewFromConfig(source.SDK())
+	streamClient := dynamodbstreams.NewFromConfig(source.SDK())
+	authority, err := dynamo.NewSessionAuthority(c.AuthorityTable, client)
+	if err != nil {
+		return errConfig
+	}
+	messageRepo, err := dynamo.NewRepository(client, c.MessagesTable)
+	if err != nil {
+		return errConfig
+	}
+	writer, err := dynamo.NewRouteFencedProtectedWorldAppender(messageRepo, c.AuthorityTable)
+	if err != nil {
+		return errConfig
+	}
+	subs, err := dynamo.NewProtectedWorldSubscription(c.AuthorityTable, client)
+	if err != nil {
+		return errConfig
+	}
+	registry, err := authority.NewReadOnlyLocalRegistry(tenant, sessionregistry.Config{
+		GlobalLimit: 256, PerUserLimit: 8, ConcurrentNotify: 4, Timeout: time.Second,
+		RetryDelay: time.Second, FreshnessLease: 3 * time.Second, Now: time.Now,
+	})
+	if err != nil {
+		return errConfig
+	}
+	issuer := "https://cognito-idp." + awsemulator.Region + ".amazonaws.com/" + c.Pool
+	directory, err := dynamo.NewCognitoBindingResolver(dynamo.CognitoBindingConfig{
+		Issuer: issuer, Tenant: tenant, Table: c.DirectoryTable, Timeout: time.Second,
+	}, client)
+	if err != nil {
+		return errConfig
+	}
+	auth, err := identity.StartCognitoLocal(owner, identity.Config{
+		Cognito: cognito.Config{Issuer: issuer, ClientID: c.ClientID, RequiredScopes: []string{c.Scope}, MaxKeyAge: 2 * time.Minute},
+		Tenant:  tenant, Resolver: directory, RefreshInterval: 30 * time.Second,
+		RefreshTimeout: 2 * time.Second, BindingTimeout: time.Second, MaxBindingAge: time.Second,
+	}, source)
+	if err != nil {
+		return errRuntime
+	}
+	defer func() {
+		cancel()
+		stop, close := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer close()
+		_ = auth.Close(stop)
+	}()
+	listener, err := (&net.ListenConfig{}).Listen(owner, "tcp4", bind.String())
+	if err != nil {
+		return errRuntime
+	}
+	sessionIssuer, _ := message.ParseID("nexvox-protected-emulator")
+	sessionAudience, _ := message.ParseID("nexvox-local-world")
+	host, err := protectedruntime.Start(owner, listener, protectedruntime.Config{
+		Accounts: auth, Sessions: authority, Authorize: subs.Authorize, Certificate: cert, LocalRegistry: registry,
+		Session:  identity.SessionConfig{Tenant: tenant, Issuer: sessionIssuer, Audience: sessionAudience, Lifetime: time.Minute, Timeout: time.Second},
+		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
+		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
+		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
+		WorldAudience: &protectedruntime.WorldAudienceConfig{
+			Route: route, Read: subs.Observe, Broker: broker, Dispatch: writer,
+			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond},
+			Stream: func(prepare context.Context, exact channel.WorldChannelKey, dispatch func(context.Context, channel.WorldChannelKey, message.ID, string) error) (func(context.Context) error, error) {
+				shard, err := writer.OpenProtectedWorldShard(prepare, streamClient, c.StreamARN, c.Shard, exact, "formal-emulator-host", "", dispatch)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := shard.RestoreCheckpoint(prepare); err != nil {
+					return nil, err
+				}
+				return func(life context.Context) error {
+					_, err := shard.Run(life, 150*time.Millisecond)
+					return err
+				}, nil
+			},
+		},
+		WorldSend: &protectedruntime.WorldSendConfig{
+			// The local route policy admits only the exact sealed actor scope; DynamoDB independently checks the current send grant.
+			// 本地路由策略只接纳确切的密封主体范围；DynamoDB 独立核验当前发送授权。
+			Authorize: func(call context.Context, actor identity.ProtectedActor, target channel.WorldChannelKey) error {
+				if call.Err() != nil || target != route || actor.Tenant != tenant || actor.World != world ||
+					actor.Account.String() == "" || actor.Character.String() == "" || actor.Generation == 0 {
+					return send.ErrDenied
+				}
+				return nil
+			},
+			Append: writer, Timeout: 3 * time.Second, Settings: send.Config{
+				Now: time.Now, Timeout: 2 * time.Second, NewID: func(context.Context) (message.ID, error) {
+					return message.ParseID("m-" + rand.Text())
+				},
+			},
+		},
+	})
+	if err != nil {
+		return errRuntime
+	}
+	if _, err := fmt.Fprintf(output, "protected emulator listening on https://%s\n", host.Addr()); err != nil {
+		cancel()
+		_ = host.Wait()
+		return errRuntime
+	}
+	if err := host.Wait(); err != nil {
+		return errRuntime
+	}
+	return nil
+}
