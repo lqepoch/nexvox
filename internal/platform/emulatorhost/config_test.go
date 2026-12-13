@@ -80,3 +80,44 @@ func TestProtectedEmulatorPrivateConfigIsExplicit(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayCannotAcquireDispatchOrFixtureCapabilities(t *testing.T) {
+	fields := map[string]any{"world_role": servingGateway}
+	for _, key := range strings.Fields("emulator_directory listen tenant world channel authority_table directory_table pool client_id scope certificate_pem private_key_pem broker_endpoint broker_ca_pem broker_namespace broker_username broker_password") {
+		fields[key] = "owned"
+	}
+	read := func() (config, error) {
+		t.Helper()
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readConfig(bytes.NewReader(data))
+	}
+	if cfg, err := read(); err != nil || cfg.WorldRole != servingGateway || cfg.MessagesTable != "" || cfg.StreamARN != "" || cfg.Shard != "" {
+		t.Fatal("explicit gateway did not remain subscription-only", err)
+	}
+	for key, value := range map[string]any{
+		"messages_table": "message-table",
+		"stream_arn":     "owned-stream",
+		"shard":          "owned-shard",
+		"group_test":     map[string]string{"mode": "single-ephemeral-v1", "kind": "guild", "channel": "test-channel"},
+		"private_test":   map[string]string{"mode": "directory-pairs-v1", "authority_table": "nexvox-private-test-authority", "messages_table": "nexvox-private-test-messages", "writer_id": "owner", "writer_epoch": "1"},
+	} {
+		t.Run(key, func(t *testing.T) {
+			fields[key] = value
+			defer delete(fields, key)
+			if cfg, err := read(); !errors.Is(err, errConfig) || cfg != (config{}) {
+				t.Fatal("gateway accepted a forbidden capability")
+			}
+		})
+	}
+	delete(fields, "world_role")
+	if cfg, err := read(); !errors.Is(err, errConfig) || cfg != (config{}) {
+		t.Fatal("missing dispatch fields silently became a gateway")
+	}
+	fields["world_role"] = "unknown"
+	if cfg, err := read(); !errors.Is(err, errConfig) || cfg != (config{}) {
+		t.Fatal("unknown World role was accepted")
+	}
+}

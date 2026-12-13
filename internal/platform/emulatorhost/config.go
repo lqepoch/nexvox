@@ -9,7 +9,10 @@ import (
 	"io"
 )
 
-const maxConfigBytes = 160 * 1024
+const (
+	maxConfigBytes = 160 * 1024
+	servingGateway = "gateway-v1"
+)
 
 var errConfig = errors.New("invalid protected emulator configuration")
 
@@ -20,7 +23,7 @@ type config struct {
 	Tenant, World, Channel                        string
 	AuthorityTable, DirectoryTable, MessagesTable string
 	Pool, ClientID, Scope                         string
-	StreamARN, Shard                              string
+	StreamARN, Shard, WorldRole                   string
 	Certificate, PrivateKey                       string
 	BrokerEndpoint, BrokerCA, BrokerNamespace     string
 	BrokerUsername, BrokerPassword                string
@@ -40,7 +43,8 @@ func readConfig(input io.Reader) (config, error) {
 		"tenant": &c.Tenant, "world": &c.World, "channel": &c.Channel,
 		"authority_table": &c.AuthorityTable, "directory_table": &c.DirectoryTable, "messages_table": &c.MessagesTable,
 		"pool": &c.Pool, "client_id": &c.ClientID, "scope": &c.Scope,
-		"stream_arn": &c.StreamARN, "shard": &c.Shard, "certificate_pem": &c.Certificate, "private_key_pem": &c.PrivateKey,
+		"stream_arn": &c.StreamARN, "shard": &c.Shard, "world_role": &c.WorldRole,
+		"certificate_pem": &c.Certificate, "private_key_pem": &c.PrivateKey,
 		"broker_endpoint": &c.BrokerEndpoint, "broker_ca_pem": &c.BrokerCA, "broker_namespace": &c.BrokerNamespace,
 		"broker_username": &c.BrokerUsername, "broker_password": &c.BrokerPassword,
 	}
@@ -91,7 +95,23 @@ func readConfig(input io.Reader) (config, error) {
 		delete(fields, key)
 	}
 	close, err := d.Token()
-	if err != nil || close != json.Delim('}') || len(fields) != 0 {
+	if err != nil || close != json.Delim('}') {
+		return empty, errConfig
+	}
+	switch c.WorldRole {
+	case "":
+		delete(fields, "world_role")
+	case servingGateway:
+		if c.StreamARN != "" || c.Shard != "" || c.MessagesTable != "" || c.Group != nil || c.Private != nil {
+			return empty, errConfig
+		}
+		delete(fields, "stream_arn")
+		delete(fields, "shard")
+		delete(fields, "messages_table")
+	default:
+		return empty, errConfig
+	}
+	if len(fields) != 0 {
 		return empty, errConfig
 	}
 	if _, err := d.Token(); err != io.EOF || limited.N <= 0 {
