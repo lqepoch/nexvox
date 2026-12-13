@@ -434,7 +434,7 @@ func verifyFormalLeaseCheckpoint(t *testing.T, ctx context.Context, client *dyna
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cursor.epoch > 0 && cursor.owner == "formal-emulator-leased-writer" && (cursor.sequence == target || protectedSequenceAfter(cursor.sequence, target)) {
+		if cursor.epoch > 0 && strings.HasPrefix(cursor.owner, "formal-emulator-leased-writer-") && (cursor.sequence == target || protectedSequenceAfter(cursor.sequence, target)) {
 			return
 		}
 		select {

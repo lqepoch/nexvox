@@ -163,12 +163,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 					return nil, errRuntime
 				}
 				return func(life context.Context) error {
-					shard, err := writer.OpenOwnedLeasedWorldShard(life, streamClient, client, c.AuthorityTable, c.StreamARN, c.Shard, "formal-emulator-leased-writer", exact, scope)
-					if err != nil {
-						return err
-					}
-					_, err = shard.Run(life, 150*time.Millisecond)
-					return err
+					return writer.RunOwnedLeasedWorldTopology(life, streamClient, client, c.AuthorityTable, c.StreamARN, c.Shard, "formal-emulator-leased-writer", exact, scope)
 				}, nil
 			}
 		} else {

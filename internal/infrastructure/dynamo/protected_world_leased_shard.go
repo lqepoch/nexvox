@@ -23,19 +23,6 @@ type leasedWorldShard struct {
 
 // Open the lease-enabled path only for the explicitly verified owned topology.
 // 仅对显式核验的自有拓扑启用持有租约的读取入口。
-// OpenOwnedLeasedWorldShard mounts one exact fixture route through its host's whole-operation gate.
-// OpenOwnedLeasedWorldShard 通过宿主管理整个操作的准入门挂载一个确切的测试路由。
-func (a *ProtectedWorldAppender) OpenOwnedLeasedWorldShard(ctx context.Context, client protectedWorldStreamClient, control protectedShardLeaseClient, controlTable, source, shard, owner string, route channel.WorldChannelKey, scope worldruntime.ProtectedDispatchScope) (*ProtectedWorldShard, error) {
-	if a == nil || a.messages == nil || !route.Valid() || scope == nil {
-		return nil, ErrInvalid
-	}
-	leases, err := newProtectedShardLeases(control, controlTable, a.messages.table, source, 0)
-	if err != nil {
-		return nil, err
-	}
-	return a.prepareLeasedWorldShard(ctx, client, leases, shard, owner, &leasedWorldShard{scope: scope, ownedRoute: route})
-}
-
 func (a *ProtectedWorldAppender) openLeasedWorldShard(ctx context.Context, client protectedWorldStreamClient, leases *protectedShardLeases, shard, owner string, routes map[channel.WorldChannelKey]worldruntime.ProtectedPublication) (*ProtectedWorldShard, error) {
 	if len(routes) == 0 || len(routes) > ownedWorldShardRouteLimit {
 		return nil, ErrInvalid
