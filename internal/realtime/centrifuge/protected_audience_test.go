@@ -163,10 +163,8 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 	after, _ := worldruntime.AudienceTopic(route, 3)
 	foreign, _ := worldruntime.AudienceTopic(other, 1)
 	legacy, _ := WorldTopic(route)
-	for i, name := range []string{after, foreign, legacy} {
-		// Check that the actual websocket policy denies every noncurrent spelling.
-		// 验证实际 WebSocket 策略拒绝所有非当前主题。
-		id := uint32(i + 2)
+	deniedSubscription := func(id uint32, name string) {
+		t.Helper()
 		command := &protocol.Command{Id: id, Subscribe: &protocol.SubscribeRequest{Channel: name}}
 		encoder, kind := protocol.CommandEncoder(protocol.NewJSONCommandEncoder()), websocket.TextMessage
 		if wire == protocol.TypeProtobuf {
@@ -180,6 +178,11 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 		if reply.Id != id || reply.Error == nil || reply.Subscribe != nil {
 			t.Fatal("protected adapter admitted a noncurrent or foreign topic")
 		}
+	}
+	for i, name := range []string{after, foreign, legacy} {
+		// Check that the actual websocket policy denies every noncurrent spelling.
+		// 验证实际 WebSocket 策略拒绝所有非当前主题。
+		deniedSubscription(uint32(i+2), name)
 	}
 	waitSubscribed := func(topic string, activeRevision uint64) {
 		t.Helper()
@@ -196,6 +199,12 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 		}
 	}
 	socket.command(t, &protocol.Command{Id: 5, Subscribe: &protocol.SubscribeRequest{Channel: before}})
+	// The subscribe reply can reach the socket before the synchronous handler
+	// releases its publication buffer. A second command on the same reader
+	// witnesses that handler's completion without sending a second publication.
+	// 订阅响应可能先于同步处理器释放发布缓冲区抵达连接。
+	// 同一读取器的后续命令证明处理器已结束，无需重复发布。
+	deniedSubscription(8, foreign)
 	waitSubscribed(before, 1)
 	send := func(name, body string) {
 		t.Helper()
@@ -218,6 +227,7 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 	revision.Store(3)
 	wait(3)
 	socket.command(t, &protocol.Command{Id: 7, Subscribe: &protocol.SubscribeRequest{Channel: after}})
+	deniedSubscription(9, foreign)
 	waitSubscribed(after, 3)
 	t.Log("witnessing the reopened native revision")
 	send(after, `{"message":"after-reopen"}`)
