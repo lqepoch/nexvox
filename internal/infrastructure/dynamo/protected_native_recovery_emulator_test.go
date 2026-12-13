@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	sdk "github.com/centrifugal/centrifuge-go"
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
+	"github.com/redis/rueidis"
 
 	"github.com/lqepoch/nexvox/internal/app/durablehistory"
 	"github.com/lqepoch/nexvox/internal/app/identity"
@@ -113,10 +115,10 @@ func TestAWSEmulatorProtectedNativeWorldRecoveryFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	broker := ownedProtectedClaimBroker(t, ctx, binary)
+	broker := launchOwnedProtectedClaimBroker(t, ctx, binary)
 	adapter, err := realtime.New(realtime.Config{ProtectedWorld: &realtime.ProtectedWorldConfig{
 		Admit: func() (context.Context, func(), bool) { return ctx, func() {}, ctx.Err() == nil },
-		Bind:  sessions.Bind, Authorize: policy.Authorize, Audience: viewer, LocalRegistry: registry, LocalBroker: broker,
+		Bind:  sessions.Bind, Authorize: policy.Authorize, Audience: viewer, LocalRegistry: registry, LocalBroker: broker.profile,
 		NativeWorldRecovery: &realtime.OwnedNativeRecoveryConfig{Route: route},
 	}})
 	if err != nil {
@@ -293,6 +295,8 @@ func TestAWSEmulatorProtectedNativeWorldRecoveryFloor(t *testing.T) {
 			t.Fatal("the old recovery floor crossed its viewer revision")
 		}
 	}
+	verifyOwnedProtectedBrokerEpochReplacement(t, ctx, broker, adapter, ref, route, newTopic, changed,
+		func() *websocket.Conn { return open(protocol.TypeJSON, bearer) }, exchange)
 	t.Log("Owned native JSON and Protobuf recovered one exact protected World frame without crossing session, epoch, offset or audience scope")
 	t.Log("Owned native JSON and Protobuf History returned one contiguous authorized page and denied an older cursor")
 }
@@ -350,7 +354,8 @@ func verifyOwnedWorldSnapshotSDK(t *testing.T, ctx context.Context, provider *dy
 	}
 	topic, _ := worldruntime.AudienceTopic(route, 1)
 	address := strings.TrimPrefix(httpURL, "https://")
-	client := sdk.NewJsonClient("wss"+strings.TrimPrefix(httpURL, "https")+"/connection/websocket", sdk.Config{
+	endpoint := "wss" + strings.TrimPrefix(httpURL, "https") + "/connection/websocket"
+	sdkConfig := sdk.Config{
 		Token: bearer, TLSConfig: tlsConfig, ReadTimeout: 2 * time.Second,
 		Proxy: func(*http.Request) (*url.URL, error) { return nil, nil },
 		NetDialContext: func(call context.Context, network, destination string) (net.Conn, error) {
@@ -359,12 +364,13 @@ func verifyOwnedWorldSnapshotSDK(t *testing.T, ctx context.Context, provider *dy
 			}
 			return (&net.Dialer{}).DialContext(call, "tcp4", address)
 		},
-	})
+	}
+	client := sdk.NewJsonClient(endpoint, sdkConfig)
 	defer client.Close()
 	var attempts atomic.Uint64
 	var stateReads atomic.Uint64
 	var mu sync.Mutex
-	var staged realtime.OwnedWorldSnapshot
+	var staged, original realtime.OwnedWorldSnapshot
 	var stagedAttempt uint64
 	seen := make(map[string]int)
 	var duplicate int
@@ -411,7 +417,7 @@ func verifyOwnedWorldSnapshotSDK(t *testing.T, ctx context.Context, provider *dy
 			if attempts.Load() != attempt {
 				return sdk.StreamPosition{}, sdk.ErrUnauthorized
 			}
-			staged, stagedAttempt = value, attempt
+			staged, original, stagedAttempt = value, value, attempt
 			return sdk.StreamPosition{Epoch: value.Position.Epoch, Offset: value.Position.Offset}, nil
 		},
 		GetToken: func(sdk.SubscriptionTokenEvent) (string, error) {
@@ -500,9 +506,244 @@ func verifyOwnedWorldSnapshotSDK(t *testing.T, ctx context.Context, provider *dy
 	}
 	await(warmSeen)
 	mu.Lock()
-	defer mu.Unlock()
-	if stateReads.Load() != 1 || seen[base.String()] != 1 || seen[overlap.String()] != 1 || seen[warm.String()] != 1 || duplicate != 1 {
+	valid := stateReads.Load() == 1 && seen[base.String()] == 1 && seen[overlap.String()] == 1 && seen[warm.String()] == 1 && duplicate == 1
+	first := original
+	mu.Unlock()
+	if !valid {
 		t.Fatal("SDK snapshot/replay overlap duplicated state or a warm reconnect fetched another snapshot")
 	}
+	client.Close()
 	t.Log("Pinned Go SDK applied the authorized snapshot after subscribe, deduplicated the overlap and reconnected without a reload")
+
+	checkStaleWorldSnapshotAttempt(t, ctx, endpoint, sdkConfig, topic, first)
+}
+
+func checkStaleWorldSnapshotAttempt(t *testing.T, ctx context.Context, endpoint string, cfg sdk.Config, topic string, first realtime.OwnedWorldSnapshot) {
+	t.Helper()
+	client := sdk.NewJsonClient(endpoint, cfg)
+	defer client.Close()
+	var attempt atomic.Uint64
+	attempt.Store(1)
+	var applied atomic.Int32
+	entered := make(chan struct{}, 1)
+	resume := make(chan struct{})
+	defer func() {
+		select {
+		case <-resume:
+		default:
+			close(resume)
+		}
+	}()
+	pubs := make(chan string, 4)
+	failed := make(chan error, 1)
+	sub, err := client.NewSubscription(topic, sdk.SubscriptionConfig{
+		GetState: func(sdk.SubscriptionGetStateEvent) (sdk.StreamPosition, error) {
+			return sdk.StreamPosition{Epoch: first.Position.Epoch, Offset: first.Position.Offset}, nil
+		},
+		GetToken: func(sdk.SubscriptionTokenEvent) (string, error) { return first.Ticket(), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.OnError(func(e sdk.SubscriptionErrorEvent) {
+		select {
+		case failed <- e.Error:
+		default:
+		}
+	})
+	sub.OnSubscribed(func(e sdk.SubscribedEvent) {
+		if !e.Recovered {
+			select {
+			case failed <- errors.New("owned stale-attempt fixture did not recover"):
+			default:
+			}
+			return
+		}
+		entered <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return
+		case <-resume:
+		}
+		if attempt.Load() == 1 {
+			applied.Add(int32(len(first.Messages)))
+		}
+	})
+	sub.OnPublication(func(e sdk.PublicationEvent) {
+		var body struct {
+			ID string `json:"message_id"`
+		}
+		if err := json.Unmarshal(e.Data, &body); err != nil || body.ID == "" {
+			select {
+			case failed <- errors.New("owned stale-attempt fixture received an invalid publication"):
+			default:
+			}
+			return
+		}
+		if attempt.Load() == 1 {
+			applied.Add(1)
+		}
+		select {
+		case pubs <- body.ID:
+		default:
+		}
+	})
+	if err := sub.Subscribe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case err := <-failed:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Invalidate after native subscribe succeeds but before the queued application callback applies state.
+	// 原生订阅成功后、排队的应用回调应用状态前，使此次尝试失效。
+	attempt.Store(2)
+	close(resume)
+	seen := make(map[string]bool)
+	for len(seen) < 2 {
+		select {
+		case id := <-pubs:
+			seen[id] = true
+		case err := <-failed:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if applied.Load() != 0 || !seen["sdk-resync-overlap"] || !seen["sdk-resync-warm"] {
+		t.Fatal("invalidated SDK attempt applied a staged snapshot or recovery data")
+	}
+	t.Log("Application gate ignored the held snapshot and queued native replay after the Go SDK attempt changed")
+}
+
+func verifyOwnedProtectedBrokerEpochReplacement(t *testing.T, ctx context.Context, broker ownedBrokerLaunch, adapter *realtime.Adapter,
+	ref identity.SessionReference, route channel.WorldChannelKey, topic string, retained *websocket.Conn,
+	open func() *websocket.Conn,
+	exchange func(*websocket.Conn, protocol.Type, *protocol.Command) *protocol.Reply,
+) {
+	t.Helper()
+	publish := func(tag string) error {
+		id, _ := message.ParseID(tag)
+		env, _ := message.NewEnvelope(id, tag, time.Now())
+		return adapter.PublishProtectedAudienceAtRevision(ctx, route, 2, env)
+	}
+	if err := publish("before-owned-broker-restart"); err != nil {
+		t.Fatal(err)
+	}
+	before := exchange(retained, protocol.TypeJSON, &protocol.Command{Id: 12, Subscribe: &protocol.SubscribeRequest{Channel: topic}})
+	if before.Error != nil || before.Subscribe == nil || before.Subscribe.Epoch == "" {
+		t.Fatal("could not establish the protected position on the original broker")
+	}
+	oldTicket, err := adapter.IssueOwnedWorldRecoveryFloor(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker.stop()
+	started := time.Now()
+	if err := publish("during-owned-broker-outage"); err == nil {
+		t.Fatal("the owned publisher claimed confirmation while the broker was absent")
+	}
+	broker.start()
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(broker.ca)) {
+		t.Fatal("could not reuse the exact fixture broker's TLS trust")
+	}
+	observe, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress: []string{broker.endpoint}, Username: "default", Password: broker.password,
+		TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, ForceSingleClient: true, DisableCache: true,
+	})
+	if err != nil {
+		t.Fatal("could not observe the replacement broker", err)
+	}
+	defer observe.Close()
+	wire := "protected-world-claim-witness.client." + topic
+	bounded, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		rows, err := observe.Do(bounded, observe.B().PubsubNumsub().Channel(wire).Build()).ToArray()
+		if err == nil && len(rows) == 2 {
+			name, nameErr := rows[0].ToString()
+			count, countErr := rows[1].ToInt64()
+			if nameErr == nil && countErr == nil && name == wire && count > 0 {
+				break
+			}
+		}
+		select {
+		case <-bounded.Done():
+			t.Fatal("no protected retained subscription on the replacement broker")
+		case <-ticker.C:
+		}
+	}
+	if err := publish("replacement-epoch-invalidation"); err != nil {
+		t.Fatal(err)
+	}
+	readPush := func() *protocol.Push {
+		t.Helper()
+		_ = retained.SetReadDeadline(time.Now().Add(2 * time.Second))
+		kind, data, err := retained.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("old protected socket did not remain usable", err)
+		}
+		body, err := protocol.NewJSONReplyDecoder(data).Decode()
+		if err != nil || body == nil || body.Push == nil || body.Push.Channel != topic {
+			t.Fatal("old protected socket did not receive its exact channel event")
+		}
+		return body.Push
+	}
+	invalidated := readPush()
+	if invalidated.Unsubscribe == nil || invalidated.Unsubscribe.Code != upstream.UnsubscribeCodeInsufficient || invalidated.Pub != nil {
+		t.Fatal("broker epoch loss did not invalidate the original subscription without delivering the new-epoch body")
+	}
+	afterSub := exchange(retained, protocol.TypeJSON, &protocol.Command{Id: 13, Subscribe: &protocol.SubscribeRequest{Channel: topic}})
+	if afterSub.Error != nil || afterSub.Subscribe == nil || afterSub.Subscribe.Epoch == "" ||
+		afterSub.Subscribe.Epoch == before.Subscribe.Epoch || len(afterSub.Subscribe.Publications) != 0 {
+		t.Fatal("same socket did not obtain a fresh protected subscription on the replacement epoch")
+	}
+	if err := publish("after-owned-broker-restart"); err != nil {
+		t.Fatal(err)
+	}
+	delivered := readPush()
+	if delivered.Pub == nil || !bytes.Contains(delivered.Pub.Data, []byte("after-owned-broker-restart")) {
+		t.Fatal("resubscribed protected socket did not receive the exact replacement-broker frame")
+	}
+	after := time.Since(started)
+	fresh := open()
+	defer fresh.Close()
+	out := exchange(fresh, protocol.TypeJSON, &protocol.Command{Id: 13, Subscribe: &protocol.SubscribeRequest{
+		Channel: topic, Token: oldTicket, Recover: true, Epoch: before.Subscribe.Epoch, Offset: before.Subscribe.Offset,
+	}})
+	if out.Error != nil {
+		if out.Error.Code != upstream.ErrorUnrecoverablePosition.Code {
+			t.Fatal("old broker cursor did not report a safe replacement-epoch gap")
+		}
+	} else if out.Subscribe == nil || out.Subscribe.Recovered || len(out.Subscribe.Publications) != 0 ||
+		out.Subscribe.Epoch == "" || out.Subscribe.Epoch == before.Subscribe.Epoch {
+		t.Fatal("old broker cursor crossed the replacement epoch")
+	}
+	_ = fresh.Close()
+	newTicket, err := adapter.IssueOwnedWorldRecoveryFloor(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publish("owned-replay-after-epoch-replacement"); err != nil {
+		t.Fatal(err)
+	}
+	newClient := open()
+	defer newClient.Close()
+	restored := exchange(newClient, protocol.TypeJSON, &protocol.Command{Id: 14, Subscribe: &protocol.SubscribeRequest{
+		Channel: topic, Token: newTicket, Recover: true, Epoch: afterSub.Subscribe.Epoch, Offset: delivered.Pub.Offset,
+	}})
+	if restored.Error != nil || restored.Subscribe == nil || !restored.Subscribe.Recovered || len(restored.Subscribe.Publications) != 1 ||
+		!bytes.Contains(restored.Subscribe.Publications[0].Data, []byte("owned-replay-after-epoch-replacement")) {
+		t.Fatal("fresh authorization did not recover the exact replacement-epoch publication")
+	}
+	t.Logf("Retained protected WSS resubscribed after TLS broker epoch loss and received a fresh frame after %s; stale replay was denied and the new epoch recovered", after.Round(time.Millisecond))
 }

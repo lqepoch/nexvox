@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 type ownedBrokerLaunch struct {
 	profile                *valkey.ProtectedLoopback
 	endpoint, ca, password string
+	stop, start            func()
 }
 
 func ownedProtectedClaimBroker(t *testing.T, ctx context.Context, binary string) *valkey.ProtectedLoopback {
@@ -69,37 +71,47 @@ func launchOwnedProtectedClaimBroker(t *testing.T, ctx context.Context, binary s
 	if err := os.WriteFile(conf, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(ctx, binary, conf)
-	cmd.Dir, cmd.Env = dir, []string{"HOME=" + dir, "TMPDIR=" + dir}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	started, done := make(chan struct{}, 1), make(chan struct{})
-	go func() {
-		defer close(done)
-		scan := bufio.NewScanner(stdout)
-		for scan.Scan() {
-			if strings.Contains(scan.Text(), "Ready to accept connections") {
-				select {
-				case started <- struct{}{}:
-				default:
+	launch := func() func() {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, binary, conf)
+		cmd.Dir, cmd.Env = dir, []string{"HOME=" + dir, "TMPDIR=" + dir}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		started, done := make(chan struct{}, 1), make(chan struct{})
+		go func() {
+			defer close(done)
+			scan := bufio.NewScanner(stdout)
+			for scan.Scan() {
+				if strings.Contains(scan.Text(), "Ready to accept connections") {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
 				}
 			}
+			_ = cmd.Wait()
+		}()
+		var stopOnce sync.Once
+		stopCurrent := func() { stopOnce.Do(func() { _ = cmd.Process.Kill(); <-done }) }
+		t.Cleanup(stopCurrent)
+		select {
+		case <-started:
+		case <-done:
+			t.Fatal("owned TLS broker exited before readiness")
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
-		_ = cmd.Wait()
-	}()
-	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
-	select {
-	case <-started:
-	case <-done:
-		t.Fatal("owned TLS broker exited before readiness")
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		return stopCurrent
 	}
+	stop := launch()
+	stopBroker := func() { stop() }
+	startBroker := func() { stop = launch() }
+
 	broker, err := valkey.NewProtectedLoopback(valkey.Config{
 		Mode: valkey.Standalone, Endpoints: []string{address}, Namespace: "protected-world-claim-witness",
 		TLS:            &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: trust},
@@ -111,5 +123,5 @@ func launchOwnedProtectedClaimBroker(t *testing.T, ctx context.Context, binary s
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ownedBrokerLaunch{broker, address, string(ca), password}
+	return ownedBrokerLaunch{profile: broker, endpoint: address, ca: string(ca), password: password, stop: stopBroker, start: startBroker}
 }
