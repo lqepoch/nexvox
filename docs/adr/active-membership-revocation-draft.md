@@ -89,3 +89,12 @@ a qualified, bounded multi-page contract exists. A fresh subscription
 attempt after a gap needs a credential bound to the new floor and scope;
 the pinned Go client's automatic retry of error 112 does not, by itself,
 guarantee replacement of a cached subscription token.
+
+The owned broker-loss control keeps the protected adapter, signed DynamoDB
+authority, and client WebSocket while replacing one volatile TLS Valkey
+process at its literal loopback endpoint. A new stream epoch is not seamless
+delivery on the old subscription: the expected native insufficient-state
+event revokes that subscription, and the same authorized socket must
+explicitly subscribe again. An older recovery floor cannot release
+replacement-epoch history. This fault test does not model replica election,
+cross-host DNS, IAM reauthentication, or a production downtime SLO.
