@@ -1,0 +1,154 @@
+package dynamo
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
+)
+
+// ProtectedWorldAppender writes World records under a fenced session on one provider client.
+// The caller must enforce the channel's actual send policy; this is not a public runtime.
+// ProtectedWorldAppender 通过同一提供方客户端，在会话栅栏下写入世界频道记录。
+// 调用者必须执行实际频道发送策略；此适配器不是公开运行时。
+type ProtectedWorldAppender struct {
+	messages  *Repository
+	client    SessionAuthorityClient
+	authority string
+}
+
+// NewProtectedWorldAppender reuses one client for both caller-approved tables.
+// NewProtectedWorldAppender 对调用方获准的两张表使用同一客户端。
+func NewProtectedWorldAppender(messages *Repository, authorityTable string) (*ProtectedWorldAppender, error) {
+	if messages == nil || !validSessionAuthorityTable(authorityTable) || messages.table == authorityTable {
+		return nil, ErrInvalid
+	}
+	client, ok := messages.client.(SessionAuthorityClient)
+	if !ok || client == nil {
+		return nil, ErrInvalid
+	}
+	return &ProtectedWorldAppender{messages: messages, client: client, authority: authorityTable}, nil
+}
+
+// Append requires a sealed World session, not caller-selected identity or account.
+// Append 要求密封的世界会话，不接收调用方选定的身份或账户。
+func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.WorldSendSession, route channel.WorldChannelKey, key string, envelope message.Envelope) (Receipt, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return Receipt{}, ErrUnknown
+	}
+	lookup, issued, deadline, valid := proof.StorageSnapshot()
+	digest, tenant, account := lookup.Keys()
+	if !valid || digest == (identity.SessionDigest{}) || !protectedActorValid(issued.Actor) || tenant != issued.Actor.Tenant ||
+		account != issued.Actor.Account || !route.Valid() || route.Tenant() != tenant || route.World() != issued.Actor.World ||
+		!protectedTimesValid(deadline, issued.ExpiresAt) || !time.Now().Before(deadline) {
+		return Receipt{}, identity.ErrUnauthenticated
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	write := &protectedWorldWrite{
+		authority: a.authority, client: a.client, digest: digest, issued: issued, deadline: deadline,
+	}
+	return a.messages.append(ctx, route, account.String(), key, envelope, write)
+}
+
+type protectedWorldWrite struct {
+	authority string
+	client    SessionAuthorityClient
+	digest    identity.SessionDigest
+	issued    identity.IssuedSession
+	deadline  time.Time
+}
+
+func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
+	issuedNames := map[string]string{
+		"#s": "schema", "#t": "tenant", "#a": "account", "#c": "character", "#w": "world",
+		"#g": "generation", "#r": "binding_revision", "#i": "issuer", "#u": "audience", "#e": "expires_ns", "#ttl": "ttl",
+	}
+	bindingNames := map[string]string{
+		"#s": "schema", "#t": "tenant", "#a": "account", "#c": "character", "#w": "world",
+		"#g": "generation", "#r": "binding_revision", "#v": "valid_ns", "#b": "active",
+	}
+	actor := p.issued.Actor
+	facts := func(schema string) map[string]types.AttributeValue {
+		item := protectedActorItem(actor)
+		return map[string]types.AttributeValue{
+			":s": protectedS(schema), ":t": item["tenant"], ":a": item["account"], ":c": item["character"],
+			":w": item["world"], ":g": item["generation"], ":r": item["binding_revision"],
+		}
+	}
+	issued := facts(issuedSchema)
+	issued[":i"] = protectedS(p.issued.Issuer.String())
+	issued[":u"] = protectedS(p.issued.Audience.String())
+	issued[":e"] = protectedInt(p.issued.ExpiresAt.UnixNano())
+	issued[":ttl"] = protectedUint(protectedCleanupSecond(p.issued.ExpiresAt))
+	binding := facts(bindingSchema)
+	binding[":v"] = protectedInt(p.deadline.UnixNano())
+	binding[":b"] = &types.AttributeValueMemberBOOL{Value: true}
+	return []types.TransactWriteItem{
+		{ConditionCheck: &types.ConditionCheck{
+			TableName: &p.authority, Key: protectedSessionKey(p.digest),
+			ConditionExpression:      aws.String("#s = :s AND #t = :t AND #a = :a AND #c = :c AND #w = :w AND #g = :g AND #r = :r AND #i = :i AND #u = :u AND #e = :e AND #ttl = :ttl"),
+			ExpressionAttributeNames: issuedNames, ExpressionAttributeValues: issued,
+		}},
+		{ConditionCheck: &types.ConditionCheck{
+			TableName: &p.authority, Key: protectedBindingKey(actor.Tenant, actor.Account),
+			ConditionExpression:      aws.String("#s = :s AND #t = :t AND #a = :a AND #c = :c AND #w = :w AND #g = :g AND #r = :r AND #v >= :v AND #b = :b"),
+			ExpressionAttributeNames: bindingNames, ExpressionAttributeValues: binding,
+		}},
+	}
+}
+
+func (p *protectedWorldWrite) token(prior string) string {
+	a := p.issued.Actor
+	return hash("protected-world-v1", prior, p.authority, hex.EncodeToString(p.digest[:]), a.Character.String(),
+		strconv.FormatUint(uint64(a.Generation), 10), strconv.FormatUint(a.Revision, 10), p.issued.Issuer.String(),
+		p.issued.Audience.String(), strconv.FormatInt(p.issued.ExpiresAt.UnixNano(), 10),
+		strconv.FormatInt(p.deadline.UnixNano(), 10))[:32]
+}
+
+func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route channel.WorldChannelKey, pk, intent, body string, writeErr error) (Receipt, error) {
+	var canceled *types.TransactionCanceledException
+	if errors.As(writeErr, &canceled) {
+		for _, reason := range canceled.CancellationReasons[:min(2, len(canceled.CancellationReasons))] {
+			if aws.ToString(reason.Code) == "ConditionalCheckFailed" {
+				return Receipt{}, identity.ErrUnauthenticated
+			}
+		}
+	}
+	// Confirm the receipt and the current session in the same serialization point.
+	// 在同一序列化读取点确认回执及当前会话。
+	sessionKey := protectedSessionKey(p.digest)
+	bindingKey := protectedBindingKey(p.issued.Actor.Tenant, p.issued.Actor.Account)
+	out, err := p.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: []types.TransactGetItem{
+		{Get: &types.Get{TableName: &p.authority, Key: sessionKey}},
+		{Get: &types.Get{TableName: &p.authority, Key: bindingKey}},
+		{Get: &types.Get{TableName: &table, Key: map[string]types.AttributeValue{"pk": str(pk), "sk": str(receiptSK)}}},
+	}}, singleAttempt)
+	if err != nil || ctx.Err() != nil || out == nil || len(out.Responses) != 3 || !time.Now().Before(p.deadline) {
+		return Receipt{}, ErrUnknown
+	}
+	session, se := readIssuedSession(out.Responses[0].Item, sessionKey)
+	binding, be := readProtectedBinding(out.Responses[1].Item, bindingKey)
+	if se != nil || be != nil {
+		if errors.Is(se, identity.ErrNoBinding) || errors.Is(be, identity.ErrNoBinding) {
+			return Receipt{}, identity.ErrUnauthenticated
+		}
+		return Receipt{}, ErrUnknown
+	}
+	if session != p.issued || binding.Actor != p.issued.Actor || !binding.Active || binding.ValidUntil.Before(p.deadline) {
+		return Receipt{}, identity.ErrUnauthenticated
+	}
+	if len(out.Responses[2].Item) == 0 {
+		return Receipt{}, classify(writeErr)
+	}
+	return replay(out.Responses[2].Item, route, pk, intent, body)
+}
