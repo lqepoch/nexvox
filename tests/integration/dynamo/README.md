@@ -135,7 +135,7 @@ path for a healthy authority. A third run enables an opt-in local freshness
 lease and interrupts only the remote target's generation-read call at the
 test's client boundary. DynamoDB remains the official AWS Emulator for all
 healthy reads. Without a notification or a new target command, the receiving
-instance closes its expired idle target. The other physical connections remain
+instance closes its expired idle target. The close is observed while a controlled authority read is still pending. The other physical connections remain
 usable; restoring the reader allows a new admission, never revival of the
 closed incarnation. The lease starts at the authoritative read's beginning,
 not its return, and cannot be renewed by a stale, unavailable, canceled, or

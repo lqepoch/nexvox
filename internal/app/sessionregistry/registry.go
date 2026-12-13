@@ -100,6 +100,7 @@ type Config struct {
 
 type group struct {
 	rotation    *list.Element
+	expiration  *list.Element
 	observedBan observedBanPolicy
 	floor       session.Generation
 	items       map[message.ID]*entry
@@ -139,7 +140,9 @@ type Registry struct {
 	leaseNow     func() time.Time
 	users        map[Principal]*group
 	rotation     list.List
+	expiration   list.List
 	sweeping     bool
+	expiring     bool
 }
 
 // Registration is an opaque handle for one reservation, not an authorization or credential.
@@ -227,6 +230,9 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	if g == nil {
 		g = &group{floor: before, observedBan: first.policy.policyStamp(), items: make(map[message.ID]*entry)}
 		g.rotation = r.rotation.PushBack(p)
+		if r.cfg.FreshnessLease != 0 {
+			g.expiration = r.expiration.PushBack(p)
+		}
 		r.users[p] = g
 	} else {
 		r.observeLocked(g, before)
@@ -322,6 +328,9 @@ func (r *Registry) removeLocked(g *group, e *entry) {
 	r.total--
 	if len(g.items) == 0 {
 		r.rotation.Remove(g.rotation)
+		if g.expiration != nil {
+			r.expiration.Remove(g.expiration)
+		}
 		delete(r.users, e.principal)
 	}
 }
