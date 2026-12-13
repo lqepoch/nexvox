@@ -29,3 +29,11 @@ explicit owned directory test profile. Before
 an external contract, separately define what a user-visible alias remap
 means for a brand-new retry submitted after the remap: current retry
 identity is canonical-participant-scoped, not alias-scoped.
+
+The internal self marker is an explicit acknowledgment of one exact
+currently readable message. It advances monotonically per canonical
+viewer, account incarnation, conversation, and bilateral visibility
+epoch. It rechecks the current history grant and exact stored witness in
+the write transaction. Its state is not peer-visible, not a delivery
+receipt, not an unread estimate, and not mounted by the command. A late
+provider outcome is not reported as success and is not retried automatically.
