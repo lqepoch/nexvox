@@ -14,10 +14,13 @@ import (
 	"time"
 
 	upstream "github.com/centrifugal/centrifuge"
+	"github.com/centrifugal/protocol"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
@@ -77,6 +80,9 @@ type ProtectedWorldConfig struct {
 	// LocalRegistry optionally uses the same owner as authoritative generation revocation.
 	// LocalRegistry 可选地使用与权威代次撤销相同的所有者。
 	LocalRegistry *sessionregistry.Registry
+	// Audience opts an exact protected route into revisioned subscription and write fencing.
+	// Audience 为单个确切受保护路由启用版本化订阅与写出栅栏。
+	Audience *worldruntime.AudienceOwner
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -158,14 +164,27 @@ func New(cfg Config) (*Adapter, error) {
 			cfg.AuthorizeSubscribe != nil || hasTypedSubscribe(&cfg) || cfg.AttachBroker != nil {
 			return nil, errors.New("centrifuge: protected world authentication requires exclusive configuration")
 		}
+		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
+			return nil, errors.New("centrifuge: protected audience requires a freshness registry")
+		}
 	} else if cfg.Authenticate == nil {
 		return nil, errors.New("centrifuge: authentication callback is required")
 	}
-	node, err := upstream.New(upstream.Config{
+	nodeConfig := upstream.Config{
 		ClientQueueMaxSize: 64 * 1024,
 		ClientChannelLimit: 32,
 		ChannelMaxLength:   maxChannelSize,
-	})
+	}
+	if protected.Audience != nil {
+		nodeConfig.ChannelMaxLength = worldruntime.MaxAudienceTopicBytes
+		// The pinned transport only retains queue channel metadata with an explicit namespace callback.
+		// 锁定的传输实现只有配置显式命名空间回调时才保留队列频道元数据。
+		nodeConfig.Metrics = upstream.MetricsConfig{
+			RegistererGatherer:       prometheus.NewRegistry(),
+			GetChannelNamespaceLabel: func(string) string { return "protected-world" },
+		}
+	}
+	node, err := upstream.New(nodeConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +202,9 @@ func New(cfg Config) (*Adapter, error) {
 		}
 	}
 	if protected.Bind != nil {
-		node.OnTransportWrite(protectedTransportWrite)
+		node.OnTransportWrite(func(client *upstream.Client, event upstream.TransportWriteEvent) bool {
+			return protectedAudienceWrite(protected.Audience, event) && protectedTransportWrite(client, event)
+		})
 	}
 	node.OnConnecting(func(ctx context.Context, event upstream.ConnectEvent) (upstream.ConnectReply, error) {
 		if event.Token == "" {
@@ -411,7 +432,17 @@ func authorizeProtectedWorld(ctx, owner context.Context, protected ProtectedWorl
 	if e.Type != upstream.SubscriptionTypeStream || e.Positioned || e.Recoverable || e.JoinLeave {
 		return upstream.ErrorPermissionDenied
 	}
-	key, err := parseWorldTopic(e.Channel)
+	var key channel.WorldChannelKey
+	var revision uint64
+	var err error
+	if protected.Audience == nil {
+		key, err = parseWorldTopic(e.Channel)
+	} else {
+		key, revision, err = worldruntime.ParseAudienceTopic(e.Channel)
+		if err == nil && protected.Audience.Revision(key) != revision {
+			return upstream.ErrorPermissionDenied
+		}
+	}
 	initial, sealed := ref.Initial()
 	if err != nil || !sealed || key.Tenant() != initial.Actor.Tenant || key.World() != initial.Actor.World {
 		return upstream.ErrorPermissionDenied
@@ -427,10 +458,26 @@ func authorizeProtectedWorld(ctx, owner context.Context, protected ProtectedWorl
 	}
 	deadline, bounded := ctx.Deadline()
 	now := time.Now()
-	if !bounded || !now.Before(deadline) || !now.Before(active.ExpiresAt) {
+	if !bounded || !now.Before(deadline) || !now.Before(active.ExpiresAt) ||
+		(protected.Audience != nil && protected.Audience.Revision(key) != revision) {
 		return upstream.ErrorPermissionDenied
 	}
 	return nil
+}
+
+func protectedAudienceWrite(owner *worldruntime.AudienceOwner, event upstream.TransportWriteEvent) bool {
+	if owner == nil {
+		return true
+	}
+	switch event.FrameType {
+	case protocol.FrameTypePushPublication:
+		route, revision, err := worldruntime.ParseAudienceTopic(event.Channel)
+		return err == nil && owner.Revision(route) == revision
+	case protocol.FrameTypePushMessage, protocol.FrameTypePushJoin, protocol.FrameTypePushLeave:
+		return false
+	default:
+		return true
+	}
 }
 
 // authorizeStream selects an exact wire namespace, then asks its own authority.

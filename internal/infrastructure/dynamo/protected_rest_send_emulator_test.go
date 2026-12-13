@@ -23,6 +23,9 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/send"
+	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
+	"github.com/lqepoch/nexvox/internal/app/sessionrevocation"
+	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
@@ -145,6 +148,14 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	revocationOwner, err := NewLocalProtectedRevocationOwner(authorityTable, client, actor, sessionrevocation.Config{
+		AuthorityTimeout: time.Second, ReconcileTimeout: time.Second,
+		Registry: sessionregistry.Config{GlobalLimit: 4, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second,
+			RetryDelay: time.Second, FreshnessLease: 3 * time.Second, Now: time.Now},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var allowed atomic.Bool
 	allowed.Store(true)
 	cert, trust := ownedProtectedTLS(t)
@@ -154,6 +165,23 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	}
 	hostCtx, stopHost := context.WithCancel(ctx)
 	defer stopHost()
+	var holdRead atomic.Bool
+	entered, left := make(chan struct{}, 1), make(chan struct{}, 1)
+	readAudience := func(readCtx context.Context, requested channel.WorldChannelKey) (worldruntime.AudienceObservation, error) {
+		if !holdRead.Load() {
+			return worldSubs.Observe(readCtx, requested)
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-readCtx.Done()
+		select {
+		case left <- struct{}{}:
+		default:
+		}
+		return worldruntime.AudienceObservation{}, readCtx.Err()
+	}
 	host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
 		Accounts: durableProtectedAccountFixture{cognito.verifier, directory}, Sessions: authority,
 		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
@@ -162,6 +190,10 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		Authorize:   worldSubs.Authorize,
 		Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
+		LocalRevocations: revocationOwner,
+		IdleRecheck:      &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 4},
+		WorldAudience: &protectedruntime.WorldAudienceConfig{Route: route, Read: readAudience,
+			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond}},
 		WorldSend: &protectedruntime.WorldSendConfig{
 			Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
 				if !allowed.Load() || subject != actor || requested != route {
@@ -228,7 +260,7 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if err := json.Unmarshal(post(httpapi.ProtectedExchangePath, cognito.token, "", `{"characterId":"protected-character"}`, http.StatusCreated), &issued); err != nil || issued.Token == "" {
 		t.Fatal("the Cognito-to-protected-session exchange did not issue a bearer")
 	}
-	topic, err := adapter.WorldTopic(route)
+	topic, err := worldruntime.AudienceTopic(route, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,8 +274,11 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if socket.SetReadDeadline(time.Now().Add(5*time.Second)) != nil || socket.SetWriteDeadline(time.Now().Add(5*time.Second)) != nil {
 		t.Fatal("could not bound the owned protected WSS")
 	}
+	var id uint32
 	command := func(cmd *protocol.Command) *protocol.Reply {
 		t.Helper()
+		id++
+		cmd.Id = id
 		frame, err := protocol.NewJSONCommandEncoder().Encode(cmd)
 		if err != nil || socket.WriteMessage(websocket.TextMessage, frame) != nil {
 			t.Fatal("could not submit a native JSON command", err)
@@ -261,25 +296,41 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if connected := command(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: issued.Token}}); connected.Error != nil || connected.Connect == nil {
 		t.Fatal("Cognito-backed protected WSS did not admit the active session")
 	}
-	subscribe := func(id uint32, allow bool) {
+	subscribe := func(name string, allow bool) {
 		t.Helper()
-		got := command(&protocol.Command{Id: id, Subscribe: &protocol.SubscribeRequest{Channel: topic}})
-		if allow != (got.Error == nil && got.Subscribe != nil) || (!allow && got.Error == nil) {
-			t.Fatal("fresh World subscription did not follow the explicit provider grant")
+		wait := time.NewTicker(20 * time.Millisecond)
+		defer wait.Stop()
+		until := time.NewTimer(2 * time.Second)
+		defer until.Stop()
+		for {
+			got := command(&protocol.Command{Subscribe: &protocol.SubscribeRequest{Channel: name}})
+			if allow == (got.Error == nil && got.Subscribe != nil) && (allow || got.Error != nil) {
+				return
+			}
+			if !allow {
+				t.Fatal("unauthorized revision unexpectedly subscribed")
+			}
+			select {
+			case <-wait.C:
+			case <-until.C:
+				t.Fatal("protected runtime did not observe the expected revision")
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
 		}
 	}
-	subscribe(2, false)
+	subscribe(topic, false)
 	setWorldGrant(1, true)
-	subscribe(3, true)
+	subscribe(topic, true)
 	if unsubscribed := command(&protocol.Command{Id: 4, Unsubscribe: &protocol.UnsubscribeRequest{Channel: topic}}); unsubscribed.Error != nil {
 		t.Fatal("could not leave the protected channel")
 	}
 	setWorldGrant(2, false)
-	subscribe(5, false)
+	subscribe(topic, false)
 	if _, err := liveOwner.Set(ctx, 1, true); !errors.Is(err, ErrConflict) {
 		t.Fatal("a stale subscription revision was allowed to overwrite the disabled grant", err)
 	}
-	subscribe(6, false)
+	subscribe(topic, false)
 	type grantUpdate struct {
 		revision uint64
 		err      error
@@ -307,7 +358,20 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		t.Fatal("concurrent grant owners did not enforce one winning revision")
 	}
 	setWorldGrant(4, true)
-	subscribe(7, true)
+	currentTopic, err := worldruntime.AudienceTopic(route, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribe(currentTopic, true)
+	subscribe(topic, false)
+	legacy, err := adapter.WorldTopic(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribe(legacy, false)
+	if out := command(&protocol.Command{Publish: &protocol.PublishRequest{Channel: currentTopic, Data: []byte(`"must-not-publish"`)}}); out.Error == nil {
+		t.Fatal("the granted audience opened the client publish path")
+	}
 	otherRoom, _ := channel.ParseChannelID("not-allowed")
 	otherRoute, _ := channel.NewWorldChannelKey(tenant, world, otherRoom)
 	malformed := protectedWorldSubscriptionKey(otherRoute)
@@ -317,7 +381,7 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authorityTable, Item: malformed}); err != nil {
 		t.Fatal("could not seed the deliberately malformed sibling grant", err)
 	}
-	otherTopic, err := adapter.WorldTopic(otherRoute)
+	otherTopic, err := worldruntime.AudienceTopic(otherRoute, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,5 +452,25 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if strings.Contains(string(stale), receipt.ID) {
 		t.Fatal("revoked application session disclosed the old receipt")
 	}
-	t.Log("Cognito PKCE identity exchanged to an opaque session and used the fenced REST send policy")
+	// This probe owns the audience reader separately from the peer's WebSocket close handshake.
+	// 此探针单独验证观众读取器，不依赖对端完成 WebSocket 关闭握手。
+	if err := socket.Close(); err != nil {
+		t.Fatal("could not release the owned WebSocket before the reader drain", err)
+	}
+	holdRead.Store(true)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("owned audience reader did not enter the cancellation probe")
+	}
+	stopHost()
+	if err := host.Wait(); err != nil {
+		t.Fatal("owned host did not drain the audience reader", err)
+	}
+	select {
+	case <-left:
+	default:
+		t.Fatal("host Wait returned before the owned reader exited")
+	}
+	t.Log("Cognito PKCE identity exchanged to an opaque session, with revisioned WSS and independent fenced REST")
 }
