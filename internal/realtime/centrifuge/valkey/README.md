@@ -33,7 +33,7 @@ owner and an intact slot map. Fresh NexVox nodes and WebSocket subscriptions
 then prove new routing on moved and unchanged ranges. No abrupt failure, old
 client recovery, in-flight survival or capacity guarantee is asserted.
 
-## Retained application instances remain unqualified
+## Retained application instances in sharded mode remain unqualified
 
 A bounded diagnostic trial kept the same two idle NexVox application instances
 through the planned local mTLS handoff. After all four Valkey peers agreed on
@@ -58,3 +58,22 @@ connections before requesting the ordinary role handoff. After all Valkey peers
 agree, fresh hosts prove new messages on the same moved and control routes.
 This verifies the tested maintenance order, not continuity of old sockets,
 in-flight drain, a production runbook qualification, or an outage SLO.
+
+
+## Ordinary Pub/Sub during a planned TLS cluster handoff
+
+Run the separate ordinary-mode case on Linux amd64 with the same pinned
+native executable, without changing any runtime default:
+
+```text
+NEXVOX_VALKEY_TLS_CLUSTER_SERVER=/absolute/path/to/valkey-server go test -mod=readonly -race -v ./internal/realtime/centrifuge/valkey -run '^TestLocalValkeyTLSOrdinaryRetainedHandoff$' -count=3 -timeout=85s
+```
+
+Both NexVox applications and an old subscription stay up throughout a
+coordinated role-and-slot handoff. Test publications are witnessed before the
+handoff, on the retained socket afterward, on a newly connected socket with a
+new subscription, and then on both sockets subscribed to the same route.
+On the pinned Centrifuge v0.40.1 and Valkey 9.2.2, three local race runs
+passed. The demoted primary hosted the witnessed ordinary subscription
+before handoff in two of those runs. This is not a sharded Pub/Sub recovery
+fix, abrupt failure test, capacity measurement or production adoption.
