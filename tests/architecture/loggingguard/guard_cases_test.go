@@ -18,7 +18,7 @@ func TestGuardSyntaxCases(t *testing.T) {
 			func main(){devhost.Run(ctx,args,os.Stdout,os.Stderr,os.LookupEnv)}`, 0},
 		{"selected-mode-fixed-error", "cmd/nexvox/main.go", `package p; import ("fmt"; "os")
 			func main(){run(ctx,args,os.Stdout,os.Stderr)}
-			func runInput(errOut any){fmt.Fprintln(errOut,"runtime mode unavailable; currently supported: local, protected-emulator")}`, 0},
+			func runInput(errOut any){fmt.Fprintln(errOut,"runtime mode unavailable; currently supported: local, protected-emulator, receiver-gateway")}`, 0},
 		{"selected-mode-unsafe-error", "cmd/nexvox/main.go", `package p; import "fmt"; func runInput(errOut any){fmt.Fprintln(errOut,raw)}`, 1},
 		{"shared-host-handshake-and-discard", "internal/platform/devhost/main.go", `package p; import("fmt"; "net/http"; "io"; x "log")
 			func run(){_=http.Server{ErrorLog:x.New(io.Discard,"",0)}; fmt.Fprintln(output,"http://"+address)}`, 0},
