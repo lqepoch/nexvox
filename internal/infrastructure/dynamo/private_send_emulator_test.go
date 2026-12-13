@@ -22,9 +22,10 @@ import (
 
 type interceptedPrivateSend struct {
 	SessionAuthorityClient
-	before     func(context.Context)
-	loseResult bool
-	inspect    func(*dynamodb.TransactWriteItemsInput)
+	before            func(context.Context)
+	loseResult        bool
+	inspect           func(*dynamodb.TransactWriteItemsInput)
+	beforeHistoryBody func(context.Context)
 }
 
 func (w *interceptedPrivateSend) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
@@ -50,12 +51,25 @@ func (w *interceptedPrivateSend) TransactWriteItems(ctx context.Context, in *dyn
 	return out, err
 }
 
+func (w *interceptedPrivateSend) TransactGetItems(ctx context.Context, in *dynamodb.TransactGetItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactGetItemsOutput, error) {
+	if run := w.beforeHistoryBody; run != nil {
+		for _, item := range in.TransactItems {
+			if item.Get != nil && getString(item.Get.Key, "sk") == "MESSAGE" {
+				w.beforeHistoryBody = nil
+				run(ctx)
+				break
+			}
+		}
+	}
+	return w.SessionAuthorityClient.TransactGetItems(ctx, in, opts...)
+}
+
 func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires the signed owned AWS Emulator")
 	}
 	credential := ownedEmulatorAccessToken(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 22*time.Second)
 	defer cancel()
 	client, closeTransport, err := localfixture.Client(os.Getenv("NEXVOX_DYNAMO_LOCAL_PORT"))
 	if err != nil {
@@ -282,7 +296,108 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	if err != nil || first.ID.String() == "" {
 		t.Fatal("owned exact private send did not commit", err)
 	}
-	count(5)
+	count(7)
+	// The accepted send happened before the recipient had any issued session.
+	// 该消息被接收时，接收者尚未获得任何已签发会话。
+	authorityRows, err := client.Scan(ctx, &dynamodb.ScanInput{TableName: &authorityTable, ConsistentRead: aws.Bool(true)})
+	if err != nil || authorityRows == nil || len(authorityRows.LastEvaluatedKey) != 0 {
+		t.Fatal("could not confirm the owned receiver was offline", err)
+	}
+	for _, item := range authorityRows.Items {
+		if getString(item, "schema") == issuedSchema && getString(item, "account") == bob.Account() {
+			t.Fatal("receiver had an issued session before offline acceptance")
+		}
+	}
+	bobLogin := ownedEmulatorAccessToken(t)
+	bobActor := actor("bob", "bob-character")
+	seedActor(ctx, bobActor)
+	bobExternal := identity.IssuerSubject{Issuer: bobLogin.identity.Issuer, Subject: bobLogin.identity.Subject}
+	bobTag, err := privateCognitoTag(bobExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobDirectory := privateSenderDirectoryKey(tenant, bobTag)
+	bobDirectory["schema"], bobDirectory["tenant"], bobDirectory["directory_tag"], bobDirectory["account"], bobDirectory["incarnation"] =
+		str(privateSenderDirectorySchema), str(tenant.String()), str(bobTag.String()), str(bob.Account()), str(peerIncarnation.String())
+	bobDirectory["revision"], bobDirectory["active"] = protectedUint(1), &types.AttributeValueMemberBOOL{Value: true}
+	put(ctx, authorityTable, bobDirectory)
+	bobResolver, err := NewPrivateCognitoDirectory(authority, bobExternal.Issuer, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobAuth, err := identity.StartCognitoLocal(ctx, identity.Config{
+		Cognito: cognito.Config{Issuer: bobExternal.Issuer, ClientID: bobLogin.clientID, RequiredScopes: []string{testCognitoScope}, MaxKeyAge: time.Minute},
+		Tenant:  tenant, Resolver: bobResolver, RefreshInterval: 20 * time.Second, RefreshTimeout: time.Second,
+		BindingTimeout: time.Second, MaxBindingAge: 30 * time.Second,
+	}, bobLogin.emulator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stop, done := context.WithTimeout(context.Background(), time.Second)
+		defer done()
+		if err := bobAuth.Close(stop); err != nil {
+			t.Error(err)
+		}
+	})
+	bobSessions, err := identity.NewPrivateAnchorSessions(bobAuth, authority, identity.SessionConfig{
+		Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobToken, _, err := bobSessions.Exchange(ctx, bobLogin.token, bobActor.Character)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobRef, err := bobSessions.Bind(ctx, bobToken.Reveal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := NewPrivateHistory(authority, messageTable, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceRef, _ := privatepolicy.ParsePeerReference("alice-history-reference")
+	writeAliceAlias := func(revision uint64, account string) {
+		row := privatePeerAliasKey(tenant, aliceRef)
+		row["schema"], row["tenant"], row["reference"], row["account"], row["incarnation"] =
+			str(privatePeerAliasSchema), str(tenant.String()), str(aliceRef.String()), str(account), str(actorIncarnation.String())
+		row["revision"], row["active"] = protectedUint(revision), &types.AttributeValueMemberBOOL{Value: true}
+		put(ctx, authorityTable, row)
+	}
+	writeAliceAlias(1, alice.Account())
+	grantHistory := func(call context.Context, revision uint64, allow bool) {
+		row := privateHistoryGrantKey(bob, alice)
+		row["schema"], row["tenant"], row["viewer"], row["peer"] =
+			str(privateHistoryGrantSchema), str(tenant.String()), str(bob.Account()), str(alice.Account())
+		row["viewer_incarnation"], row["peer_incarnation"], row["revision"], row["allowed"] =
+			str(peerIncarnation.String()), str(actorIncarnation.String()), protectedUint(revision), &types.AttributeValueMemberBOOL{Value: allow}
+		put(call, authorityTable, row)
+	}
+	denyHistory := func() {
+		t.Helper()
+		if got, err := history.ReadPoint(ctx, bobRef, pair, bob, aliceRef, 1); !errors.Is(err, privatemessage.ErrDenied) || got != (PrivateHistoryResult{}) {
+			t.Fatal("an unauthorized private history point disclosed a result", err)
+		}
+		if got, err := history.ReadLatest(ctx, bobRef, pair, bob, aliceRef); !errors.Is(err, privatemessage.ErrDenied) || got != (PrivateHistoryResult{}) {
+			t.Fatal("an unauthorized private history preview disclosed its latest result", err)
+		}
+	}
+	denyHistory()
+	grantHistory(ctx, 1, true)
+	if got, err := history.ReadLatest(ctx, bobRef, pair, bob, aliceRef); err != nil || got.ID != first.ID || got.Ordinal != 1 || got.Body != request.Body {
+		t.Fatal("a fresh receiver could not read the exact offline message", err)
+	}
+	w.beforeHistoryBody = func(call context.Context) { grantHistory(call, 2, false) }
+	denyHistory()
+	if w.beforeHistoryBody != nil {
+		t.Fatal("the release authorization race did not reach the body transaction")
+	}
+	grantHistory(ctx, 3, true)
+	writeAliceAlias(2, "not-alice")
+	denyHistory()
+	writeAliceAlias(3, alice.Account())
 	if again, err := sender.Send(ctx, reference, peerRef, request); err != nil || again != first {
 		t.Fatal("replay did not return the exact prior receipt", err)
 	}
@@ -290,8 +405,10 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		t.Fatal("changed content did not conflict", err)
 	}
 	setBlock(ctx, bob, alice, 2, true)
+	denyHistory()
 	denied(request)
 	setBlock(ctx, bob, alice, 3, false)
+	denyHistory()
 	setBlock(ctx, alice, bob, 2, true)
 	denied(req("blocked", "must not persist"))
 	setBlock(ctx, alice, bob, 3, false)
@@ -315,7 +432,7 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	if got, err := sender.Send(ctx, reference, peerRef, uncertain); !errors.Is(err, privatemessage.ErrUnconfirmed) || got.ID.String() != "" || w.loseResult {
 		t.Fatal("the late confirmed provider response produced a success", err)
 	}
-	count(8)
+	count(12)
 	if got, err := sender.Send(ctx, reference, peerRef, uncertain); err != nil || got.ID.String() == "" || got.ID == first.ID {
 		t.Fatal("fresh replay could not resolve the previously ambiguous acceptance", err)
 	}
@@ -325,9 +442,57 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		t.Fatal("the forward locator was not readable", err)
 	}
 	locator, err := readPrivateLocator(pair, privatePairEpochFor(pair, alice, actorIncarnation, peerIncarnation), pairMap.Item)
-	if err != nil || locator.create {
-		t.Fatal("the pair did not retain its original locator", err)
+	if err != nil || locator.create || locator.ordinal != 2 {
+		t.Fatal("the pair did not retain its locator and one ordinal per accepted message", err)
 	}
+	assertPointers := func(want int) {
+		t.Helper()
+		for _, view := range []privateHistoryPointer{
+			{viewer: alice, incarnation: actorIncarnation, locator: locator.id},
+			{viewer: bob, incarnation: peerIncarnation, locator: locator.id},
+		} {
+			rows, err := client.Query(ctx, &dynamodb.QueryInput{TableName: &messageTable, ConsistentRead: aws.Bool(true),
+				KeyConditionExpression: aws.String("pk = :pk"), ExpressionAttributeValues: map[string]types.AttributeValue{":pk": view.key()["pk"]},
+				Limit: aws.Int32(int32(want + 1)),
+			})
+			if err != nil || rows == nil || len(rows.Items) != want || len(rows.LastEvaluatedKey) != 0 {
+				t.Fatal("the participant did not have the exact number of committed history pointers", err)
+			}
+			for i, row := range rows.Items {
+				view.ordinal = uint64(i + 1)
+				if !protectedExactKey(row, view.key()) || getString(row, "schema") != privateHistoryPointerSchema ||
+					getString(row, "viewer") != view.viewer.Account() || protectedReadUint(row["ordinal"]) != view.ordinal ||
+					protectedReadUint(row["first_block_revision"]) == 0 || protectedReadUint(row["second_block_revision"]) == 0 {
+					t.Fatal("the provider did not preserve exact participant commit ordering or stored moderation versions")
+				}
+			}
+		}
+	}
+	assertPointers(2)
+	competitorAuthority, err := NewSessionAuthority(authorityTable, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	competitor, err := NewPrivateSend(competitorAuthority, messageTable, tenant, writer, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleOrder := req("ordinal-contended", "second transaction must refresh its ordinal")
+	w.before = func(call context.Context) {
+		if receipt, err := competitor.Send(call, reference, peerRef, req("ordinal-winner", "the competing real provider write")); err != nil || receipt.ID.String() == "" {
+			t.Fatal("the competing provider transaction did not advance commit order", err)
+		}
+	}
+	if receipt, err := sender.Send(ctx, reference, peerRef, staleOrder); !errors.Is(err, privatemessage.ErrUnconfirmed) || receipt.ID.String() != "" {
+		t.Fatal("the stale ordinal generated acceptance or overwrote the winning pointer", err)
+	}
+	assertPointers(3)
+	count(17)
+	if receipt, err := sender.Send(ctx, reference, peerRef, staleOrder); err != nil || receipt.ID.String() == "" {
+		t.Fatal("a fresh authorized retry could not use the next commit ordinal", err)
+	}
+	assertPointers(4)
+	count(22)
 	reverseKey := privateReverseKey(pair, locator.id)
 	reverse, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &messageTable, Key: reverseKey, ConsistentRead: aws.Bool(true)})
 	if err != nil || reverse == nil || len(reverse.Item) == 0 {
@@ -344,7 +509,7 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	if got, err := sender.Send(ctx, reference, peerRef, req("wrong-reverse", "must not persist")); !errors.Is(err, privatemessage.ErrUnconfirmed) || got.ID.String() != "" {
 		t.Fatal("a mismatched reverse locator permitted durable acceptance", err)
 	}
-	count(8)
+	count(22)
 	put(ctx, messageTable, reverse.Item)
 	w.before = func(call context.Context) { setSenderDirectory(call, 3) }
 	denied(req("sender-mapping-race", "must not persist"))
@@ -371,6 +536,6 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	setPeerAccount(ctx, 4, true)
 	setPeerAlias(ctx, 4, bob.Account())
 	denied(req("old-conversation-incarnation", "must not persist"))
-	count(8)
+	count(22)
 	t.Log("Real DynamoDB committed one receipt and intent, resolved replay, and denied bilateral, recipient and sender transaction races")
 }

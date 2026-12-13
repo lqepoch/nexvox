@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -54,7 +55,7 @@ func (s *PrivateSend) Send(ctx context.Context, reference identity.SessionRefere
 	ctx, stop := context.WithTimeout(ctx, requestBudget)
 	defer stop()
 	scope := req.Scope
-	proof, err := reference.PrivateSendFence(ctx, scope.Pair)
+	proof, err := reference.PrivatePairFence(ctx, scope.Pair)
 	if err != nil {
 		return privatemessage.Receipt{}, privatemessage.ErrDenied
 	}
@@ -242,11 +243,15 @@ func (a *privateSendAttempt) AppendPrivate(ctx context.Context, record privateme
 	scope := a.req.Scope
 	key := "TENANT#" + scope.Pair.Tenant().String() + "#PRIVATE-SEND#" + hex.EncodeToString(record.Key[:])
 	content := hex.EncodeToString(record.ContentHash[:])
+	if a.locator.ordinal == math.MaxUint64 {
+		return privatemessage.Receipt{}, privatemessage.ErrUnconfirmed
+	}
+	ordinal := a.locator.ordinal + 1
 	row := func(pk, sk, schema string) map[string]types.AttributeValue {
 		return map[string]types.AttributeValue{"pk": str(pk), "sk": str(sk), "schema": str(schema),
 			"tenant": str(scope.Pair.Tenant().String()), "sender": str(scope.Actor.Account()), "recipient": str(scope.Peer.Account()),
 			"message_id": str(a.id.String()), "content_hash": str(content), "accepted_at": str(a.grant.ObservedAt.UTC().Format(time.RFC3339Nano)),
-			"locator": str(a.locator.id.String()), "sender_incarnation": str(a.anchor.incarnation.String()), "peer_incarnation": str(a.peer.alias.incarnation.String())}
+			"locator": str(a.locator.id.String()), "ordinal": protectedUint(ordinal), "sender_incarnation": str(a.anchor.incarnation.String()), "peer_incarnation": str(a.peer.alias.incarnation.String())}
 	}
 	receipt := row(key, "ACCEPTED", privateSendReceiptSchema)
 	messageRow := row(recipientPrivateMessageKey(scope.Peer, a.id), "MESSAGE", privateSendMessageSchema)
@@ -266,8 +271,12 @@ func (a *privateSendAttempt) AppendPrivate(ctx context.Context, record privateme
 	if len(conditions) != 11 || a.locator.id.String() == "" {
 		return privatemessage.Receipt{}, privatemessage.ErrDenied
 	}
-	write := append(conditions, privateLocatorWrites(table, scope.Pair, a.pairEpoch, a.locator)...)
+	write := append(conditions, privateLocatorWrites(table, scope.Pair, a.pairEpoch, a.locator, true)...)
 	write = append(write, privateSendCreate(table, messageRow), privateSendCreate(table, receipt), privateSendCreate(table, intent))
+	visibility := [2]uint64{a.blocks.directions[0].revision, a.blocks.directions[1].revision}
+	for _, access := range a.privateHistoryViews(ordinal, a.id, a.locator.id) {
+		write = append(write, privateSendCreate(table, access.row(visibility)))
+	}
 	out, err := s.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: write}, singleAttempt)
 	if ctx.Err() != nil || !time.Now().Before(a.grant.ValidUntil) {
 		return privatemessage.Receipt{}, privatemessage.ErrUnconfirmed
@@ -315,7 +324,7 @@ func (a *privateSendAttempt) reconcile(ctx context.Context, record privatemessag
 	digestBytes, digestErr := hex.DecodeString(digest)
 	locatorID, locatorErr := message.ParseID(getString(p, "locator"))
 	if err != nil || stampErr != nil || accepted.IsZero() || digestErr != nil || len(digestBytes) != 32 ||
-		locatorErr != nil || len(p) != 12 ||
+		locatorErr != nil || protectedReadUint(p["ordinal"]) == 0 || len(p) != 13 ||
 		!protectedExactKey(p, k) || getString(p, "schema") != privateSendReceiptSchema ||
 		getString(p, "tenant") != scope.Pair.Tenant().String() || getString(p, "sender") != scope.Actor.Account() ||
 		getString(p, "recipient") != scope.Peer.Account() ||
@@ -324,12 +333,12 @@ func (a *privateSendAttempt) reconcile(ctx context.Context, record privatemessag
 	}
 	// Recheck current permission together with the exact prior immutable receipt and intent.
 	// 在核验原有不可变回执及意图的同时，重新核验当前权限。
-	baseNames := map[string]string{"#s": "schema", "#t": "tenant", "#a": "sender", "#p": "recipient", "#i": "message_id", "#h": "content_hash", "#time": "accepted_at", "#l": "locator", "#si": "sender_incarnation", "#pi": "peer_incarnation"}
+	baseNames := map[string]string{"#s": "schema", "#t": "tenant", "#a": "sender", "#p": "recipient", "#i": "message_id", "#h": "content_hash", "#time": "accepted_at", "#l": "locator", "#ord": "ordinal", "#si": "sender_incarnation", "#pi": "peer_incarnation"}
 	values := func(schema string) map[string]types.AttributeValue {
 		return map[string]types.AttributeValue{":s": str(schema), ":t": p["tenant"], ":a": p["sender"], ":p": p["recipient"],
-			":i": p["message_id"], ":h": p["content_hash"], ":time": p["accepted_at"], ":l": p["locator"], ":si": p["sender_incarnation"], ":pi": p["peer_incarnation"]}
+			":i": p["message_id"], ":h": p["content_hash"], ":time": p["accepted_at"], ":l": p["locator"], ":ord": p["ordinal"], ":si": p["sender_incarnation"], ":pi": p["peer_incarnation"]}
 	}
-	const match = "#s=:s AND #t=:t AND #a=:a AND #p=:p AND #i=:i AND #h=:h AND #time=:time AND #l=:l AND #si=:si AND #pi=:pi"
+	const match = "#s=:s AND #t=:t AND #a=:a AND #p=:p AND #i=:i AND #h=:h AND #time=:time AND #l=:l AND #ord=:ord AND #si=:si AND #pi=:pi"
 	messageValues := values(privateSendMessageSchema)
 	messageNames := make(map[string]string, len(baseNames)+1)
 	for k, v := range baseNames {
@@ -349,7 +358,7 @@ func (a *privateSendAttempt) reconcile(ctx context.Context, record privatemessag
 	}
 	intentNames["#receipt"] = "receipt_key"
 	intentKey := "TENANT#" + scope.Pair.Tenant().String() + "#PRIVATE-INTENT#" + id.String()
-	verify := append(conditions, privateLocatorWrites(table, scope.Pair, a.pairEpoch, privateLocator{id: locatorID})...)
+	verify := append(conditions, privateLocatorWrites(table, scope.Pair, a.pairEpoch, privateLocator{id: locatorID}, false)...)
 	verify = append(verify,
 		types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{
 			TableName: &table, Key: k, ConditionExpression: aws.String(match), ExpressionAttributeNames: baseNames, ExpressionAttributeValues: values(privateSendReceiptSchema),
@@ -363,6 +372,9 @@ func (a *privateSendAttempt) reconcile(ctx context.Context, record privatemessag
 			ConditionExpression: aws.String(messageMatch), ExpressionAttributeNames: messageNames, ExpressionAttributeValues: messageValues,
 		}},
 	)
+	for _, access := range a.privateHistoryViews(protectedReadUint(p["ordinal"]), id, locatorID) {
+		verify = append(verify, access.condition(table))
+	}
 	out, err := client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: verify}, singleAttempt)
 	if ctx.Err() != nil || !time.Now().Before(a.grant.ValidUntil) {
 		return privatemessage.Receipt{}, privatemessage.ErrUnconfirmed

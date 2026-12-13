@@ -119,10 +119,10 @@ func TestProtectedSessionUsesOpaqueBearerAndExactAuthority(t *testing.T) {
 	differentPair, _ := channel.NewPrivatePair(sender, otherPeer)
 	unrelated, _ := channel.NewPrivatePair(peer, otherPeer)
 	readsBefore := store.reads
-	if _, err := ref.PrivateSendFence(t.Context(), unrelated); err != ErrUnauthenticated || store.reads != readsBefore {
+	if _, err := ref.PrivatePairFence(t.Context(), unrelated); err != ErrUnauthenticated || store.reads != readsBefore {
 		t.Fatal("foreign private pair reached the authority")
 	}
-	proof, err := ref.PrivateSendFence(t.Context(), pair)
+	proof, err := ref.PrivatePairFence(t.Context(), pair)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestProtectedSessionUsesOpaqueBearerAndExactAuthority(t *testing.T) {
 	}
 	before := store.binding
 	store.binding.Actor.Generation++
-	if stale, err := ref.PrivateSendFence(t.Context(), pair); err != ErrUnauthenticated || stale != (PrivateSendSession{}) {
+	if stale, err := ref.PrivatePairFence(t.Context(), pair); err != ErrUnauthenticated || stale != (PrivatePairSession{}) {
 		t.Fatal("a stale generation acquired a fresh private send proof")
 	}
 	store.binding = before
