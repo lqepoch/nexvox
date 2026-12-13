@@ -87,6 +87,9 @@ type Config struct {
 	ConcurrentNotify int
 	Timeout          time.Duration
 	RetryDelay       time.Duration
+	// FreshnessLease optionally bounds local use of each admitted registration without a fresh authority read.
+	// FreshnessLease 可选限制每次已准入登记在缺少新权威读取时的本地使用时间。
+	FreshnessLease time.Duration
 	// Now provides a trusted wall-clock sample; rollback suspends local validation.
 	// It runs without the registry lock and should return promptly. A delayed
 	// sample older than a concurrently committed sample is conservatively rejected.
@@ -113,6 +116,7 @@ type entry struct {
 	notifying   bool
 	released    bool
 	nextAttempt time.Time
+	freshUntil  time.Time
 }
 
 // Registry stores bounded local, non-durable connection state. Its shared clock
@@ -132,6 +136,7 @@ type Registry struct {
 	total        int
 	inFlight     int
 	clockFloor   time.Time
+	leaseNow     func() time.Time
 	users        map[Principal]*group
 	rotation     list.List
 	sweeping     bool
@@ -150,10 +155,11 @@ func New(authority GenerationAuthority, cfg Config) (*Registry, error) {
 	if authority == nil || cfg.Now == nil || cfg.GlobalLimit < 1 || cfg.GlobalLimit > maxGlobal ||
 		cfg.PerUserLimit < 1 || cfg.PerUserLimit > min(cfg.GlobalLimit, maxPerActor) ||
 		cfg.ConcurrentNotify < 1 || cfg.ConcurrentNotify > min(cfg.GlobalLimit, maxNotify) ||
-		cfg.Timeout <= 0 || cfg.Timeout > maxTimeout || cfg.RetryDelay <= 0 || cfg.RetryDelay > maxRetry {
+		cfg.Timeout <= 0 || cfg.Timeout > maxTimeout || cfg.RetryDelay <= 0 || cfg.RetryDelay > maxRetry ||
+		cfg.FreshnessLease != 0 && (cfg.FreshnessLease < 100*time.Millisecond || cfg.FreshnessLease > 10*time.Second) {
 		return nil, ErrInvalid
 	}
-	return &Registry{authority: authority, cfg: cfg, users: make(map[Principal]*group)}, nil
+	return &Registry{authority: authority, cfg: cfg, leaseNow: time.Now, users: make(map[Principal]*group)}, nil
 }
 
 // Register reserves local capacity and rechecks durable authority before returning a handle.
@@ -229,6 +235,7 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	r.total++
 	r.mu.Unlock()
 
+	started := r.leaseSample(op)
 	last, readErr := r.readRegistration(op, p)
 	after := last.generation
 	finished := r.sampleTime(op)
@@ -255,6 +262,12 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	if e.fenced || after < g.floor || lifetime.Check(finished, after) != nil {
 		r.removeLocked(g, e)
 		return nil, ErrInactive
+	}
+	if r.cfg.FreshnessLease != 0 {
+		if !r.renewLocked(e, started, r.leaseNow()) {
+			r.removeLocked(g, e)
+			return nil, ErrUnavailable
+		}
 	}
 	e.provisional = false
 	return &Registration{r: r, e: e}, nil
@@ -322,6 +335,9 @@ func (h *Registration) Validate(ctx context.Context) error {
 		return ErrInvalid
 	}
 	r, e := h.r, h.e
+	if !h.LocallyFresh() {
+		return ErrInactive
+	}
 	op, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	defer cancel()
 	r.mu.Lock()
@@ -331,6 +347,7 @@ func (h *Registration) Validate(ctx context.Context) error {
 	if !active {
 		return ErrInactive
 	}
+	started := r.leaseSample(op)
 	gen, err := r.readGeneration(op, e.principal)
 	if err != nil {
 		return err
@@ -354,6 +371,9 @@ func (h *Registration) Validate(ctx context.Context) error {
 	}
 	if e.fenced || e.lifetime.Check(now, gen) != nil {
 		e.fenced = true
+		return ErrInactive
+	}
+	if r.cfg.FreshnessLease != 0 && !r.renewLocked(e, started, r.leaseNow()) {
 		return ErrInactive
 	}
 	return nil
@@ -409,6 +429,7 @@ func (r *Registry) reconcile(ctx context.Context, p Principal, committed session
 	}
 	op, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	defer cancel()
+	started := r.leaseSample(op)
 	gen, err := r.readGeneration(op, p)
 	if err != nil {
 		return Reconciliation{}, err
@@ -440,12 +461,19 @@ func (r *Registry) reconcile(ctx context.Context, p Principal, committed session
 		if !now.Before(e.lifetime.ExpiresAt()) {
 			e.fenced = true
 		}
+		if !e.fenced && !e.provisional && !e.released && r.cfg.FreshnessLease != 0 {
+			r.renewLocked(e, started, r.leaseNow())
+		}
 		if e.fenced && !e.provisional && !e.released {
 			candidates = append(candidates, e)
 		}
 	}
 	r.mu.Unlock()
 
+	return r.notifyFenced(op, p, g, candidates, now)
+}
+
+func (r *Registry) notifyFenced(op context.Context, p Principal, g *group, candidates []*entry, now time.Time) (Reconciliation, error) {
 	var result Reconciliation
 	for _, e := range candidates {
 		if op.Err() != nil {

@@ -215,12 +215,14 @@ func New(cfg Config) (*Adapter, error) {
 	})
 	node.OnConnect(func(client *upstream.Client) {
 		connected, verified := client.Context().Value(subjectKey{}).(connectionSubject)
+		var registration *sessionregistry.Registration
 		if protected.LocalRegistry != nil {
 			if !verified {
 				client.Disconnect(upstream.DisconnectInvalidToken)
 				return
 			}
-			if !registerProtectedClient(client, protected, connected.reference) {
+			registration = registerProtectedClient(client, protected, connected.reference)
+			if registration == nil {
 				return
 			}
 		}
@@ -236,6 +238,11 @@ func New(cfg Config) (*Adapter, error) {
 			}
 		}
 		client.OnSubscribe(func(event upstream.SubscribeEvent, reply upstream.SubscribeCallback) {
+			if registration != nil && !registration.LocallyFresh() {
+				recordAdmission(cfg.Diagnostics, false)
+				reply(upstream.SubscribeReply{}, upstream.DisconnectInvalidToken)
+				return
+			}
 			if !verified || !validSubject(subject, time.Now()) {
 				recordAdmission(cfg.Diagnostics, false)
 				reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
@@ -260,6 +267,9 @@ func New(cfg Config) (*Adapter, error) {
 			}
 			if owner != nil && owner.Err() != nil || policyCtx.Err() != nil || !validSubject(subject, time.Now()) {
 				err = upstream.ErrorPermissionDenied
+			}
+			if registration != nil && !registration.LocallyFresh() {
+				err = upstream.DisconnectInvalidToken
 			}
 			if err != nil {
 				recordAdmission(cfg.Diagnostics, false)
