@@ -30,6 +30,7 @@ type config struct {
 	Pool, ClientID, Scope                         string
 	StreamARN, Shard, WorldRole                   string
 	SnapshotFrom, SnapshotPositionSync            string
+	WorldReplyEnabled                             bool
 	Certificate, PrivateKey                       string
 	BrokerEndpoint, BrokerCA, BrokerNamespace     string
 	BrokerUsername, BrokerPassword                string
@@ -60,9 +61,18 @@ func readConfig(input io.Reader) (config, error) {
 	if err != nil || tok != json.Delim('{') {
 		return empty, errConfig
 	}
+	seenReplies := false
 	for d.More() {
 		name, err := d.Token()
 		key, isString := name.(string)
+		if err == nil && isString && key == "world_reply_enabled" {
+			var raw json.RawMessage
+			if seenReplies || d.Decode(&raw) != nil || (string(raw) != "true" && string(raw) != "false") {
+				return empty, errConfig
+			}
+			seenReplies, c.WorldReplyEnabled = true, string(raw) == "true"
+			continue
+		}
 		if err == nil && isString && (key == "private_test" || key == "private_inbox") {
 			if c.Private != nil {
 				return empty, errConfig
@@ -128,7 +138,7 @@ func readConfig(input io.Reader) (config, error) {
 		return empty, errConfig
 	}
 	if c.WorldRole != servingSnapshotWriter {
-		if c.SnapshotFrom != "" {
+		if c.SnapshotFrom != "" || seenReplies {
 			return empty, errConfig
 		}
 		delete(fields, "snapshot_from")

@@ -95,3 +95,15 @@ confirmed event chat action. An `unknown` result must not render as offline.
 用 `listTimedEventMemberStatuses(eventId, accounts)` 查询最多八个已知且不重复的名册账户。
 省略记录不构成观测。连接只代表受保护聊天连接，不代表登录游戏；近期活动只表示
 观测到获确认的活动聊天。未知不得显示为离线。
+
+### Protected World replies
+
+In the explicitly enabled owned World profile, call
+`sendWorldReply(route, body, originalId, idempotencyKey)`. Keep the same
+key, body, and original ID on an explicit retry. Use
+`decodeWorldPublication(data)` with a native Centrifuge World callback;
+it indicates `reply` but does not expose the original. Then
+`getWorldReplyContext(replyMessageId)` uses the current protected
+session to resolve the original. Do not put the original ID in that
+request, reuse a quote after revocation, or treat a concealed 404
+as proof the target did not exist.

@@ -25,6 +25,18 @@ func protectedWorldHistoryGrantKey(route channel.WorldChannelKey) map[string]typ
 	}
 }
 
+func protectedWorldHistoryGrantRevision(row map[string]types.AttributeValue, route channel.WorldChannelKey) uint64 {
+	revision := protectedReadUint(row["revision"])
+	flag, on := row["allow_history"].(*types.AttributeValueMemberBOOL)
+	if len(row) != 8 || !protectedExactKey(row, protectedWorldHistoryGrantKey(route)) ||
+		getString(row, "schema") != protectedWorldHistoryGrantSchema ||
+		getString(row, "tenant") != route.Tenant().String() || getString(row, "world") != route.World().String() ||
+		getString(row, "channel") != route.Channel().String() || !on || flag == nil || !flag.Value {
+		return 0
+	}
+	return revision
+}
+
 type ownedSnapshotClient interface {
 	HistoryQueryClient
 	HistoryBatchClient
@@ -166,12 +178,8 @@ func (a *ownedSnapshotAuthority) check(ctx context.Context, actor history.Actor,
 		!audience.Enabled || audience.Revision != a.layout.AudienceRevision {
 		return empty, history.ErrNotFound
 	}
-	grant := result.Responses[3].Item
-	revision := protectedReadUint(grant["revision"])
-	flag, on := grant["allow_history"].(*types.AttributeValueMemberBOOL)
-	if len(grant) != 8 || !protectedExactKey(grant, grantKey) || getString(grant, "schema") != protectedWorldHistoryGrantSchema ||
-		getString(grant, "tenant") != route.Tenant().String() || getString(grant, "world") != route.World().String() ||
-		getString(grant, "channel") != route.Channel().String() || revision == 0 || !on || flag == nil || !flag.Value {
+	revision := protectedWorldHistoryGrantRevision(result.Responses[3].Item, route)
+	if revision == 0 {
 		return empty, history.ErrNotFound
 	}
 	for i, candidate := range candidates {

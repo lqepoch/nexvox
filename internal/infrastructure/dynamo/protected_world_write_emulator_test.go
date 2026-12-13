@@ -706,6 +706,93 @@ func verifyAcceptedAudienceFence(t *testing.T, ctx context.Context, client *dyna
 		t.Fatal("revoked historical authority released a batch after hydration", err)
 	}
 	t.Log("Owned protected snapshot required an independent history grant and withheld a whole batch after grant revocation")
+	verifyWorldReplyAuthorityInterleavings(t, ctx, client, repo.table, authorityTable, ref, proof, route, third, historyGrant)
+}
+
+type worldReplyInterleaving struct {
+	*dynamodb.Client
+	beforeWrite   func(context.Context)
+	afterReplyGet func(context.Context)
+}
+
+func (f *worldReplyInterleaving) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	if hook := f.beforeWrite; hook != nil {
+		f.beforeWrite = nil
+		hook(ctx)
+	}
+	return f.Client.TransactWriteItems(ctx, in, opts...)
+}
+
+func (f *worldReplyInterleaving) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	out, err := f.Client.GetItem(ctx, in, opts...)
+	if hook := f.afterReplyGet; err == nil && hook != nil && in.ProjectionExpression != nil {
+		f.afterReplyGet = nil
+		hook(ctx)
+	}
+	return out, err
+}
+
+func verifyWorldReplyAuthorityInterleavings(t *testing.T, ctx context.Context, client *dynamodb.Client, messages, authority string,
+	ref identity.SessionReference, proof identity.WorldSendSession, route channel.WorldChannelKey, original message.Envelope, grants *ProtectedWorldGrantOwner,
+) {
+	t.Helper()
+	set := func(call context.Context, rev uint64, on bool) {
+		t.Helper()
+		if revision, err := grants.Set(call, rev, on); err != nil || revision != rev+1 {
+			t.Fatal("could not order exact World history policy transition", err)
+		}
+	}
+	set(ctx, 2, true)
+	hook := &worldReplyInterleaving{Client: client}
+	repo, err := NewRepository(hook, messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, err := NewReplyEnabledProtectedWorldAppender(repo, authority, original.AcceptedAt().Add(-time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeReply := func(id string, target message.ID) message.Envelope {
+		t.Helper()
+		key, _ := message.ParseID(id)
+		env, err := message.NewReplyEnvelope(key, "same reply body", time.Now(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+	valid := makeReply("reply-proof-stable", original.ID())
+	if receipt, err := sender.Append(ctx, proof, route, "reply-proof-key", valid); err != nil || receipt.Envelope != valid {
+		t.Fatal("valid initial reply was not transactionally accepted", err)
+	}
+	if row, err := sender.ReadWorldReplyContext(ctx, ref, route, valid.ID()); err != nil || row != original {
+		t.Fatal("positive control did not resolve authorized original", err)
+	}
+	changed := makeReply("reply-proof-different-target", valid.ID())
+	if receipt, err := sender.Append(ctx, proof, route, "reply-proof-key", changed); !errors.Is(err, ErrConflict) || receipt.Envelope.ID() != (message.ID{}) {
+		t.Fatal("changed visible target did not conflict with the original command", err)
+	}
+	rejected := makeReply("reply-proof-race-denied", original.ID())
+	hook.beforeWrite = func(call context.Context) { set(call, 3, false) }
+	if receipt, err := sender.Append(ctx, proof, route, "reply-proof-race", rejected); !errors.Is(err, identity.ErrUnauthenticated) || receipt.Envelope.ID() != (message.ID{}) {
+		t.Fatal("history grant changed before transaction did not conceal reply acceptance", err)
+	}
+	pk, pending := protectedWorldAddresses(route.Tenant(), rejected.ID())
+	reads := []map[string]types.AttributeValue{
+		{"pk": str(pk), "sk": str(messageSK)},
+		{"pk": str(pending), "sk": str(outboxSK)},
+	}
+	for _, key := range reads {
+		if row, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &messages, Key: key, ConsistentRead: aws.Bool(true)}); err != nil || row == nil || len(row.Item) != 0 {
+			t.Fatal("rejected reply left a canonical message or intent", err)
+		}
+	}
+	set(ctx, 4, true)
+	hook.afterReplyGet = func(call context.Context) { set(call, 5, false) }
+	if row, err := sender.ReadWorldReplyContext(ctx, ref, route, valid.ID()); !errors.Is(err, history.ErrNotFound) || row != (message.Envelope{}) {
+		t.Fatal("revocation ordered after reply discovery still disclosed original content", err)
+	}
+	t.Log("World reply storage fenced changed targets and both authority interleavings before write and before context disclosure")
 }
 
 type ownedSnapshotRevocationFixture struct {

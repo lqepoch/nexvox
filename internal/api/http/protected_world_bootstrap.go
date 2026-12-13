@@ -72,6 +72,7 @@ func NewProtectedWorldBootstrapHandler(timeout time.Duration, issue func(context
 			MessageID  string    `json:"messageId"`
 			Body       string    `json:"body"`
 			AcceptedAt time.Time `json:"acceptedAt"`
+			Reply      bool      `json:"reply,omitempty"`
 		}
 		messages := make([]row, 0, len(out.Messages))
 		for _, item := range out.Messages {
@@ -79,7 +80,7 @@ func NewProtectedWorldBootstrapHandler(timeout time.Duration, issue func(context
 				writeFailure(w, ErrUnavailable)
 				return
 			}
-			messages = append(messages, row{item.ID().String(), item.Body(), item.AcceptedAt()})
+			messages = append(messages, row{item.ID().String(), item.Body(), item.AcceptedAt(), item.IsReply()})
 		}
 		writeJSON(w, http.StatusOK, struct {
 			Channel  string `json:"channel"`

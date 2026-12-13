@@ -98,7 +98,7 @@ func (a *ProtectedWorldAppender) readIntent(ctx context.Context, route channel.W
 		// 回退至未绑定的发布方时，不得重新路由已设栅栏的意图。
 		return empty, noReservation, ErrNotClaimable
 	}
-	envelope, err := message.NewEnvelope(id, body.Value, accepted)
+	envelope, err := decodeProtectedWorldEnvelope(msg, id, body.Value, accepted, audience)
 	if err != nil {
 		return empty, noReservation, ErrNotClaimable
 	}

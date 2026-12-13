@@ -180,15 +180,15 @@ func TestValidationBlocksPolicyAndMutation(t *testing.T) {
 		cmd   send.Command
 		want  error
 	}{
-		{"missing actor", send.VerifiedActor{}, send.Command{r, "key", "body"}, send.ErrDenied},
-		{"invalid subject", send.VerifiedActor{r.Tenant(), "bad subject"}, send.Command{r, "key", "body"}, send.ErrDenied},
-		{"cross tenant", valid, send.Command{other, "key", "body"}, send.ErrDenied},
-		{"invalid route", valid, send.Command{channel.WorldChannelKey{}, "key", "body"}, send.ErrInvalid},
-		{"missing idempotency key", valid, send.Command{r, "", "body"}, send.ErrInvalid},
-		{"whitespace body", valid, send.Command{r, "key", "  \n"}, send.ErrInvalid},
-		{"invalid utf8", valid, send.Command{r, "key", string([]byte{0xff})}, send.ErrInvalid},
-		{"oversized", valid, send.Command{r, "key", strings.Repeat("x", 17000)}, send.ErrInvalid},
-		{"escapes exceed wire size", valid, send.Command{r, "key", strings.Repeat("<", 4000)}, send.ErrInvalid},
+		{"missing actor", send.VerifiedActor{}, send.Command{Route: r, IdempotencyKey: "key", Body: "body"}, send.ErrDenied},
+		{"invalid subject", send.VerifiedActor{r.Tenant(), "bad subject"}, send.Command{Route: r, IdempotencyKey: "key", Body: "body"}, send.ErrDenied},
+		{"cross tenant", valid, send.Command{Route: other, IdempotencyKey: "key", Body: "body"}, send.ErrDenied},
+		{"invalid route", valid, send.Command{Route: channel.WorldChannelKey{}, IdempotencyKey: "key", Body: "body"}, send.ErrInvalid},
+		{"missing idempotency key", valid, send.Command{Route: r, IdempotencyKey: "", Body: "body"}, send.ErrInvalid},
+		{"whitespace body", valid, send.Command{Route: r, IdempotencyKey: "key", Body: "  \n"}, send.ErrInvalid},
+		{"invalid utf8", valid, send.Command{Route: r, IdempotencyKey: "key", Body: string([]byte{0xff})}, send.ErrInvalid},
+		{"oversized", valid, send.Command{Route: r, IdempotencyKey: "key", Body: strings.Repeat("x", 17000)}, send.ErrInvalid},
+		{"escapes exceed wire size", valid, send.Command{Route: r, IdempotencyKey: "key", Body: strings.Repeat("<", 4000)}, send.ErrInvalid},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := s.Send(ctx, tt.actor, tt.cmd)
@@ -209,7 +209,7 @@ func TestValidationBlocksPolicyAndMutation(t *testing.T) {
 func TestBoundedPolicyAndStoreFailures(t *testing.T) {
 	r := route(t, "tenant", "topic")
 	actor := send.VerifiedActor{r.Tenant(), "actor"}
-	cmd := send.Command{r, "key", "body"}
+	cmd := send.Command{Route: r, IdempotencyKey: "key", Body: "body"}
 	allow := checkFunc(func(context.Context, send.VerifiedActor, channel.WorldChannelKey) error { return nil })
 	noWrite := appendFunc(func(context.Context, channel.WorldChannelKey, string, string, message.Envelope) (send.CommitReceipt, error) {
 		t.Error("unexpected write")
@@ -284,9 +284,9 @@ func TestBoundedPolicyAndStoreFailures(t *testing.T) {
 		s := app(t, allow, mr, config())
 		_, err := s.Send(t.Context(), actor, cmd)
 		checkErr(t, err, nil)
-		_, err = s.Send(t.Context(), actor, send.Command{r, cmd.IdempotencyKey, "changed body"})
+		_, err = s.Send(t.Context(), actor, send.Command{Route: r, IdempotencyKey: cmd.IdempotencyKey, Body: "changed body"})
 		checkErr(t, err, send.ErrConflict)
-		_, err = s.Send(t.Context(), actor, send.Command{r, "another-key", cmd.Body})
+		_, err = s.Send(t.Context(), actor, send.Command{Route: r, IdempotencyKey: "another-key", Body: cmd.Body})
 		checkErr(t, err, send.ErrUnavailable)
 	})
 }
@@ -296,7 +296,7 @@ func TestConcurrentSameKeyAndDifferentActorScopes(t *testing.T) {
 	r := route(t, "tenant", "topic")
 	first := send.VerifiedActor{r.Tenant(), "first"}
 	second := send.VerifiedActor{r.Tenant(), "second"}
-	cmd := send.Command{r, "shared-key", "same body"}
+	cmd := send.Command{Route: r, IdempotencyKey: "shared-key", Body: "same body"}
 	const n = 24
 	var checks atomic.Int64
 	s := app(t, checkFunc(func(_ context.Context, actor send.VerifiedActor, route channel.WorldChannelKey) error {

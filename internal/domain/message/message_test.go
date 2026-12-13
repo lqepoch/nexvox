@@ -62,6 +62,25 @@ func TestEnvelope(t *testing.T) {
 	}
 }
 
+func TestReplyEnvelopeCarriesOnlyAnExactUntrustedReference(t *testing.T) {
+	id, _ := ParseID("new-id")
+	target, _ := ParseID("Old_ID")
+	at := time.Now()
+	e, err := NewReplyEnvelope(id, "reply text", at, target)
+	if err != nil || e.ID() != id || !e.IsReply() || e.ReplyTarget() != target || e.Body() != "reply text" {
+		t.Fatal("reply envelope did not preserve its immutable values")
+	}
+	plain, err := NewEnvelope(id, e.Body(), at)
+	if err != nil || plain.IsReply() || plain.ReplyTarget() != (ID{}) {
+		t.Fatal("ordinary messages must have no original reference")
+	}
+	for _, original := range []ID{{}, id} {
+		if got, err := NewReplyEnvelope(id, "text", at, original); got != (Envelope{}) || !errors.Is(err, ErrInvalidReply) {
+			t.Fatal("invalid original reference accepted")
+		}
+	}
+}
+
 func TestDelivery(t *testing.T) {
 	type step struct {
 		event   Milestone

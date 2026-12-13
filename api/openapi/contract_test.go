@@ -74,7 +74,7 @@ func TestOperationBoundary(t *testing.T) {
 	verifyRefs(t, doc, doc)
 	paths := at(t, doc, "paths")
 	p := at(t, paths, route)
-	if len(paths) != 16 || len(p) != 3 {
+	if len(paths) != 17 || len(p) != 3 {
 		t.Fatal("unexpected path or operation")
 	}
 	if !reflect.DeepEqual(doc["security"], []any{object{"BearerAuth": []any{}}}) ||
@@ -98,8 +98,10 @@ func TestOperationBoundary(t *testing.T) {
 
 	schemas := at(t, doc, "components", "schemas")
 	sendRequest := at(t, schemas, "SendMessageRequest")
-	if sendRequest["additionalProperties"] != false || len(at(t, sendRequest, "properties")) != 1 ||
-		at(t, sendRequest, "properties", "body")["type"] != "string" {
+	if sendRequest["additionalProperties"] != false || len(at(t, sendRequest, "properties")) != 2 ||
+		at(t, sendRequest, "properties", "body")["type"] != "string" ||
+		at(t, sendRequest, "properties", "replyTo")["$ref"] != "#/components/schemas/MessageId" ||
+		!reflect.DeepEqual(list(t, sendRequest, "required"), []any{"body"}) {
 		t.Fatal("send body must not accept caller-supplied actor identity")
 	}
 	post := at(t, p, "post")
@@ -122,6 +124,19 @@ func TestOperationBoundary(t *testing.T) {
 	}
 	if at(t, doc, "components", "parameters", "PageSize", "schema")["maximum"] != float64(4294967295) {
 		t.Fatal("page size must retain the protobuf uint32 bound")
+	}
+}
+
+func TestWorldReplyContextIsAnExactSelector(t *testing.T) {
+	doc := load(t, "nexvox-v1.json")
+	action := at(t, doc, "paths", "/v1/chat/world/replies/context", "post")
+	in := at(t, action, "requestBody", "content", "application/json", "schema")
+	out := at(t, action, "responses", "200", "content", "application/json", "schema")
+	if in["additionalProperties"] != false || out["additionalProperties"] != false ||
+		len(at(t, in, "properties")) != 1 || len(at(t, out, "properties")) != 3 ||
+		!reflect.DeepEqual(list(t, in, "required"), []any{"replyId"}) ||
+		!reflect.DeepEqual(list(t, out, "required"), []any{"messageId", "body", "acceptedAt"}) {
+		t.Fatal("reply context may not become an arbitrary history lookup or disclose private metadata")
 	}
 }
 

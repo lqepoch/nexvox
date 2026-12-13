@@ -60,3 +60,27 @@ func TestPublicationRetainsExactWireJSON(t *testing.T) {
 		t.Fatalf("wire JSON changed: %s, %v", got, err)
 	}
 }
+
+func TestReplyPublicationMarksKindWithoutReleasingOriginal(t *testing.T) {
+	at := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	id, _ := message.ParseID("reply-id")
+	target, _ := message.ParseID("original-not-shared")
+	e, err := message.NewReplyEnvelope(id, "new message", at, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Encode(e)
+	const want = `{"message_id":"reply-id","body":"new message","accepted_at":"2026-12-11T00:00:00Z","reply":true}`
+	if err != nil || string(got) != want {
+		t.Fatalf("unexpected shared reply frame: %s, %v", got, err)
+	}
+	maxBody := strings.Repeat("x", MaxBytes-len(got)+len(e.Body()))
+	bounded, _ := message.NewReplyEnvelope(id, maxBody, at, target)
+	if wire, err := Encode(bounded); err != nil || len(wire) != MaxBytes {
+		t.Fatalf("reply at exact wire limit rejected: %d, %v", len(wire), err)
+	}
+	over, _ := message.NewReplyEnvelope(id, maxBody+"x", at, target)
+	if _, err := Encode(over); !errors.Is(err, ErrPayload) {
+		t.Fatal("reply wire limit not applied after serialization")
+	}
+}

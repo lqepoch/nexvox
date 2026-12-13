@@ -5,7 +5,7 @@ import {resolve} from "node:path";
 import {test} from "node:test";
 import {pathToFileURL} from "node:url";
 
-const {ApiError, NexVoxRestClient, ProtocolError, selfReferenceFromConnectData} = await import(
+const {ApiError, NexVoxRestClient, ProtocolError, decodeWorldPublication, selfReferenceFromConnectData} = await import(
   pathToFileURL(resolve(process.env.NEXVOX_SDK_BUILD, "client.mjs")).href
 );
 
@@ -14,6 +14,29 @@ const path = "/v1/tenants/tenant-a/worlds/world-a/channels/general/messages";
 const credential = "synthetic.access.token";
 const accepted = {messageId: "message-1", milestones: ["DELIVERY_MILESTONE_ACCEPTED"]};
 const json = (data, status) => new Response(JSON.stringify(data), {status, headers: {"content-type": "application/json"}});
+
+test("World replies submit the original exactly, but native data carries only a reply hint", async () => {
+  const requests = [];
+  const at = "2026-12-13T15:00:00.123456789Z";
+  const rest = new NexVoxRestClient({origin: "https://127.0.0.1:443", bearerToken: () => credential,
+    fetch: async (url, req) => {
+      requests.push([new URL(url).pathname, req.headers.get("Idempotency-Key"), JSON.parse(req.body)]);
+      return url.endsWith("/context") ? json({messageId: "original-a", acceptedAt: at, body: "original"}, 200) : json(accepted, 202);
+    },
+  });
+  assert.equal((await rest.sendWorldReply(route, "answer", "original-a", "same-key")).messageId, "message-1");
+  assert.deepEqual(await rest.getWorldReplyContext("message-1"), {messageId: "original-a", body: "original", acceptedAt: at});
+  assert.deepEqual(requests, [[path, "same-key", {body: "answer", replyTo: "original-a"}],
+    ["/v1/chat/world/replies/context", null, {replyId: "message-1"}]]);
+  const data = {message_id: "message-1", body: "answer", accepted_at: at};
+  assert.equal(decodeWorldPublication(data).reply, false);
+  assert.equal(decodeWorldPublication({...data, reply: true}).reply, true);
+  assert.throws(() => decodeWorldPublication({...data, reply: true, reply_to: "original-a"}), ProtocolError);
+  assert.throws(() => decodeWorldPublication({...data, reply: false}), ProtocolError);
+  await assert.rejects(() => rest.sendWorldReply(route, "answer", "original/a", "key"), TypeError);
+  await assert.rejects(() => rest.getWorldReplyContext("reply/a"), TypeError);
+  assert.equal(requests.length, 2);
+});
 
 test("sends once and follows history only when explicitly asked against real loopback HTTP", async () => {
   const requests = [];

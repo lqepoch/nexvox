@@ -131,6 +131,16 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 		msgValues[":audience"], outboxValues[":audience"] = protectedUint(intent.AudienceRevision), protectedUint(intent.AudienceRevision)
 		exact += " AND #audience = :audience"
 	}
+	replyCondition := ""
+	if intent.AudienceRevision != 0 {
+		msgNames["#reply"] = protectedReplyAttribute
+		if intent.Envelope.IsReply() {
+			msgValues[":reply"] = str(intent.Envelope.ReplyTarget().String())
+			replyCondition = " AND #reply = :reply"
+		} else {
+			replyCondition = " AND attribute_not_exists(#reply)"
+		}
+	}
 	grant := protectedWorldSendGrant{route: route, revision: intent.Revision}
 	table := a.messages.table
 	key := func(pk, sk string) map[string]types.AttributeValue {
@@ -141,7 +151,7 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 		protectedClaimSenderCheck(a.authority, intent, deadline),
 		{ConditionCheck: &types.ConditionCheck{
 			TableName: &table, Key: key(msgPK, messageSK),
-			ConditionExpression:      aws.String(exact + " AND #body = :body AND #actor = :actor AND #char = :char AND #gen = :gen AND #bind = :bind"),
+			ConditionExpression:      aws.String(exact + " AND #body = :body AND #actor = :actor AND #char = :char AND #gen = :gen AND #bind = :bind" + replyCondition),
 			ExpressionAttributeNames: msgNames, ExpressionAttributeValues: msgValues,
 		}},
 		{Update: &types.Update{

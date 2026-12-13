@@ -54,6 +54,7 @@ type Command struct {
 	Route          channel.WorldChannelKey
 	IdempotencyKey string
 	Body           string
+	ReplyTo        message.ID
 }
 
 // Authorizer checks current send permission on this exact actor and channel.
@@ -136,6 +137,9 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 	if cmd.Route.Tenant() != actor.Tenant {
 		return Result{}, ErrDenied
 	}
+	if cmd.ReplyTo != (message.ID{}) && !s.protected {
+		return Result{}, ErrInvalid
+	}
 	if _, err := message.ParseID(cmd.IdempotencyKey); err != nil || len(cmd.Body) > publication.MaxBytes ||
 		!utf8.ValidString(cmd.Body) || strings.TrimSpace(cmd.Body) == "" {
 		return Result{}, ErrInvalid
@@ -155,7 +159,14 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 	if idErr != nil {
 		return Result{}, ErrUnavailable
 	}
-	envelope, err := message.NewEnvelope(id, cmd.Body, s.config.Now())
+	var envelope message.Envelope
+	var err error
+	now := s.config.Now()
+	if cmd.ReplyTo == (message.ID{}) {
+		envelope, err = message.NewEnvelope(id, cmd.Body, now)
+	} else {
+		envelope, err = message.NewReplyEnvelope(id, cmd.Body, now, cmd.ReplyTo)
+	}
 	if err != nil {
 		return Result{}, ErrUnavailable
 	}
@@ -208,7 +219,7 @@ func (s *Service) Send(ctx context.Context, actor VerifiedActor, cmd Command) (R
 	case appendErr != nil:
 		return Result{}, ErrUnavailable
 	}
-	if receipt.Route != cmd.Route || receipt.Envelope.Body() != cmd.Body {
+	if receipt.Route != cmd.Route || receipt.Envelope.Body() != cmd.Body || receipt.Envelope.ReplyTarget() != cmd.ReplyTo {
 		return Result{}, ErrUnavailable
 	}
 	if _, err := publication.Encode(receipt.Envelope); err != nil {

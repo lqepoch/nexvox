@@ -161,7 +161,8 @@ func (h *HistoryHydrator) batch(keys []string, protected bool) *dynamodb.BatchGe
 	}
 	if protected {
 		fields.ExpressionAttributeNames["#audience"] = "audience_revision"
-		fields.ProjectionExpression = aws.String(aws.ToString(fields.ProjectionExpression) + ", #audience")
+		fields.ExpressionAttributeNames["#reply"] = protectedReplyAttribute
+		fields.ProjectionExpression = aws.String(aws.ToString(fields.ProjectionExpression) + ", #audience, #reply")
 	}
 	return &dynamodb.BatchGetItemInput{RequestItems: map[string]types.KeysAndAttributes{h.table: fields}}
 }
@@ -174,6 +175,9 @@ func hydrateHistoryRowForAudience(route channel.WorldChannelKey, pk string, c Hi
 	size, schema := 9, schemaVersion
 	if audience != 0 {
 		size, schema = 10, protectedAudienceMessageSchema
+		if _, has := row[protectedReplyAttribute]; has {
+			size++
+		}
 		if protectedReadUint(row["audience_revision"]) != audience {
 			return message.Envelope{}, false
 		}
@@ -188,6 +192,6 @@ func hydrateHistoryRowForAudience(route channel.WorldChannelKey, pk string, c Hi
 	if !ok || body == nil || len(body.Value) > maxBodyBytes || !utf8.ValidString(body.Value) {
 		return message.Envelope{}, false
 	}
-	e, err := message.NewEnvelope(c.ID, body.Value, c.AcceptedAt)
+	e, err := decodeProtectedWorldEnvelope(row, c.ID, body.Value, c.AcceptedAt, audience)
 	return e, err == nil
 }
