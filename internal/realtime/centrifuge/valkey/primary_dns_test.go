@@ -31,6 +31,15 @@ const ownedDNSChild = "NEXVOX_EXACT_OWNED_VALKEY_DNS_CHILD"
 const ownedTLSName = "broker.nexvox.test"
 
 func TestOwnedTLSPrimaryDNSFollowsReplacement(t *testing.T) {
+	runOwnedPrimaryDNSCase(t, false)
+}
+
+func TestOwnedTLSPrimaryDNSFollowsPromotedReplica(t *testing.T) {
+	runOwnedPrimaryDNSCase(t, true)
+}
+
+func runOwnedPrimaryDNSCase(t *testing.T, replicated bool) {
+	t.Helper()
 	if os.Getenv("NEXVOX_VALKEY_TLS_CLUSTER_SERVER") == "" {
 		t.Skip("owned Valkey binary required")
 	}
@@ -41,7 +50,11 @@ func TestOwnedTLSPrimaryDNSFollowsReplacement(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, binary, "-test.run=^TestOwnedTLSPrimaryDNSFollowsReplacement$", "-test.v", "-test.count=1")
+		test := "TestOwnedTLSPrimaryDNSFollowsReplacement"
+		if replicated {
+			test = "TestOwnedTLSPrimaryDNSFollowsPromotedReplica"
+		}
+		cmd := exec.CommandContext(ctx, binary, "-test.run=^"+test+"$", "-test.v", "-test.count=1")
 		cmd.Env = []string{ownedDNSChild + "=1", "NEXVOX_VALKEY_TLS_CLUSTER_SERVER=" + os.Getenv("NEXVOX_VALKEY_TLS_CLUSTER_SERVER"), "TMPDIR=" + t.TempDir()}
 		out, err := cmd.CombinedOutput()
 		t.Logf("isolated child: %s", out)
@@ -50,10 +63,11 @@ func TestOwnedTLSPrimaryDNSFollowsReplacement(t *testing.T) {
 		}
 		return
 	}
-	proveTLSPrimaryDNSFollowsReplacement(t)
+	proveTLSPrimaryDNSFollowsReplacement(t, replicated)
 }
 
-func proveTLSPrimaryDNSFollowsReplacement(t *testing.T) {
+func proveTLSPrimaryDNSFollowsReplacement(t *testing.T, replicated bool) {
+	t.Helper()
 	dir := t.TempDir()
 	binary := clusterLocalBinary(t, dir)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -87,6 +101,12 @@ func proveTLSPrimaryDNSFollowsReplacement(t *testing.T) {
 		t.Helper()
 		directory := t.TempDir()
 		config := fmt.Sprintf("bind %s\nprotected-mode yes\nport 0\ntls-port %s\ntls-protocols \"TLSv1.3\"\ntls-cert-file %q\ntls-key-file %q\ntls-ca-cert-file %q\ntls-auth-clients yes\ncluster-enabled no\nsave \"\"\nappendonly no\ndaemonize no\n", ip, port, cert.certPath, cert.keyPath, ca.certPath)
+		if replicated {
+			config += "tls-replication yes" + "\n"
+			if index == 1 {
+				config += "replicaof 127.0.0.1 " + port + "\n"
+			}
+		}
 		path := filepath.Join(directory, "fixture.conf")
 		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 			t.Fatal(err)
@@ -115,6 +135,20 @@ func proveTLSPrimaryDNSFollowsReplacement(t *testing.T) {
 		return stop
 	}
 	stop := startBroker(0, "127.0.0.1")
+	const replicatedKey = "nexvox-probe-replicated"
+	const replicatedValue = "owned-pre-promotion-state"
+	if replicated {
+		startBroker(1, "127.0.0.2")
+		if f.must(t, 0, "SET", replicatedKey, replicatedValue) != "OK" {
+			t.Fatal("could not write the exact owned replication witness")
+		}
+		waitCluster(t, ctx, func() bool {
+			replication, stateErr := f.call(1, "INFO", "replication")
+			value, readErr := f.call(1, "GET", replicatedKey)
+			return stateErr == nil && readErr == nil && value == replicatedValue &&
+				strings.Contains(replication, "role:slave") && strings.Contains(replication, "master_link_status:up")
+		})
+	}
 	const ns = "stable-tls-probe"
 	startApp := func() *standalone.Server {
 		t.Helper()
@@ -168,7 +202,17 @@ func proveTLSPrimaryDNSFollowsReplacement(t *testing.T) {
 	if publish.Publish(ctx, key, []byte(`{"marker":"offline"}`)) == nil {
 		t.Fatal("claimed publish success during broker outage")
 	}
-	startBroker(1, "127.0.0.2")
+	if replicated {
+		if f.must(t, 1, "REPLICAOF", "NO", "ONE") != "OK" {
+			t.Fatal("the owned replica rejected explicit promotion")
+		}
+		info := f.must(t, 1, "INFO", "replication")
+		if !strings.Contains(info, "role:master") || f.must(t, 1, "GET", replicatedKey) != replicatedValue {
+			t.Fatal("explicit promotion did not preserve the witnessed replicated state")
+		}
+	} else {
+		startBroker(1, "127.0.0.2")
+	}
 	dnsFlip.Store(true)
 	wire := ns + ".client." + topic
 	waitCluster(t, ctx, func() bool {
@@ -199,7 +243,10 @@ func proveTLSPrimaryDNSFollowsReplacement(t *testing.T) {
 			t.Fatal("owned subscription produced an extra frame or disconnected during the terminal window")
 		}
 	}
-	t.Logf("stock adapter performed %d fresh DNS lookups after address switch; existing and fresh native sockets delivered, elapsed to first retained delivery %v", freshDNS.Load(), at)
+	if replicated {
+		t.Log("Exact pre-existing TLS replication state survived explicit promotion before the named endpoint moved")
+	}
+	t.Logf("stock adapter performed %d fresh DNS lookups after address switch; existing and fresh native sockets delivered, elapsed from confirmed primary stop to first retained delivery %v", freshDNS.Load(), at)
 }
 
 func installOwnedValkeyDNS(t *testing.T) (*atomic.Bool, *atomic.Int32) {
