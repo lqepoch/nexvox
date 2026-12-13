@@ -36,6 +36,15 @@ import (
 )
 
 func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
+	testOwnedNativeCommand(t, false)
+}
+
+func TestAWSEmulatorProtectedNativePrivateDirectoryCommand(t *testing.T) {
+	testOwnedNativeCommand(t, true)
+}
+
+func testOwnedNativeCommand(t *testing.T, dynamic bool) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
 	}
@@ -47,7 +56,10 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 	if !filepath.IsAbs(binary) {
 		t.Fatal("formal executable is not an owned absolute path")
 	}
-	calibration := os.Getenv("NEXVOX_PROTECTED_NATIVE_WORLD_CALIBRATION")
+	var calibration string
+	if !dynamic {
+		calibration = os.Getenv("NEXVOX_PROTECTED_NATIVE_WORLD_CALIBRATION")
+	}
 	budget := 22 * time.Second
 	switch calibration {
 	case "":
@@ -105,7 +117,14 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 	}
 	pool := subject.Issuer[strings.LastIndex(subject.Issuer, "/")+1:]
 	privateAuthority, privateMessages := localfixture.PrivateTestTable(t, ctx, client), localfixture.PrivateTestTable(t, ctx, client)
-	pairConfig, addReceiver := seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external)
+	pairConfig, addReceiver := seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "receiver")
+	var addSecond func() *emulatorAccessToken
+	if dynamic {
+		_, addSecond = seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "other")
+		pairConfig["mode"] = "directory-pairs-v1"
+		delete(pairConfig, "first")
+		delete(pairConfig, "second")
+	}
 	cfg, err := json.Marshal(map[string]any{
 		"private_test": pairConfig,
 
@@ -234,15 +253,31 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 	if got := post(httpapi.PrivateTestSendPath, privateToken, "", privatePayload, http.StatusOK)["messageId"]; got != receiptID {
 		t.Fatal("the formal command did not preserve its private receipt on exact replay")
 	}
-	receiver := addReceiver()
-	receiverToken, _ := post(httpapi.PrivateTestExchangePath, receiver.token, "", `{"characterId":"receiver-character"}`, http.StatusCreated)["sessionToken"].(string)
-	items, ok := post(httpapi.PrivateTestRecentPath, receiverToken, "", `{"peer":"sender-ref","limit":1}`, http.StatusOK)["messages"].([]any)
-	if !ok || len(items) != 1 {
-		t.Fatal("formal command did not return the exact private history window")
+	var secondID string
+	if dynamic {
+		const payload = `{"peer":"other-ref","retryKey":"private-command-send","body":"different offline command body"}`
+		secondID, _ = post(httpapi.PrivateTestSendPath, privateToken, "", payload, http.StatusOK)["messageId"].(string)
+		if secondID == "" || secondID == receiptID {
+			t.Fatal("formal command did not accept the separate independently authorized conversation")
+		}
+		post(httpapi.PrivateTestSendPath, privateToken, "", `{"peer":"unknown-ref","retryKey":"private-command-send","body":"unroutable"}`, http.StatusNotFound)
 	}
-	item, ok := items[0].(map[string]any)
-	if !ok || item["messageId"] != receiptID || item["body"] != "exact offline command body" {
-		t.Fatal("fresh recipient did not read the exact message through the formal command")
+	verifyRecipient := func(login *emulatorAccessToken, character, expectedID, body string) {
+		t.Helper()
+		receiverToken, _ := post(httpapi.PrivateTestExchangePath, login.token, "", `{"characterId":"`+character+`"}`, http.StatusCreated)["sessionToken"].(string)
+		items, ok := post(httpapi.PrivateTestRecentPath, receiverToken, "", `{"peer":"sender-ref","limit":1}`, http.StatusOK)["messages"].([]any)
+		if !ok || len(items) != 1 {
+			t.Fatal("formal command did not return the exact private history window")
+		}
+		item, ok := items[0].(map[string]any)
+		if !ok || item["messageId"] != expectedID || item["body"] != body {
+			t.Fatal("fresh recipient did not read only its exact message")
+		}
+	}
+	verifyRecipient(addReceiver(), "receiver-character", receiptID, "exact offline command body")
+	if dynamic {
+		verifyRecipient(addSecond(), "other-character", secondID, "different offline command body")
+		t.Log("Formal protected emulator command routed two offline conversations to distinct signed recipients")
 	}
 	if calibration == "wss32" {
 		qualifyProtectedCommandWorld32(t, ctx, client, authority, directory, external, actor, address, topic, dialer, socket, token, post)
@@ -261,15 +296,15 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 	t.Log("Built formal executable served and drained the owned Cognito, DynamoDB Streams, TLS Valkey and WebSocket profile")
 }
 
-func seedCommandPrivate(t *testing.T, ctx context.Context, client *dynamodb.Client, authority, messages string, actor identity.ProtectedActor, issuer *emulatorAccessToken) (map[string]any, func() *emulatorAccessToken) {
+func seedCommandPrivate(t *testing.T, ctx context.Context, client *dynamodb.Client, authority, messages string, actor identity.ProtectedActor, issuer *emulatorAccessToken, name string) (map[string]any, func() *emulatorAccessToken) {
 	t.Helper()
 	tenant := actor.Tenant
 	sender, _ := channel.NewPrivateParticipant(tenant, actor.Account.String())
-	receiver, _ := channel.NewPrivateParticipant(tenant, "command-receiver")
+	receiver, _ := channel.NewPrivateParticipant(tenant, "command-"+name)
 	senderRef, _ := privatepolicy.ParsePeerReference("sender-ref")
-	receiverRef, _ := privatepolicy.ParsePeerReference("receiver-ref")
+	receiverRef, _ := privatepolicy.ParsePeerReference(name + "-ref")
 	senderInc, _ := message.ParseID("command-sender-incarnation")
-	receiverInc, _ := message.ParseID("command-receiver-incarnation")
+	receiverInc, _ := message.ParseID("command-" + name + "-incarnation")
 	writer, _ := message.ParseID("command-private-writer")
 	put := func(row map[string]types.AttributeValue) {
 		t.Helper()
@@ -338,10 +373,10 @@ func seedCommandPrivate(t *testing.T, ctx context.Context, client *dynamodb.Clie
 				t.Fatal("the receiver had a private session before the offline acceptance")
 			}
 		}
-		login := ownedEmulatorPoolUser(t, issuer.emulator, issuer.poolID, issuer.clientID, "command-offline-recipient")
+		login := ownedEmulatorPoolUser(t, issuer.emulator, issuer.poolID, issuer.clientID, "command-offline-"+name)
 		bob := actor
 		bob.Account, _ = identity.ParseUserID(receiver.Account())
-		bob.Character, _ = message.ParseID("receiver-character")
+		bob.Character, _ = message.ParseID(name + "-character")
 		bindSubject(bob, receiverInc, login)
 		return login
 	}

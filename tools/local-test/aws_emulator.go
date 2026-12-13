@@ -78,7 +78,8 @@ func runAWSEmulator(ctx context.Context, root, directory, valkey string, wss32 b
 			commandTimeout = "-timeout=60s"
 		}
 		steps = append(steps, []string{commandTimeout, "./internal/infrastructure/dynamo",
-			"-run", "^TestAWSEmulatorProtectedNativeCommand$"}, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
+			"-run", "^TestAWSEmulatorProtectedNativeCommand$"}, []string{"-timeout=25s", "./internal/infrastructure/dynamo",
+			"-run", "^TestAWSEmulatorProtectedNativePrivateDirectoryCommand$"}, []string{"-timeout=20s", "./internal/infrastructure/dynamo",
 			"-run", "^TestAWSEmulatorProtectedRESTSendHostStream$"}, valkeyBaselineArgs(true), []string{"-timeout=20s", "./internal/realtime/centrifuge/valkey",
 			"-run", "^TestOwned(ProtectedValkeyProfileRequiresExclusiveTLSAndCredentials|TLSPrimaryDNSFollowsReplacement)$"})
 	}

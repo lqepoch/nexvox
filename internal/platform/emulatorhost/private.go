@@ -13,16 +13,27 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/infrastructure/dynamo"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
+	"github.com/lqepoch/nexvox/internal/service/privatemessage"
 )
 
+const (
+	privateFixedPairs     = "fixed-pair-v1"
+	privateDirectoryPairs = "directory-pairs-v1"
+)
+
+type privateOperations interface {
+	Send(context.Context, identity.SessionReference, privatepolicy.PeerReference, message.ID, string) (privatemessage.Receipt, error)
+	ReadRecent(context.Context, identity.SessionReference, privatepolicy.PeerReference, int) ([]dynamo.PrivateHistoryResult, error)
+}
+
 type privateConfig struct {
-	Mode      string            `json:"mode"`
-	Authority string            `json:"authority_table"`
-	Messages  string            `json:"messages_table"`
-	Writer    string            `json:"writer_id"`
-	Epoch     string            `json:"writer_epoch"`
-	First     privateMemberJSON `json:"first"`
-	Second    privateMemberJSON `json:"second"`
+	Mode      string             `json:"mode"`
+	Authority string             `json:"authority_table"`
+	Messages  string             `json:"messages_table"`
+	Writer    string             `json:"writer_id"`
+	Epoch     string             `json:"writer_epoch"`
+	First     *privateMemberJSON `json:"first"`
+	Second    *privateMemberJSON `json:"second"`
 }
 
 type privateMemberJSON struct {
@@ -33,11 +44,21 @@ type privateMemberJSON struct {
 
 func (c privateConfig) complete() bool {
 	const prefix = "nexvox-private-test-"
-	return c.Mode == "fixed-pair-v1" && strings.HasPrefix(c.Authority, prefix) &&
-		strings.HasPrefix(c.Messages, prefix) && len(c.Authority) > len(prefix) &&
-		len(c.Messages) > len(prefix) && c.Authority != c.Messages &&
-		c.Writer != "" && c.Epoch != "" && c.First.Account != "" && c.Second.Account != "" &&
-		c.First.Reference != "" && c.Second.Reference != "" && c.First.Incarnation != "" && c.Second.Incarnation != ""
+	if !strings.HasPrefix(c.Authority, prefix) || !strings.HasPrefix(c.Messages, prefix) ||
+		len(c.Authority) == len(prefix) || len(c.Messages) == len(prefix) || c.Authority == c.Messages ||
+		c.Writer == "" || c.Epoch == "" {
+		return false
+	}
+	switch c.Mode {
+	case privateFixedPairs:
+		return c.First != nil && c.Second != nil &&
+			c.First.Account != "" && c.Second.Account != "" && c.First.Reference != "" && c.Second.Reference != "" &&
+			c.First.Incarnation != "" && c.Second.Incarnation != ""
+	case privateDirectoryPairs:
+		return c.First == nil && c.Second == nil
+	default:
+		return false
+	}
 }
 
 func (p privateMemberJSON) parse(tenant channel.TenantID) (dynamo.PrivateRouteMember, error) {
@@ -62,9 +83,7 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 	}
 	writer, we := message.ParseID(p.Writer)
 	epoch, ee := strconv.ParseUint(p.Epoch, 10, 64)
-	first, fe := p.First.parse(cfg.Tenant)
-	second, se := p.Second.parse(cfg.Tenant)
-	if we != nil || ee != nil || epoch == 0 || strconv.FormatUint(epoch, 10) != p.Epoch || fe != nil || se != nil {
+	if !p.complete() || we != nil || ee != nil || epoch == 0 || strconv.FormatUint(epoch, 10) != p.Epoch {
 		return nil, nil, errConfig
 	}
 	authority, err := dynamo.NewSessionAuthority(p.Authority, client)
@@ -79,8 +98,22 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 	if err != nil {
 		return nil, nil, errConfig
 	}
-	route, err := dynamo.NewFixedPrivateRoute(sender, history, first, second)
-	if err != nil {
+	var route privateOperations
+	var audienceName string
+	switch p.Mode {
+	case privateFixedPairs:
+		first, fe := p.First.parse(cfg.Tenant)
+		second, se := p.Second.parse(cfg.Tenant)
+		if fe != nil || se != nil {
+			return nil, nil, errConfig
+		}
+		route, err = dynamo.NewFixedPrivateRoute(sender, history, first, second)
+		audienceName = "nexvox-local-private-v1"
+	case privateDirectoryPairs:
+		route, err = dynamo.NewAuthoritativePrivateRoute(sender, history)
+		audienceName = "nexvox-local-private-directory-v1"
+	}
+	if err != nil || route == nil {
 		return nil, nil, errConfig
 	}
 	directory, err := dynamo.NewPrivateCognitoDirectory(authority, cfg.Cognito.Issuer, cfg.Tenant)
@@ -101,7 +134,7 @@ func (c config) privateTest(ctx context.Context, client dynamo.SessionAuthorityC
 		_ = accounts.Close(drain)
 	}
 	issuer, _ := message.ParseID("nexvox-protected-emulator")
-	audience, _ := message.ParseID("nexvox-local-private-v1")
+	audience, _ := message.ParseID(audienceName)
 	sessions, err := identity.NewPrivateAnchorSessions(accounts, authority, identity.SessionConfig{
 		Tenant: cfg.Tenant, Issuer: issuer, Audience: audience, Lifetime: localSessionLifetime, Timeout: time.Second,
 	})

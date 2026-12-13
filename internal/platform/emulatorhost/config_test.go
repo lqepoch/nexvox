@@ -54,7 +54,14 @@ func TestProtectedEmulatorPrivateConfigIsExplicit(t *testing.T) {
 	if cfg, err := readConfig(strings.NewReader(wrap(fixture))); err != nil || cfg.Private == nil || cfg.Private.First.Reference != "alice-ref" {
 		t.Fatal("explicit owned profile was not decoded", err)
 	}
+	const directory = `{"mode":"directory-pairs-v1","authority_table":"nexvox-private-test-abc","messages_table":"nexvox-private-test-def","writer_id":"fixture-owner","writer_epoch":"1"}`
+	if cfg, err := readConfig(strings.NewReader(wrap(directory))); err != nil || cfg.Private == nil || cfg.Private.First != nil || cfg.Private.Mode != privateDirectoryPairs {
+		t.Fatal("explicit directory private profile was not decoded", err)
+	}
 	for _, bad := range []string{
+		wrap(directory[:len(directory)-1] + `,"first":null}`),
+		wrap(directory[:len(directory)-1] + `,"second":{}}`),
+		wrap(strings.Replace(fixture, "fixed-pair-v1", "directory-pairs-v1", 1)),
 		wrap("null"), wrap("{}"), wrap(fixture + `,"private_test":` + fixture),
 		wrap(strings.Replace(fixture, `"account":"a"`, `"account":"a","account":"spoof"`, 1)),
 		wrap(strings.Replace(fixture, `"mode":"fixed-pair-v1"`, `"mode":"fixed-pair-v1","unknown":"x"`, 1)),
