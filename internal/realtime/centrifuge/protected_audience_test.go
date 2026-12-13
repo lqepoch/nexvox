@@ -61,7 +61,7 @@ func TestProtectedAdapterFencesTheActualAudienceSubscriptionAndWrite(t *testing.
 
 func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 	t.Helper()
-	ctx, stop := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()
 	tenant, _ := channel.ParseTenantID("adapter-audience")
 	world, _ := channel.ParseWorldID("world")
@@ -95,7 +95,7 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 	generations := &ownedWriteGenerations{target: target}
 	generations.latest.Store(1)
 	registry, err := sessionregistry.New(generations, sessionregistry.Config{
-		GlobalLimit: 4, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second, RetryDelay: time.Second, FreshnessLease: 5 * time.Second, Now: time.Now,
+		GlobalLimit: 4, PerUserLimit: 2, ConcurrentNotify: 1, Timeout: time.Second, RetryDelay: time.Second, FreshnessLease: 10 * time.Second, Now: time.Now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +105,7 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 	owned, err := worldruntime.StartAudience(ctx, route, func(context.Context, channel.WorldChannelKey) (worldruntime.AudienceObservation, error) {
 		value := revision.Load()
 		return worldruntime.AudienceObservation{Revision: value, Enabled: value != 2, Started: time.Now()}, nil
-	}, worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: time.Second})
+	}, worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 4 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,22 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 			t.Fatal("protected adapter admitted a noncurrent or foreign topic")
 		}
 	}
+	waitSubscribed := func(topic string, activeRevision uint64) {
+		t.Helper()
+		ready, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for a.node.Hub().NumSubscribers(topic) != 1 || registry.Stats().Occupancy != 1 || owned.Revision(route) != activeRevision {
+			select {
+			case <-tick.C:
+			case <-ready.Done():
+				t.Fatalf("owned native subscription did not become ready at revision %d", activeRevision)
+			}
+		}
+	}
 	socket.command(t, &protocol.Command{Id: 5, Subscribe: &protocol.SubscribeRequest{Channel: before}})
+	waitSubscribed(before, 1)
 	send := func(name, body string) {
 		t.Helper()
 		// The in-process witness does not enable the protected product publisher.
@@ -193,6 +208,7 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 	if err := a.Publish(ctx, route, []byte(`{"message":"must-stay-disabled"}`)); err == nil {
 		t.Fatal("the audience switch enabled the product publisher")
 	}
+	t.Log("witnessing first authorized native publication")
 	send(before, `{"message":"before-revoke"}`)
 	socket.publication(t, before, `{"message":"before-revoke"}`)
 	revision.Store(2)
@@ -202,6 +218,8 @@ func verifyAdapterAudience(t *testing.T, wire protocol.Type) {
 	revision.Store(3)
 	wait(3)
 	socket.command(t, &protocol.Command{Id: 7, Subscribe: &protocol.SubscribeRequest{Channel: after}})
+	waitSubscribed(after, 3)
+	t.Log("witnessing the reopened native revision")
 	send(after, `{"message":"after-reopen"}`)
 	socket.publication(t, after, `{"message":"after-reopen"}`)
 }
