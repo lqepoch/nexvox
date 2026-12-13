@@ -147,3 +147,11 @@ Definition rollover invalidates admission under the old definition. An exact
 member compare-and-swap may move a row forward to a current definition only
 with a newer independent roster revision. Neither the membership revision
 nor the applied roster watermark resets at rollover.
+
+
+An explicitly assembled owned adapter may serve a World audience and one
+exact typed group in the same tenant and world using its one TLS broker.
+Both routes must retain their separate queue checks and share only the
+current sealed session. A group-only denial cannot deny matching World
+publications. This option is not mounted in the executable or available
+as a client group-writer feature.

@@ -179,8 +179,12 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.LocalBroker != nil && protected.Audience == nil && protected.OwnedGroup == nil {
 			return nil, errors.New("centrifuge: protected broker requires a route audience")
 		}
-		if protected.OwnedGroup != nil && (protected.OwnedGroup.Topic() == "" || protected.LocalRegistry.FreshnessLease() == 0 || protected.Audience != nil) {
+		if protected.OwnedGroup != nil && (protected.OwnedGroup.Topic() == "" || protected.LocalRegistry.FreshnessLease() == 0) {
 			return nil, errors.New("centrifuge: owned group requires local fixture and freshness registry")
+		}
+		if protected.OwnedGroup != nil && protected.Audience != nil &&
+			(protected.LocalBroker == nil || !protected.Audience.MatchesScope(protected.OwnedGroup.route.Scope())) {
+			return nil, errors.New("centrifuge: combined owned routes require one explicit broker and scope")
 		}
 		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
 			return nil, errors.New("centrifuge: protected audience requires a freshness registry")

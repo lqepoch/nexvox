@@ -203,14 +203,35 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 		broker = ownedProtectedClaimBroker(t, ctx, pinned)
 		nodes = 2
 	}
+	var worldAuthority *ProtectedWorldSubscription
+	if broker != nil {
+		control, err := channel.NewWorldChannelKey(tenant, world, route.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := protectedWorldSubscriptionKey(control)
+		row["schema"], row["tenant"], row["world"] = str(protectedWorldSubscriptionSchema), str(tenant.String()), str(world.String())
+		row["channel"], row["revision"], row["public_live"] = str(control.Channel().String()), protectedUint(1), active
+		put(table, row)
+		worldAuthority, err = NewProtectedWorldSubscription(table, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	sockets := make([]ownedGroupSocket, 0, nodes)
 	for range nodes {
-		sockets = append(sockets, openOwnedGroupSocket(t, ctx, authority, sessions, login.token, fresh, route, provider, broker))
+		sockets = append(sockets, openOwnedGroupSocket(t, ctx, authority, sessions, login.token, fresh, route, provider, worldAuthority, broker))
 	}
 	const markerBefore = `{"marker":"before-member-removal"}`
 	sockets[0].publish(markerBefore)
 	for _, socket := range sockets {
 		socket.expectBefore(markerBefore)
+	}
+	if worldAuthority != nil {
+		sockets[0].publishWorld("world-before", "World before Guild removal")
+		for _, socket := range sockets {
+			socket.expectWorld("world-before", "World before Guild removal")
+		}
 	}
 	type removal struct {
 		revision uint64
@@ -247,6 +268,13 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 	sockets[0].publish(`{"marker":"after-member-removal"}`)
 	for _, socket := range sockets {
 		socket.assertFenced()
+	}
+	if worldAuthority != nil {
+		sockets[0].publishWorld("world-after", "World after Guild removal")
+		for _, socket := range sockets {
+			socket.expectWorld("world-after", "World after Guild removal")
+		}
+		t.Log("Both original sockets continued receiving World publications after Guild dequeue denial")
 	}
 	t.Logf("Independent owned DynamoDB rechecks fenced %d existing Guild WSS connections and retained World admission", nodes)
 	other, _ := channel.NewRoutingKey(channel.KindAlliance, route.Scope(), route.ID())
