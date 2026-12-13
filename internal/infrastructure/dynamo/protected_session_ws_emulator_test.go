@@ -166,15 +166,18 @@ func TestDynamoDBLocalProtectedSessionFreshWorldSubscriptions(t *testing.T) {
 	}
 	for _, codec := range codecs {
 		t.Run(codec.name, func(t *testing.T) {
-			testProtectedWorldWire(t, codec, false)
+			testProtectedWorldWire(t, codec, false, "")
 		})
 	}
 	t.Run("centrifuge-json-drain-timeout", func(t *testing.T) {
-		testProtectedWorldWire(t, codecs[0], true)
+		testProtectedWorldWire(t, codecs[0], true, "")
+	})
+	t.Run("named-tls-protobuf", func(t *testing.T) {
+		testProtectedWorldWire(t, codecs[1], false, "nexvox-wss.test")
 	})
 }
 
-func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeout bool) {
+func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeout bool, directName string) {
 	t.Helper()
 	holdSealed := codec.kind == websocket.TextMessage
 	drain, testBudget := 2*time.Second, 8*time.Second
@@ -276,7 +279,11 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 	public, next := key(tenant, world, "one"), key(tenant, world, "two")
 	recovered := key(tenant, world, "recovered")
 	foreignAlias, otherWorldAlias := key(foreign, world, "one"), key(tenant, otherWorld, "one")
-	cert, localTrust := ownedProtectedTLS(t)
+	var dnsNames []string
+	if directName != "" {
+		dnsNames = []string{directName, "other-wss.test"}
+	}
+	cert, localTrust := ownedProtectedTLS(t, dnsNames...)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -293,7 +300,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 			}
 			return nil
 		},
-		Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
+		Certificate: cert, DirectTLSName: directName, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 3 * time.Second, Idle: 3 * time.Second, Drain: drain,
 	})
 	if err != nil {
@@ -306,12 +313,22 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		}
 	})
 	target := host.Addr().String()
-	baseURL := "https://" + target
+	endpoint := target
+	if directName != "" {
+		_, port, err := net.SplitHostPort(target)
+		if err != nil {
+			t.Fatal("invalid owned listener address")
+		}
+		endpoint = net.JoinHostPort(directName, port)
+	}
+	baseURL := "https://" + endpoint
 	dialOwned := func(ctx context.Context, network, address string) (net.Conn, error) {
-		if address != target {
+		if address != endpoint {
 			return nil, errors.New("unexpected protected fixture destination")
 		}
-		return (&net.Dialer{}).DialContext(ctx, network, address)
+		// Physically dial only the owned socket, never system DNS.
+		// 只连接自有套接字，不访问系统 DNS。
+		return (&net.Dialer{}).DialContext(ctx, network, target)
 	}
 	tlsClient := &tls.Config{RootCAs: localTrust, MinVersion: tls.VersionTLS13}
 	httpTransport := &http.Transport{DialContext: dialOwned, TLSClientConfig: tlsClient}
@@ -365,6 +382,42 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		return value
 	}
 	validBody := `{"characterId":"` + character.String() + `"}`
+	if directName != "" {
+		// These names are covered by the fixture certificate; reject at the server SNI boundary.
+		// 以下名称均由测试证书覆盖，必须由服务端 SNI 边界拒绝。
+		for _, tlsName := range []string{"other-wss.test", "127.0.0.1"} {
+			probe := tls.Dialer{Config: &tls.Config{RootCAs: localTrust, MinVersion: tls.VersionTLS13, ServerName: tlsName}}
+			conn, err := probe.DialContext(ctx, "tcp", target)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if err == nil {
+				t.Fatal("named listener accepted unexpected or missing SNI")
+			}
+		}
+		for _, mismatch := range []struct{ host, origin string }{{host: target}, {origin: "https://other-wss.test"}} {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+httpapi.ProtectedExchangePath, strings.NewReader(validBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+credential)
+			req.Header.Set("Content-Type", "application/json")
+			if mismatch.host != "" {
+				req.Host = mismatch.host
+			}
+			if mismatch.origin != "" {
+				req.Header.Set("Origin", mismatch.origin)
+			}
+			res, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = res.Body.Close()
+			if res.StatusCode != http.StatusForbidden || res.Header.Get("Cache-Control") != "private, no-store" {
+				t.Fatal("named listener failed to reject foreign Host or Origin")
+			}
+		}
+	}
 	exchangeHTTP(credential, validBody, http.StatusForbidden, "Forwarded")
 	exchangeHTTP(credential, validBody, http.StatusForbidden, "x-fOrWaRdEd-fixture")
 	exchangeHTTP(credential, `{"characterId":"authority-character","tenant":"override"}`, http.StatusBadRequest)
@@ -396,9 +449,13 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		t.Fatal("confirmed issue did not use both exact provider tables")
 	}
 	wireReads.point.Store(0)
-	wsURL := "wss://" + target + "/connection/websocket"
+	wsURL := "wss://" + endpoint + "/connection/websocket"
+	var socketHeaders http.Header
+	if directName != "" {
+		socketHeaders = http.Header{"Origin": []string{baseURL}}
+	}
 	dialer := websocket.Dialer{HandshakeTimeout: time.Second, Subprotocols: []string{codec.name}, TLSClientConfig: tlsClient, NetDialContext: dialOwned}
-	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+	conn, _, err := dialer.DialContext(ctx, wsURL, socketHeaders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +538,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 		t.Fatal("late real response was not denied exactly once without discovery fallback")
 	}
 	subscribe(6, recovered, true)
-	retiring, _, err := dialer.DialContext(ctx, wsURL, nil)
+	retiring, _, err := dialer.DialContext(ctx, wsURL, socketHeaders)
 	if err != nil {
 		t.Fatal("dial the protected connection to revoke")
 	}
@@ -657,7 +714,7 @@ func testProtectedWorldWire(t *testing.T, codec protectedCodec, expectDrainTimeo
 
 }
 
-func ownedProtectedTLS(t *testing.T) (tls.Certificate, *x509.CertPool) {
+func ownedProtectedTLS(t *testing.T, dnsNames ...string) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -667,7 +724,7 @@ func ownedProtectedTLS(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "owned local protected fixture"},
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		BasicConstraintsValid: true, IsCA: true, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, DNSNames: dnsNames}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)

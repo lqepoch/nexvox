@@ -100,7 +100,7 @@ func TestProtectedRuntimeRefusesIncompleteStartupAndClosesOwnedListener(t *testi
 
 func TestProtectedHTTPSRejectsForwardedPlainOrForeignIngress(t *testing.T) {
 	addr := netip.MustParseAddrPort("127.0.0.1:4550")
-	handler := localHTTPS(addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := localHTTPS(addr, "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	for _, tc := range []struct {
@@ -141,7 +141,7 @@ func TestProtectedHTTPSRejectsForwardingHeaderNamesRegardlessOfValue(t *testing.
 	addr := netip.MustParseAddrPort("127.0.0.1:4550")
 	for _, header := range []string{"fOrWaRdEd", "x-fOrWaRdEd-fixture"} {
 		t.Run(header, func(t *testing.T) {
-			handler := localHTTPS(addr, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			handler := localHTTPS(addr, "", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				t.Fatal("forwarded request reached protected routing")
 			}))
 			w := httptest.NewRecorder()
@@ -168,7 +168,20 @@ func TestProtectedRuntimeRejectsTypedNilOwners(t *testing.T) {
 			t.Fatal("typed nil owner survived startup boundary")
 		}
 	}
-	if validCertificate(netip.MustParseAddrPort("127.0.0.1:4321"), tls.Certificate{PrivateKey: signer}, time.Now()) {
+	if validCertificate("127.0.0.1", tls.Certificate{PrivateKey: signer}, time.Now()) {
 		t.Fatal("typed nil signer admitted")
+	}
+}
+
+func TestDirectTLSNameRequiresCanonicalDNS(t *testing.T) {
+	for _, value := range []string{"wss.test", "edge-1.chat.example"} {
+		if !validDirectTLSName(value) {
+			t.Fatalf("valid name rejected: %s", value)
+		}
+	}
+	for _, value := range []string{"", "localhost", "127.0.0.1", "wss.TEST", "wss.test.", "*.test", "wss.test:443", "a..test", "-a.test", "é.test"} {
+		if validDirectTLSName(value) {
+			t.Fatalf("noncanonical name accepted: %s", value)
+		}
 	}
 }
