@@ -116,6 +116,14 @@ export interface TimedEventWindow {
   readonly partial: boolean;
 }
 
+/** A current roster-scoped chat observation, not a game login or definitive offline status.
+ * 当前活动名册范围内的聊天观测，不代表游戏登录或确定离线。 */
+export interface EventRosterMemberStatus {
+  readonly account: string;
+  readonly connection: "connected" | "not_observed" | "unknown";
+  readonly activity: "recent" | "not_observed" | "unknown";
+}
+
 function instantOrder(v: string): string {
   return v.slice(0, 19) + (v[19] === "." ? v.slice(20, -1) : "").padEnd(9, "0");
 }
@@ -551,6 +559,29 @@ export class NexVoxRestClient {
     if (!isObject(result) || !exactShape(result, ["messageId", "delivery"]) ||
         !isID(result.messageId) || result.delivery !== "ephemeral") throw new ProtocolError();
     return result.messageId;
+  }
+
+  /** Observe up to eight game-authorized targets. An omitted target is not evidence that it is offline.
+   * 最多观测八个获游戏授权的对象；未返回对象不代表其离线。 */
+  async listTimedEventMemberStatuses(eventId: string, accounts: readonly string[], signal?: AbortSignal):
+      Promise<readonly EventRosterMemberStatus[]> {
+    if (!isID(eventId) || !Array.isArray(accounts) || accounts.length === 0 || accounts.length > 8 ||
+        accounts.some((account) => !isID(account)) || new Set(accounts).size !== accounts.length) {
+      throw new TypeError("Invalid event roster query.");
+    }
+    const requested = new Set(accounts);
+    const value = await this.#request(this.#origin + "/v1/chat/events/" + eventId + "/member-statuses", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({accounts}),
+    }, 200, 4096, signal);
+    if (!isObject(value) || !exactShape(value, ["members"]) || !Array.isArray(value.members) ||
+        value.members.length > accounts.length) throw new ProtocolError();
+    return value.members.map((item: unknown): EventRosterMemberStatus => {
+      if (!isObject(item) || !exactShape(item, ["account", "connection", "activity"]) ||
+          !isID(item.account) || !requested.delete(item.account) ||
+          (item.connection !== "connected" && item.connection !== "not_observed" && item.connection !== "unknown") ||
+          (item.activity !== "recent" && item.activity !== "not_observed" && item.activity !== "unknown")) throw new ProtocolError();
+      return {account: item.account, connection: item.connection, activity: item.activity};
+    });
   }
 
   #postPrivate(path: string, body: object, status: number, limit: number, signal?: AbortSignal,

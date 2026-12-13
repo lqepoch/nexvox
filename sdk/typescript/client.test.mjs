@@ -362,3 +362,26 @@ test("timed events use an exact native topic and do not retry an unconfirmed sen
   });
   await assert.rejects(malformed.getTimedEvent("event-a"), ProtocolError);
 });
+
+test("roster status preserves unknown coverage and cannot disclose unrequested accounts", async () => {
+  let calls = 0;
+  let discloseForeign = false;
+  const client = new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: () => credential,
+    fetch: async (url, options) => {
+      calls++;
+      assert.equal(new URL(url).pathname, "/v1/chat/events/event-a/member-statuses");
+      assert.deepEqual(JSON.parse(options.body), {accounts: ["member-a", "unassigned"]});
+      return json({members: [{
+        account: discloseForeign ? "another-actor" : "member-a", connection: "unknown", activity: "recent",
+      }]}, 200);
+    },
+  });
+  assert.deepEqual(await client.listTimedEventMemberStatuses("event-a", ["member-a", "unassigned"]),
+    [{account: "member-a", connection: "unknown", activity: "recent"}]);
+  await assert.rejects(client.listTimedEventMemberStatuses("event-a", ["member-a", "member-a"]), TypeError);
+  discloseForeign = true;
+  await assert.rejects(client.listTimedEventMemberStatuses("event-a", ["member-a", "unassigned"]), ProtocolError);
+  assert.equal(calls, 2);
+});

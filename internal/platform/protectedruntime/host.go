@@ -23,6 +23,7 @@ import (
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/protectedchat"
+	"github.com/lqepoch/nexvox/internal/app/rosterstatus"
 	"github.com/lqepoch/nexvox/internal/app/send"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
@@ -120,14 +121,16 @@ type PrivateInboxConfig struct {
 // TimedEventsConfig mounts workload control and the same bounded event subscription authority.
 // TimedEventsConfig 挂载工作负载控制及同一套有界活动订阅权限。
 type TimedEventsConfig struct {
-	Scope       channel.ChannelScope
-	Auth        *identity.WorkloadAuthenticator
-	Operations  httpapi.TimedEventControlOperations
-	Player      httpapi.TimedEventPlayerOperations
-	Observe     func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
-	ObserveSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
-	Lease       time.Duration
-	Timeout     time.Duration
+	Scope        channel.ChannelScope
+	Auth         *identity.WorkloadAuthenticator
+	Operations   httpapi.TimedEventControlOperations
+	Player       httpapi.TimedEventPlayerOperations
+	Observe      func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	ObserveSend  func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	StatusRoster func(context.Context, identity.ProtectedActor, channel.RoutingKey, []identity.UserID) ([]identity.RosterStatusSubject, error)
+	Activity     rosterstatus.Activity
+	Lease        time.Duration
+	Timeout      time.Duration
 }
 
 // GroupTestConfig binds one owned route to separate subscribe and ephemeral send authority.
@@ -325,6 +328,8 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 	}
 	var timedControl, timedPlayer http.Handler
 	var timedSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	var statusRoster func(context.Context, identity.ProtectedActor, channel.RoutingKey, []identity.UserID) ([]identity.RosterStatusSubject, error)
+	var eventActivity rosterstatus.Activity
 	if e := cfg.TimedEvents; e != nil {
 		timedControl, err = httpapi.NewTimedEventControlHandler(e.Scope, e.Auth, e.Operations, e.Timeout, cfg.Diagnostics)
 		if err != nil {
@@ -335,6 +340,7 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 			return nil, ErrConfig
 		}
 		timedSend = e.ObserveSend
+		statusRoster, eventActivity = e.StatusRoster, e.Activity
 
 		group, err = centrifuge.NewTimedEventGroups(e.Scope, e.Observe, e.Lease)
 		if err != nil {
@@ -368,7 +374,7 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
 			Bind: application.Bind, Authorize: application.AuthorizeSubscription, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
-			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend, ObserveTimedEventSend: timedSend, ManagedGatewayBroker: managedBroker, GatewayOriginCheck: originCheck,
+			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend, ObserveTimedEventSend: timedSend, AuthorizeEventRoster: statusRoster, EventActivity: eventActivity, ManagedGatewayBroker: managedBroker, GatewayOriginCheck: originCheck,
 			NativeWorldRecovery: nativeRecovery,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := authorityGate.Acquire()
@@ -452,13 +458,24 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 		if err != nil {
 			return nil, ErrConfig
 		}
+		var roster http.Handler
+		if cfg.TimedEvents.StatusRoster != nil {
+			roster, err = httpapi.NewEventRosterStatusHandler(cfg.TimedEvents.Scope, cfg.TimedEvents.Timeout, rt.EventRosterStatus, cfg.Diagnostics)
+			if err != nil {
+				return nil, ErrConfig
+			}
+		}
+
 		mux.Handle(httpapi.TimedEventControlPath, ownedRequest(timedControl))
 		mux.Handle(httpapi.TimedEventControlPath+"/", ownedRequest(timedControl))
 		mux.Handle(httpapi.TimedEventPlayerPath, ownedRequest(timedPlayer))
 		mux.Handle(httpapi.TimedEventPlayerPath+"/", ownedRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/messages") {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/messages"):
 				publish.ServeHTTP(w, r)
-			} else {
+			case roster != nil && strings.HasSuffix(r.URL.Path, httpapi.TimedEventRosterStatusSuffix):
+				roster.ServeHTTP(w, r)
+			default:
 				timedPlayer.ServeHTTP(w, r)
 			}
 		})))

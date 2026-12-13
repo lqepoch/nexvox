@@ -63,6 +63,7 @@ func (a *Adapter) SendOwnedGroup(ctx context.Context, credential string, route c
 	if call.Err() != nil || owner.Err() != nil || !time.Now().Before(initial.ExpiresAt) {
 		return zero, send.ErrDenied
 	}
+	var eventVersion channel.GroupMembershipVersion
 	if route.Kind() == channel.KindEvent {
 		if a.ownedGroupSend.ObserveTimedEventSend == nil {
 			return zero, send.ErrDenied
@@ -74,6 +75,7 @@ func (a *Adapter) SendOwnedGroup(ctx context.Context, credential string, route c
 		if err != nil {
 			return zero, send.ErrUnavailable
 		}
+		eventVersion = version
 		var end context.CancelFunc
 		call, end = context.WithDeadline(call, version.EventUntil)
 		defer end()
@@ -113,6 +115,9 @@ func (a *Adapter) SendOwnedGroup(ctx context.Context, credential string, route c
 	if err := a.publishJSON(call, topic, nil, payload); err != nil || call.Err() != nil ||
 		owner.Err() != nil || !time.Now().Before(active.ExpiresAt) {
 		return zero, send.ErrUnavailable
+	}
+	if route.Kind() == channel.KindEvent && a.eventRoster != nil && a.eventRoster.EventActivity != nil {
+		_ = a.eventRoster.EventActivity.Mark(call, route, identity.RosterStatusSubject{Actor: active.Actor, Version: eventVersion})
 	}
 	return id, nil
 }

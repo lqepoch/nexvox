@@ -59,6 +59,10 @@ func TestAWSEmulatorProtectedNativeTimedEventControl(t *testing.T) {
 	testOwnedNativeCommand(t, "events")
 }
 
+func TestAWSEmulatorProtectedNativeEventRosterStatus(t *testing.T) {
+	testOwnedNativeCommand(t, "event-status")
+}
+
 func TestAWSEmulatorProtectedNativeLeasedWriter(t *testing.T) {
 	testOwnedNativeCommand(t, "leased")
 }
@@ -79,7 +83,8 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
 	position := mode == "position"
 	inbox := mode == "inbox"
-	timed := mode == "events"
+	status := mode == "event-status"
+	timed := mode == "events" || status
 	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position
 	due := mode == "due" || snapshot
 	if runtime.GOOS == "windows" {
@@ -263,8 +268,9 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authority, Item: row}); err != nil {
 			t.Fatal("owned formal event authority could not be provisioned", err)
 		}
-		settings["timed_events"] = map[string]string{
+		settings["timed_events"] = map[string]any{
 			"app_client_id": id, "scope": ownedMachineScope, "writer_id": writer.String(), "writer_epoch": "1",
+			"member_status_enabled": status,
 		}
 	} else if inbox {
 		settings["private_inbox"] = pairConfig
@@ -411,6 +417,12 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		if peer == "" || peer == token {
 			t.Fatal("could not establish an independent player session")
 		}
+		if status {
+			verifyFormalEventRosterStatus(t, ctx, client, binary, settings, trust, address, cert.Certificate[0], actor, post, outsider, machineToken, token, peer)
+			finishOwnedNativeCommand(t, cmd, socket, errOut)
+			return
+		}
+
 		peerSocket, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
 		if err != nil {
 			t.Fatal(err)

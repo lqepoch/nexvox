@@ -146,7 +146,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		return err
 	}
 	defer releasePrivate()
-	events, releaseEvents, err := c.timedEvents(owner, client, identityConfig.Cognito.Issuer, tenant, world, source)
+	events, releaseEvents, err := c.timedEvents(owner, client, identityConfig.Cognito.Issuer, tenant, world, source, broker)
 	if err != nil {
 		return err
 	}

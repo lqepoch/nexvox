@@ -18,6 +18,7 @@ import (
 	"github.com/centrifugal/protocol"
 	"github.com/lqepoch/nexvox/internal/app/identity"
 	"github.com/lqepoch/nexvox/internal/app/publication"
+	"github.com/lqepoch/nexvox/internal/app/rosterstatus"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
@@ -105,7 +106,14 @@ type ProtectedWorldConfig struct {
 	// ObserveTimedEventSend returns current send authority and the hard deadline for an event.
 	// ObserveTimedEventSend 返回活动的当前发送权威和硬截止时间。
 	ObserveTimedEventSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
-	NativeWorldRecovery   *OwnedNativeRecoveryConfig
+	// AuthorizeEventRoster checks the viewer and target actors coherently before and after observing them.
+	// AuthorizeEventRoster 在观测前后都一致核验查看者和目标主体。
+	AuthorizeEventRoster func(context.Context, identity.ProtectedActor, channel.RoutingKey, []identity.UserID) ([]identity.RosterStatusSubject, error)
+	// EventActivity is a shared, expiring observation store for confirmed event chat actions.
+	// EventActivity 是已确认活动聊天行为的共享限时观测存储。
+	EventActivity rosterstatus.Activity
+
+	NativeWorldRecovery *OwnedNativeRecoveryConfig
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -137,6 +145,7 @@ type Adapter struct {
 	protectedWorld  bool
 	ownedGroup      *OwnedGroup
 	ownedGroupSend  *ProtectedWorldConfig
+	eventRoster     *ProtectedWorldConfig
 	ownedGroupLog   DiagnosticRecorder
 	protectedBroker bool
 	audience        *worldruntime.AudienceOwner
@@ -222,6 +231,13 @@ func New(cfg Config) (*Adapter, error) {
 		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
 			return nil, errors.New("centrifuge: protected audience requires a freshness registry")
 		}
+		if protected.AuthorizeEventRoster != nil || protected.EventActivity != nil {
+			if protected.AuthorizeEventRoster == nil || protected.EventActivity == nil || protected.ObserveTimedEventSend == nil ||
+				protected.LocalBroker == nil || protected.OwnedGroup == nil || !protected.OwnedGroup.eventScope.Valid() {
+				return nil, errors.New("centrifuge: roster status requires the scoped owned event runtime")
+			}
+		}
+
 		if option := protected.NativeWorldRecovery; option != nil {
 			if protected.LocalBroker == nil || protected.Audience == nil || protected.OwnedGroup != nil || cfg.TradeHistory != nil {
 				return nil, errWorldRecoveryFloor
@@ -320,7 +336,7 @@ func New(cfg Config) (*Adapter, error) {
 	var connections *connectionControl
 	if protected.Bind != nil && protected.LocalRegistry != nil && protected.LocalRegistry.FreshnessLease() > 0 &&
 		(protected.LocalBroker != nil || protected.ManagedGatewayBroker != nil) {
-		connections = newConnectionControl(node)
+		connections = newConnectionControl(node, protected.AuthorizeEventRoster != nil)
 	}
 	node.OnConnecting(func(ctx context.Context, event upstream.ConnectEvent) (upstream.ConnectReply, error) {
 		if event.Token == "" {
@@ -534,6 +550,11 @@ func New(cfg Config) (*Adapter, error) {
 	if protected.AuthorizeOwnedGroupSend != nil || protected.ObserveTimedEventSend != nil {
 		groupSend = &protected
 	}
+	var eventRoster *ProtectedWorldConfig
+	if protected.AuthorizeEventRoster != nil {
+		eventRoster = &protected
+	}
+
 	return &Adapter{
 		node:            node,
 		tradeEnabled:    cfg.TypedSubscriptions[channel.KindTrade] != nil,
@@ -543,6 +564,7 @@ func New(cfg Config) (*Adapter, error) {
 		protectedWorld:  protected.Bind != nil,
 		ownedGroup:      protected.OwnedGroup,
 		ownedGroupSend:  groupSend,
+		eventRoster:     eventRoster,
 		ownedGroupLog:   cfg.Diagnostics,
 		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience, recovery: recovery, connections: connections,
 		release: release,

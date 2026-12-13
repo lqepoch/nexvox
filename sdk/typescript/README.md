@@ -86,3 +86,12 @@ automatically replayed. Do not put a game-service workload credential in a playe
 持有受保护玩家会话后，可用 `listTimedEvents()` 查询有界活动窗口，或按活动 ID 查询。
 用原生实时客户端订阅返回的 `topic`；它不代表权限，并可能到期。消息仅提交一次，
 未知发布结果不会自动重放。玩家端不得保存游戏服务凭据。
+
+Use `listTimedEventMemberStatuses(eventId, accounts)` with up to eight known,
+unique roster accounts. Omitted rows are not observations. `connected` means
+an observed protected chat connection, not game login. `recent` means an observed
+confirmed event chat action. An `unknown` result must not render as offline.
+
+用 `listTimedEventMemberStatuses(eventId, accounts)` 查询最多八个已知且不重复的名册账户。
+省略记录不构成观测。连接只代表受保护聊天连接，不代表登录游戏；近期活动只表示
+观测到获确认的活动聊天。未知不得显示为离线。

@@ -31,11 +31,13 @@ const (
 )
 
 type connectionControl struct {
-	node   *upstream.Node
-	key    [32]byte
-	active chan struct{}
-	remote chan struct{}
-	closed atomic.Bool
+	node         *upstream.Node
+	key          [32]byte
+	active       chan struct{}
+	remote       chan struct{}
+	rosterLocal  chan struct{}
+	rosterRemote chan struct{}
+	closed       atomic.Bool
 }
 
 type selfConnectionRequest struct {
@@ -55,10 +57,23 @@ type selfConnectionReply struct {
 	Found   bool                             `json:"found,omitempty"`
 }
 
-func newConnectionControl(node *upstream.Node) *connectionControl {
+func newConnectionControl(node *upstream.Node, eventRoster bool) *connectionControl {
 	cc := &connectionControl{node: node, active: make(chan struct{}, 4), remote: make(chan struct{}, 8)}
+	if eventRoster {
+		cc.rosterLocal, cc.rosterRemote = make(chan struct{}, 2), make(chan struct{}, 4)
+	}
 	_, _ = rand.Read(cc.key[:])
 	node.OnSurvey(func(event upstream.SurveyEvent, reply upstream.SurveyCallback) {
+		if event.Op == eventRosterSurvey && eventRoster {
+			select {
+			case cc.rosterRemote <- struct{}{}:
+				defer func() { <-cc.rosterRemote }()
+				reply(cc.serveRosterObservation(event.Data))
+			default:
+				reply(upstream.SurveyReply{Code: 1})
+			}
+			return
+		}
 		if cc.closed.Load() || event.Op != selfConnectionSurvey || len(event.Data) > maxSelfControlBytes {
 			reply(upstream.SurveyReply{Code: 1})
 			return
@@ -117,6 +132,20 @@ func (r selfConnectionRequest) matches(a identity.ProtectedActor) bool {
 		r.Generation == uint64(a.Generation) && r.Revision == a.Revision
 }
 
+func observedControlPeer(peer *upstream.Client, request selfConnectionRequest) (connectionSubject, bool) {
+	if peer == nil {
+		return connectionSubject{}, false
+	}
+	subject, ok := peer.Context().Value(subjectKey{}).(connectionSubject)
+	first, sealed := subject.reference.Initial()
+	if !ok || !sealed || peer.Context().Err() != nil || !time.Now().Before(first.ExpiresAt) ||
+		!request.matches(first.Actor) || subject.delivery == nil || !subject.delivery.registration.Load().LocallyFresh() ||
+		subject.connectedAt.IsZero() {
+		return connectionSubject{}, false
+	}
+	return subject, true
+}
+
 func (c *connectionControl) local(req selfConnectionRequest) selfConnectionReply {
 	if c.closed.Load() {
 		return selfConnectionReply{Partial: true}
@@ -124,19 +153,13 @@ func (c *connectionControl) local(req selfConnectionRequest) selfConnectionReply
 	var out selfConnectionReply
 	user := namespacedUserID(Subject{TenantID: req.Tenant, UserID: req.Character})
 	for _, peer := range c.node.Hub().UserConnections(user) {
-		subject, ok := peer.Context().Value(subjectKey{}).(connectionSubject)
-		first, sealed := subject.reference.Initial()
-		if !ok || !sealed || peer.Context().Err() != nil || !time.Now().Before(first.ExpiresAt) ||
-			!req.matches(first.Actor) || subject.delivery == nil {
+		subject, ok := observedControlPeer(peer, req)
+		if !ok {
 			continue
 		}
+		first, _ := subject.reference.Initial()
 		reg := subject.delivery.registration.Load()
-		if !reg.LocallyFresh() {
-			continue
-		}
-		if subject.connectedAt.IsZero() {
-			continue
-		}
+
 		ref := c.reference(first.Actor, peer.ID())
 		if req.Target != "" {
 			if hmac.Equal([]byte(req.Target), []byte(ref)) {
