@@ -53,6 +53,30 @@ export interface HistoryOptions {
   readonly signal?: AbortSignal;
 }
 
+/** One live chat connection; not a GameLift login or durable device record.
+ * 一条实时聊天连接，不是 GameLift 登录或持久设备记录。 */
+export interface SelfConnection {
+  readonly reference: string;
+  readonly connectedAt: string;
+}
+
+/** Current observed coverage; partial never means the player is offline.
+ * 当前观测覆盖范围，部分结果绝不代表玩家离线。 */
+export interface SelfConnectionPage {
+  readonly connections: readonly SelfConnection[];
+  readonly scope: "observed-chat-nodes";
+  readonly next: string;
+  readonly partial: boolean;
+}
+
+/** Controls for one bounded self-connection query.
+ * 一次有界自有连接查询的控制项。 */
+export interface SelfConnectionOptions {
+  readonly pageSize?: number;
+  readonly after?: string;
+  readonly signal?: AbortSignal;
+}
+
 const statuses = {
   400: ["invalid_request", "no_retry"],
   401: ["unauthenticated", "no_retry"],
@@ -185,6 +209,42 @@ function history(value: unknown): HistoryPage {
   return {messages, nextPageToken: typeof value.nextPageToken === "string" ? value.nextPageToken : ""};
 }
 
+function validConnectionRef(value: unknown): value is string {
+  return typeof value === "string" && value.length === 43 && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
+}
+
+/** Read the optional reference from decoded native connect reply data.
+ * 从已解码的原生连接回包数据中读取可选的连接引用。 */
+export function selfReferenceFromConnectData(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isObject(value) || !Object.hasOwn(value, "selfConnectionRef")) return undefined;
+  if (!validConnectionRef(value.selfConnectionRef)) throw new ProtocolError();
+  return value.selfConnectionRef;
+}
+
+function selfInventory(value: unknown, requested: number, after: string): SelfConnectionPage {
+  if (!isObject(value) || !exactShape(value, ["connections", "next", "partial", "scope"]) ||
+      !Array.isArray(value.connections) || value.connections.length > requested ||
+      typeof value.partial !== "boolean" || value.scope !== "observed-chat-nodes" ||
+      (value.next !== "" && (value.partial || !validConnectionRef(value.next)))) {
+    throw new ProtocolError();
+  }
+  let previous = after;
+  const connections = value.connections.map((item: unknown): SelfConnection => {
+    if (!isObject(item) || !exactShape(item, ["reference", "connectedAt"]) ||
+        !validConnectionRef(item.reference) || item.reference <= previous ||
+        typeof item.connectedAt !== "string" ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(item.connectedAt) ||
+        /[\r\n]/.test(item.connectedAt) || !Number.isFinite(Date.parse(item.connectedAt))) {
+      throw new ProtocolError();
+    }
+    previous = item.reference;
+    return {reference: item.reference, connectedAt: item.connectedAt};
+  });
+  if (value.next !== "" && (connections.length !== requested || value.next !== previous)) throw new ProtocolError();
+  return {connections, scope: value.scope, next: value.next, partial: value.partial};
+}
+
 const maxJSONDepth = 32;
 
 // JSON.parse enforces grammar, but discards duplicate object members. Walk the
@@ -295,6 +355,30 @@ export class NexVoxRestClient {
       throw new ProtocolError();
     }
     return result;
+  }
+
+  /** List only the current account and character binding's observed chat connections.
+   * 只列出当前账号及角色绑定的已观测聊天连接。 */
+  async listSelfConnections(options: SelfConnectionOptions = {}): Promise<SelfConnectionPage> {
+    const url = new URL(this.#origin + "/v1/chat/me/connections");
+    const size = options.pageSize ?? 16;
+    if (!Number.isInteger(size) || size < 1 || size > 16) throw new TypeError("Invalid connection page size.");
+    if (options.pageSize !== undefined) url.searchParams.set("pageSize", String(size));
+    const after = options.after ?? "";
+    if (after !== "") {
+      if (!validConnectionRef(after)) throw new TypeError("Invalid connection cursor.");
+      url.searchParams.set("after", after);
+    }
+    return selfInventory(await this.#request(url.toString(), {method: "GET"}, 200, 4096, options.signal), size, after);
+  }
+
+  /** Request closure of one chat connection. A return is acceptance, not a physical close receipt.
+   * 请求关闭一条聊天连接。返回只表示已受理，并非物理关闭凭证。 */
+  async disconnectSelfConnection(reference: string, signal?: AbortSignal): Promise<void> {
+    if (!validConnectionRef(reference)) throw new TypeError("Invalid connection reference.");
+    const result = await this.#request(this.#origin + "/v1/chat/me/connections/" + reference + "/disconnect",
+      {method: "POST"}, 202, 256, signal);
+    if (!isObject(result) || !exactShape(result, ["accepted"]) || result.accepted !== true) throw new ProtocolError();
   }
 
   async #request(url: string, init: RequestInit, expected: number, limit: number, signal?: AbortSignal): Promise<unknown> {

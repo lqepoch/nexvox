@@ -5,7 +5,7 @@ import {resolve} from "node:path";
 import {test} from "node:test";
 import {pathToFileURL} from "node:url";
 
-const {ApiError, NexVoxRestClient, ProtocolError} = await import(
+const {ApiError, NexVoxRestClient, ProtocolError, selfReferenceFromConnectData} = await import(
   pathToFileURL(resolve(process.env.NEXVOX_SDK_BUILD, "client.mjs")).href
 );
 
@@ -229,4 +229,60 @@ test("caps structural nesting before invoking the full native JSON parser", asyn
     }
     assert.equal(fullParses, depth === 32 ? 1 : 0);
   }
+});
+
+test("manages own chat connections via strict, bounded loopback requests", async () => {
+  const own = "A".repeat(43);
+  const other = "B".repeat(42) + "A";
+  const connectedAt = "2026-12-13T14:00:00.000000007Z";
+  assert.equal(selfReferenceFromConnectData({selfConnectionRef: own}), own);
+  assert.equal(selfReferenceFromConnectData({}), undefined);
+  assert.throws(() => selfReferenceFromConnectData({selfConnectionRef: "invalid"}), ProtocolError);
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers.authorization]);
+    res.setHeader("Content-Type", "application/json");
+    if (req.method === "POST") {
+      res.writeHead(202);
+      res.end(JSON.stringify({accepted: true}));
+    } else if (req.url.includes("after=")) {
+      res.end(JSON.stringify({scope: "observed-chat-nodes", connections: [{reference: other, connectedAt}], next: "", partial: false}));
+    } else {
+      res.end(JSON.stringify({scope: "observed-chat-nodes", connections: [{reference: own, connectedAt}], next: own, partial: false}));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const api = new NexVoxRestClient({origin: `http://127.0.0.1:${server.address().port}`, bearerToken: () => credential});
+    const page = await api.listSelfConnections({pageSize: 1});
+    assert.deepEqual(page, {scope: "observed-chat-nodes", connections: [{reference: own, connectedAt}], next: own, partial: false});
+    assert.deepEqual(await api.listSelfConnections({pageSize: 1, after: page.next}), {
+      scope: "observed-chat-nodes", connections: [{reference: other, connectedAt}], next: "", partial: false,
+    });
+    assert.equal(await api.disconnectSelfConnection(other), undefined);
+    await assert.rejects(api.disconnectSelfConnection("B".repeat(43)), TypeError);
+    await assert.rejects(api.listSelfConnections({pageSize: 100}), TypeError);
+    assert.deepEqual(requests, [
+      ["GET", "/v1/chat/me/connections?pageSize=1", `Bearer ${credential}`],
+      ["GET", `/v1/chat/me/connections?pageSize=1&after=${own}`, `Bearer ${credential}`],
+      ["POST", `/v1/chat/me/connections/${other}/disconnect`, `Bearer ${credential}`],
+    ]);
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("does not reinterpret partial inventory or a false disconnect acceptance", async () => {
+  const own = "A".repeat(43);
+  const make = (data, status = 200) => new NexVoxRestClient({
+    origin: "https://api.example.invalid",
+    bearerToken: () => credential,
+    fetch: async () => json(data, status),
+  });
+  assert.deepEqual(await make({scope: "observed-chat-nodes", connections: [], next: "", partial: true}).listSelfConnections(), {
+    scope: "observed-chat-nodes", connections: [], next: "", partial: true,
+  });
+  await assert.rejects(make({scope: "observed-chat-nodes", connections: [], next: own, partial: true}).listSelfConnections(), ProtocolError);
+  await assert.rejects(make({accepted: false}, 202).disconnectSelfConnection(own), ProtocolError);
 });

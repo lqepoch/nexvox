@@ -326,6 +326,11 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 			handler.ServeHTTP(w, r)
 		}))
 	}
+	if rt.HasSelfConnectionControl() {
+		selfConnections := httpapi.NewSelfConnectionsHandler(application.Bind, rt.SelfConnections, rt.RequestSelfDisconnect)
+		mux.Handle(httpapi.SelfConnectionsPath, ownedRequest(selfConnections))
+		mux.Handle(httpapi.SelfConnectionsPath+"/", ownedRequest(selfConnections))
+	}
 	if sendIngress != nil {
 		mux.Handle(httpapi.SendMessagePath, ownedRequest(sendIngress))
 	}

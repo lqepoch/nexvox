@@ -39,3 +39,22 @@ Unity/Unreal engine is exercised.
 验证直接调用 Node，执行严格编译、原有回环和故障测试；临时目录受限，
 且不会安装依赖。CI 在运行前核验官方发行包摘要。
 这些测试不涵盖浏览器登录、生产服务、部署后的 CORS 或 Unity/Unreal 引擎。
+
+
+## Own chat connections
+
+Use a protected application session to call `listSelfConnections({pageSize, after})`.
+Each result describes a chat connection with an opaque reference and
+server-observed UTC start time, not a device identifier or gameplay login.
+`selfReferenceFromConnectData(decodedData)` reads the optional
+`selfConnectionRef` provided in the native protected Connect reply, so the
+UI can identify the current connection. Old or unmounted profiles may omit it.
+A partial result has no cursor; refresh later rather than treating an empty
+result as offline. A normal cursor is not a stable fleet snapshot.
+
+`disconnectSelfConnection(reference)` sends one body-free targeted request.
+Success means accepted, not confirmed socket closure and not token revocation.
+Observe a native close or a subsequent inventory response. A temporary error
+can have an unknown result, so do not turn it into a different target or an
+automatic bulk operation. Certified engine support is separate from this
+TypeScript transport contract.

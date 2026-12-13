@@ -3,7 +3,7 @@
   "info": {
     "title": "NexVox Message API",
     "version": "1.0.0",
-    "description": "World-local messaging. Tenant and channel identifiers are untrusted route selectors: actor and tenant authority are derived from verified credentials and checked for both operations.\n世界内消息服务。租户和频道标识只是未经验证的路由参数；主体和租户权限来自已验证凭据，两项操作均须校验权限。"
+    "description": "World-local messaging. Tenant and channel identifiers are untrusted route selectors: actor and tenant authority are derived from verified credentials and checked for both operations.\n世界内消息服务。租户和频道标识只是未经验证的路由参数；主体和租户权限来自已验证凭据，两项操作均须校验权限。\nSelf-service chat connection management uses a protected application session, not a Cognito token alone.\n自助聊天连接管理使用受保护的应用会话，不接受仅有 Cognito 凭据。"
   },
   "security": [
     {
@@ -129,6 +129,107 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/chat/me/connections": {
+      "get": {
+        "operationId": "ListSelfConnections",
+        "summary": "List the caller's observable chat connections\n列出调用方可观测的聊天连接",
+        "description": "No account or target selector. An empty partial list is not proof of offline status. Only the protected bearer credential is accepted.\n不接受账号或目标参数。部分结果为空不证明离线。仅接受受保护应用会话凭据。",
+        "parameters": [
+          {
+            "name": "pageSize",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16,
+              "default": 16
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "$ref": "#/components/schemas/SelfConnectionReference"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current observed page; partial results have no cursor.\n当前观测页；部分结果不返回游标。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfConnectionPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/chat/me/connections/{reference}/disconnect": {
+      "post": {
+        "operationId": "DisconnectSelfConnection",
+        "summary": "Request closure of one owned chat socket\n请求关闭一条自有聊天套接字",
+        "description": "A 202 is not a physical closure receipt or bearer revocation. The opaque path reference is never authorization. A 503 means the outcome is unknown.\n202 不是物理关闭凭证，也不撤销令牌。不透明路径引用不授予权限。503 表示结果未知。",
+        "parameters": [
+          {
+            "name": "reference",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SelfConnectionReference"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted by the owning node.\n已由连接所属节点受理。",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/PrivateNoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfConnectionDisconnectAcceptance"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -366,6 +467,78 @@
               "retry_with_backoff"
             ],
             "description": "Guidance only for replay-safe requests; never an automatic retry mandate.\n仅作为可安全重放请求的提示，不要求自动重试。"
+          }
+        }
+      },
+      "SelfConnectionReference": {
+        "type": "string",
+        "minLength": 43,
+        "maxLength": 43,
+        "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+      },
+      "SelfConnection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reference",
+          "connectedAt"
+        ],
+        "properties": {
+          "reference": {
+            "$ref": "#/components/schemas/SelfConnectionReference"
+          },
+          "connectedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Server-observed UTC chat connection start.\n服务器观测到的 UTC 聊天连接起点。"
+          }
+        }
+      },
+      "SelfConnectionPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "connections",
+          "next",
+          "partial",
+          "scope"
+        ],
+        "properties": {
+          "connections": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/components/schemas/SelfConnection"
+            }
+          },
+          "next": {
+            "oneOf": [
+              {
+                "const": ""
+              },
+              {
+                "$ref": "#/components/schemas/SelfConnectionReference"
+              }
+            ]
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "scope": {
+            "const": "observed-chat-nodes",
+            "description": "Coverage is the currently observed chat controller cohort, not global game presence.\n覆盖范围仅为当前观测到的聊天控制节点，不代表全局游戏在线状态。"
+          }
+        }
+      },
+      "SelfConnectionDisconnectAcceptance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "const": true
           }
         }
       }

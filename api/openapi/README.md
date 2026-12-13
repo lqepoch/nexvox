@@ -1,6 +1,6 @@
 # NexVox HTTP contracts
 
-- [Existing v1 message contract](nexvox-v1.json): unchanged World message send and its historical acceptance and replay semantics.
+- [v1 message and self-connection contract](nexvox-v1.json): unchanged World send/history plus the protected player's observed chat connection inventory and targeted close. A protected application bearer is required for connection management; 202 confirms acceptance only, a 503 does not confirm or disprove closure, and a partial list is not proof of offline status.
 - [Local opt-in channel operations](nexvox-local-opt-in.json): channel operations, local moderation and owner privacy settings, available in the explicit local devhost only when the corresponding owner-only fixture is configured. Use the listener address the process announces; the spec does not identify a deployed server. These operations are not advertised by the checked-in SDKs or supported in production profiles.
 
 The broadcast responses describe broker acknowledgment only. Neither broadcast accepts an idempotency key or can safely replay an unconfirmed publication. Legacy World `/messages` is separate; its compatibility path is not counted in the World direct quota.
