@@ -114,8 +114,15 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 	if !ok || ctx == nil || ctx.Err() != nil || !validConfig(cfg) || !validCertificate(certificateName(addr, cfg.DirectTLSName), cfg.Certificate, time.Now()) {
 		return nil, ErrConfig
 	}
-	if cfg.LocalRevocations != nil && cfg.LocalRevocations.Registry() == nil {
-		return nil, ErrConfig
+	if cfg.LocalRevocations != nil {
+		registry := cfg.LocalRevocations.Registry()
+		if registry == nil {
+			return nil, ErrConfig
+		}
+		if lease := registry.FreshnessLease(); lease != 0 &&
+			(cfg.IdleRecheck == nil || cfg.IdleRecheck.Interval+cfg.IdleRecheck.Budget >= lease) {
+			return nil, ErrConfig
+		}
 	}
 	sessions, err := identity.NewProtectedSessions(cfg.Accounts, cfg.Sessions, cfg.Session)
 	if err != nil {

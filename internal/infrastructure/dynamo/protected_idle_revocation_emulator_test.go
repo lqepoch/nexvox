@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,12 +44,28 @@ func (f idleAccountFixtures) Authenticate(ctx context.Context, token string) (id
 	return f.second.Authenticate(ctx, token)
 }
 
-func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
-	t.Run("stream-notice", func(t *testing.T) { verifyProtectedIdleRevocation(t, true) })
-	t.Run("no-notice-periodic-recheck", func(t *testing.T) { verifyProtectedIdleRevocation(t, false) })
+type scopedLeaseReadOutage struct {
+	SessionAuthorityClient
+	partition string
+	offline   atomic.Bool
+	failures  atomic.Int32
 }
 
-func verifyProtectedIdleRevocation(t *testing.T, withStream bool) {
+func (o *scopedLeaseReadOutage) GetItem(ctx context.Context, input *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	if o.offline.Load() && protectedText(input.Key["pk"]) == o.partition {
+		o.failures.Add(1)
+		return nil, errors.New("owned generation read unavailable")
+	}
+	return o.SessionAuthorityClient.GetItem(ctx, input, opts...)
+}
+
+func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
+	t.Run("stream-notice", func(t *testing.T) { verifyProtectedIdleRevocation(t, true, false) })
+	t.Run("no-notice-periodic-recheck", func(t *testing.T) { verifyProtectedIdleRevocation(t, false, false) })
+	t.Run("authority-read-outage", func(t *testing.T) { verifyProtectedIdleRevocation(t, false, true) })
+}
+
+func verifyProtectedIdleRevocation(t *testing.T, withStream, withOutage bool) {
 	t.Helper()
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires an owned AWS Emulator integration run")
@@ -102,7 +119,14 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteRevocations, err := NewLocalProtectedRevocationOwner(table, client, actor, revocationConfig)
+	remoteClient := SessionAuthorityClient(client)
+	var outage *scopedLeaseReadOutage
+	if withOutage {
+		outage = &scopedLeaseReadOutage{SessionAuthorityClient: client, partition: protectedText(protectedBindingKey(tenant, account)["pk"])}
+		remoteClient = outage
+		revocationConfig.Registry.FreshnessLease = 800 * time.Millisecond
+	}
+	remoteRevocations, err := NewLocalProtectedRevocationOwner(table, remoteClient, actor, revocationConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +169,9 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream bool) {
 	var remoteRecheck *protectedruntime.IdleRecheckConfig
 	if !withStream {
 		remoteRecheck = &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: time.Second, Batch: 1}
+		if withOutage {
+			remoteRecheck.Budget = 200 * time.Millisecond
+		}
 	}
 	address, remoteAddress := startHost(revocations, nil), startHost(remoteRevocations, remoteRecheck)
 	dialOwned := func(ctx context.Context, network, target string) (net.Conn, error) {
@@ -240,15 +267,6 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream bool) {
 		t.Fatal("tenant reading broadened writer scope or disclosed peer generation", err)
 	}
 
-	// Leave the subscribed socket idle: no new command can trigger revalidation.
-	// 保持已订阅连接空闲：不发送任何会触发重新校验的新命令。
-	principal, _ := sessionregistry.NewPrincipal(tenant, account.String())
-	result, err := revocations.Revoke(ctx, principal, actor.Generation)
-	if (err != nil && !errors.Is(err, sessionrevocation.ErrLocalPending)) ||
-		result.Evidence != sessionrevocation.AdvancedByThisCall || result.Generation != actor.Generation+1 ||
-		result.Details.Notified != 1 || result.Details.Failed != 0 {
-		t.Fatal("durable revocation did not notify the registered local connection", err)
-	}
 	awaitTerminal := func(socket *websocket.Conn) {
 		t.Helper()
 		if err := socket.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
@@ -278,30 +296,56 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream bool) {
 			}
 		}
 	}
-	awaitTerminal(socket)
-	awaitOccupancy(revocations.Registry(), 1)
-	if withStream {
-		if remoteRevocations.Registry().Stats().Occupancy != 2 {
-			t.Fatal("the remote registry changed before processing the stream notice")
+	if outage != nil {
+		outage.offline.Store(true)
+	} else {
+		// Leave the subscribed socket idle: no new command can trigger revalidation.
+		// 保持已订阅连接空闲：不发送任何会触发重新校验的新命令。
+		principal, _ := sessionregistry.NewPrincipal(tenant, account.String())
+		result, err := revocations.Revoke(ctx, principal, actor.Generation)
+		if (err != nil && !errors.Is(err, sessionrevocation.ErrLocalPending)) ||
+			result.Evidence != sessionrevocation.AdvancedByThisCall || result.Generation != actor.Generation+1 ||
+			result.Details.Notified != 1 || result.Details.Failed != 0 {
+			t.Fatal("durable revocation did not notify the registered local connection", err)
 		}
-		notice := awaitEmulatorGenerationNotice(t, ctx, table, principal)
-		if notice.Generation != result.Generation {
-			t.Fatal("stream did not report the committed generation")
-		}
-		// A claimed generation ahead of DynamoDB cannot close either remote connection.
-		// 高于 DynamoDB 已提交值的代次不能关闭任一远端连接。
-		early, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation+1)
-		if !errors.Is(err, sessionregistry.ErrUnavailable) || early.Notified != 0 || remoteRevocations.Registry().Stats().Occupancy != 2 {
-			t.Fatal("unconfirmed stream generation affected a remote socket")
-		}
-		reconciled, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation)
-		if err != nil || reconciled.Notified != 1 || reconciled.Failed != 0 {
-			t.Fatal("the remote registry did not confirm the signal against DynamoDB", err)
+		awaitTerminal(socket)
+		awaitOccupancy(revocations.Registry(), 1)
+		if withStream {
+			if remoteRevocations.Registry().Stats().Occupancy != 2 {
+				t.Fatal("the remote registry changed before processing the stream notice")
+			}
+			notice := awaitEmulatorGenerationNotice(t, ctx, table, principal)
+			if notice.Generation != result.Generation {
+				t.Fatal("stream did not report the committed generation")
+			}
+			// A claimed generation ahead of DynamoDB cannot close either remote connection.
+			// 高于 DynamoDB 已提交值的代次不能关闭任一远端连接。
+			early, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation+1)
+			if !errors.Is(err, sessionregistry.ErrUnavailable) || early.Notified != 0 || remoteRevocations.Registry().Stats().Occupancy != 2 {
+				t.Fatal("unconfirmed stream generation affected a remote socket")
+			}
+			reconciled, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation)
+			if err != nil || reconciled.Notified != 1 || reconciled.Failed != 0 {
+				t.Fatal("the remote registry did not confirm the signal against DynamoDB", err)
+			}
 		}
 	}
 	awaitTerminal(remoteTarget)
 	awaitOccupancy(remoteRevocations.Registry(), 1)
-	for _, unaffected := range []*websocket.Conn{localPeer, peer} {
+	unaffectedConnections := []*websocket.Conn{localPeer, peer}
+	if outage != nil {
+		if outage.failures.Load() == 0 {
+			t.Fatal("idle socket closure was not exercised during the scoped read outage")
+		}
+		outage.offline.Store(false)
+		recovered := open(remoteAddress)
+		if command(recovered, &protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: token}}).Connect == nil ||
+			command(recovered, &protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topic}}).Subscribe == nil {
+			t.Fatal("a newly admitted target did not recover after authority became available")
+		}
+		unaffectedConnections = append(unaffectedConnections, socket, recovered)
+	}
+	for _, unaffected := range unaffectedConnections {
 		if unaffected.SetReadDeadline(time.Now().Add(3*time.Second)) != nil || unaffected.SetWriteDeadline(time.Now().Add(3*time.Second)) != nil {
 			t.Fatal("could not bound the unaffected peer WebSocket")
 		}
@@ -315,7 +359,9 @@ func verifyProtectedIdleRevocation(t *testing.T, withStream bool) {
 	}
 	awaitOccupancy(revocations.Registry(), 0)
 	awaitOccupancy(remoteRevocations.Registry(), 0)
-	if withStream {
+	if withOutage {
+		t.Log("An idle target socket lost its freshness lease during a scoped DynamoDB reader outage; the healthy node and peer remained connected, and fresh admission recovered")
+	} else if withStream {
 		t.Log("DynamoDB stream and confirmed generation closed both idle target sockets while preserving both same-tenant peer sockets")
 	} else {
 		t.Log("Periodic strong-read recheck closed the remote idle target socket with no stream or notification; both same-tenant peer sockets remained authorized")

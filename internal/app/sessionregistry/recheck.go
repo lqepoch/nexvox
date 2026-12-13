@@ -54,11 +54,23 @@ func (r *Registry) RecheckNext(ctx context.Context, limit int) (RecheckResult, e
 		r.rotation.MoveToBack(next)
 		r.mu.Unlock()
 		result.Attempted++
+		var expired Reconciliation
+		var expiryErr error
+		if r.cfg.FreshnessLease != 0 {
+			expired, expiryErr = r.recheckExpired(ctx, p)
+			if ctx.Err() != nil {
+				result.Notified += expired.Notified
+				result.Failed += expired.Failed
+				result.Pending += expired.Pending
+				result.Unavailable++
+				return result, ctx.Err()
+			}
+		}
 		local, err := r.Reconcile(ctx, p)
-		result.Notified += local.Notified
-		result.Failed += local.Failed
-		result.Pending += local.Pending
-		if err != nil {
+		result.Notified += expired.Notified + local.Notified
+		result.Failed += expired.Failed + local.Failed
+		result.Pending += max(expired.Pending, local.Pending)
+		if err != nil || expiryErr != nil {
 			result.Unavailable++
 		}
 	}

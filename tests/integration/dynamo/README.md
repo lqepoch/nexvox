@@ -131,8 +131,16 @@ the remote instance. Its optional owner-bound round-robin uses the same strong
 read to detect the generation advance and closes the same target socket. Both
 unaffected peers keep their original sockets. The worker has a bounded batch
 and per-pass time budget and is joined during host drain. This is a loopback
-path for a healthy authority, not an availability lease. No coverage time is
-promised under authority loss or at production scale.
+path for a healthy authority. A third run enables an opt-in local freshness
+lease and interrupts only the remote target's generation-read call at the
+test's client boundary. DynamoDB remains the official AWS Emulator for all
+healthy reads. Without a notification or a new target command, the receiving
+instance closes its expired idle target. The other physical connections remain
+usable; restoring the reader allows a new admission, never revival of the
+closed incarnation. The lease starts at the authoritative read's beginning,
+not its return, and cannot be renewed by a stale, unavailable, canceled, or
+late result. The test does not simulate a managed AWS outage or establish a
+production coverage or physical-close latency target.
 
 This exercises the AWS SDK stream and generation reconciliation boundaries, not
 a production stream consumer. It does not establish checkpoint or shard-split

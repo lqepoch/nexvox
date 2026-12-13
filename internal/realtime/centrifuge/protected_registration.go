@@ -11,22 +11,22 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/session"
 )
 
-func registerProtectedClient(client *upstream.Client, cfg ProtectedWorldConfig, ref identity.SessionReference) bool {
+func registerProtectedClient(client *upstream.Client, cfg ProtectedWorldConfig, ref identity.SessionReference) *sessionregistry.Registration {
 	active, ok := ref.Initial()
 	if !ok {
 		client.Disconnect(upstream.DisconnectInvalidToken)
-		return false
+		return nil
 	}
 	principal, err := sessionregistry.NewPrincipal(active.Actor.Tenant, active.Actor.Account.String())
 	lifetime, lifetimeErr := session.New(active.ExpiresAt, active.Actor.Generation)
 	if err != nil || lifetimeErr != nil {
 		client.Disconnect(upstream.DisconnectInvalidToken)
-		return false
+		return nil
 	}
 	owner, complete := cfg.acquire()
 	if owner == nil {
 		client.Disconnect(upstream.DisconnectShutdown)
-		return false
+		return nil
 	}
 	defer complete()
 	ctx, cancel := context.WithTimeout(client.Context(), policyTimeout)
@@ -54,14 +54,14 @@ func registerProtectedClient(client *upstream.Client, cfg ProtectedWorldConfig, 
 		default:
 			client.Disconnect(upstream.DisconnectServerError)
 		}
-		return false
+		return nil
 	}
 	// Centrifuge serializes the connect and close callbacks for a physical client.
 	// Centrifuge 对同一个物理客户端依次执行连接和关闭回调。
 	client.OnDisconnect(func(upstream.DisconnectEvent) { registration.Release() })
 	if ctx.Err() != nil || owner.Err() != nil {
 		client.Disconnect(upstream.DisconnectShutdown)
-		return false
+		return nil
 	}
-	return true
+	return registration
 }
