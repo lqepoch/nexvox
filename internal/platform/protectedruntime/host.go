@@ -464,7 +464,8 @@ func validConfig(c Config) bool {
 		(w.Stream != nil && (absentOwner(w.Dispatch) || c.WorldSend == nil))) {
 		return false
 	}
-	if absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
+	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
+		absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
 		c.Exchange > 5*time.Second || c.Exchange > c.Write || c.ReadHeader > c.ReadRequest ||
 		c.DirectTLSName != "" && !validDirectTLSName(c.DirectTLSName) || c.AdvertisedHTTPSPort != 0 && c.DirectTLSName == "" {
 		return false
