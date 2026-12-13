@@ -112,3 +112,10 @@ expected member and actor versions in a single transaction. Competing removal
 commands cannot both advance the revision. An unconfirmed result does not
 authorize a retry or a successful response. This does not authorize a
 timed game-writer credential or release active WebSocket revocation.
+
+The owned transport fixture opts an exact typed group into a short local
+lease and no broker attachment. It checks the current member before
+subscription and fences native queue dequeue after a trusted local removal
+notice. An actual old WSS socket retains unrelated World admission. This
+does not provide renewal, distributed notification, an egress contract at
+DynamoDB commit time, or production group publication.

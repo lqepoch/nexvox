@@ -11,6 +11,7 @@ import (
 
 type protectedDelivery struct {
 	registration atomic.Pointer[sessionregistry.Registration]
+	group        atomic.Pointer[ownedGroupProof]
 }
 
 func protectedTransportWrite(client *upstream.Client, event upstream.TransportWriteEvent) bool {
