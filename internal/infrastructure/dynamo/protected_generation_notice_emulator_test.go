@@ -18,6 +18,23 @@ import (
 // 使用自有测试表的唯一数据流，不将此实现视为生产流消费者。
 func awaitEmulatorGenerationNotice(t *testing.T, ctx context.Context, table string, principal sessionregistry.Principal) GenerationNotice {
 	t.Helper()
+	var found GenerationNotice
+	awaitOwnedStreamRecord(t, ctx, table, func(record types.Record) bool {
+		notice, ok, err := ProtectedGenerationNotice(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok && notice.Principal == principal {
+			found = notice
+			return true
+		}
+		return false
+	})
+	return found
+}
+
+func awaitOwnedStreamRecord(t *testing.T, ctx context.Context, table string, want func(types.Record) bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	emulator, err := localfixture.OpenAWSEmulator(ctx, os.Getenv(localfixture.AWSEmulatorDirEnv))
@@ -60,21 +77,16 @@ func awaitEmulatorGenerationNotice(t *testing.T, ctx context.Context, table stri
 			t.Fatal(err)
 		}
 		for _, record := range page.Records {
-			notice, ok, err := ProtectedGenerationNotice(record)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ok && notice.Principal == principal {
-				return notice
+			if want(record) {
+				return
 			}
 		}
 		iterator = page.NextShardIterator
 		select {
 		case <-ctx.Done():
-			t.Fatal("the owned stream did not report the generation advance")
+			t.Fatal("the owned stream did not report the expected record")
 		case <-ticker.C:
 		}
 	}
-	t.Fatal("the owned stream ended before the generation advance")
-	return GenerationNotice{}
+	t.Fatal("the owned stream ended before the expected record")
 }

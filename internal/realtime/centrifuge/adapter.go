@@ -16,9 +16,11 @@ import (
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/centrifugal/protocol"
 	"github.com/lqepoch/nexvox/internal/app/identity"
+	"github.com/lqepoch/nexvox/internal/app/publication"
 	"github.com/lqepoch/nexvox/internal/app/sessionregistry"
 	"github.com/lqepoch/nexvox/internal/app/worldruntime"
 	"github.com/lqepoch/nexvox/internal/domain/channel"
+	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/observability/logging"
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 	"github.com/prometheus/client_golang/prometheus"
@@ -115,18 +117,20 @@ type Config struct {
 // Adapter owns the Centrifuge node and any attached broker resources.
 // Adapter 管理 Centrifuge 节点及已绑定的中间件资源。
 type Adapter struct {
-	node           *upstream.Node
-	tradeEnabled   bool
-	systemEnabled  bool
-	tradeHistory   TradeHistoryConfig
-	tradeV2Route   channel.RoutingKey
-	protectedWorld bool
-	handler        http.Handler
-	release        func()
-	draining       atomic.Bool
-	stopOnce       sync.Once
-	done           chan struct{}
-	stopErr        error
+	node            *upstream.Node
+	tradeEnabled    bool
+	systemEnabled   bool
+	tradeHistory    TradeHistoryConfig
+	tradeV2Route    channel.RoutingKey
+	protectedWorld  bool
+	protectedBroker bool
+	audience        *worldruntime.AudienceOwner
+	handler         http.Handler
+	release         func()
+	draining        atomic.Bool
+	stopOnce        sync.Once
+	done            chan struct{}
+	stopErr         error
 }
 
 var errDraining = errors.New("centrifuge: transport shutting down")
@@ -375,14 +379,15 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, errors.Join(err, stopErr)
 	}
 	return &Adapter{
-		node:           node,
-		tradeEnabled:   cfg.AuthorizeTradeSubscribe != nil,
-		systemEnabled:  cfg.AuthorizeSystemSubscribe != nil,
-		tradeHistory:   tradeHistory,
-		tradeV2Route:   cfg.TradeV2Route,
-		protectedWorld: protected.Bind != nil,
-		release:        release,
-		done:           make(chan struct{}),
+		node:            node,
+		tradeEnabled:    cfg.AuthorizeTradeSubscribe != nil,
+		systemEnabled:   cfg.AuthorizeSystemSubscribe != nil,
+		tradeHistory:    tradeHistory,
+		tradeV2Route:    cfg.TradeV2Route,
+		protectedWorld:  protected.Bind != nil,
+		protectedBroker: protected.LocalBroker != nil, audience: protected.Audience,
+		release: release,
+		done:    make(chan struct{}),
 		handler: upstream.NewWebsocketHandler(node, upstream.WebsocketConfig{
 			MessageSizeLimit: maxMessageSize,
 		}),
@@ -567,6 +572,29 @@ func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error,
 	}
 	_, err := a.node.Publish(topic, payload, opts...)
 	return err
+}
+
+// PublishProtectedAudience is the transport boundary for the trusted known-key owner only.
+// PublishProtectedAudience 仅用作可信已知键所有者的传输边界。
+func (a *Adapter) PublishProtectedAudience(ctx context.Context, route channel.WorldChannelKey, item message.Envelope) error {
+	if a == nil || ctx == nil || !a.protectedBroker || a.audience == nil || !route.Valid() || item.ID().String() == "" {
+		return errors.New("centrifuge: no protected audience publisher")
+	}
+	revision := a.audience.Revision(route)
+	topic, err := worldruntime.AudienceTopic(route, revision)
+	if err != nil || a.draining.Load() || ctx.Err() != nil {
+		return errors.New("centrifuge: protected audience unavailable")
+	}
+	body, err := publication.Encode(item)
+	if err != nil || len(body) > maxMessageSize || revision != a.audience.Revision(route) ||
+		a.draining.Load() || ctx.Err() != nil {
+		return errors.New("centrifuge: protected publication unavailable")
+	}
+	_, err = a.node.Publish(topic, body)
+	if err != nil || ctx.Err() != nil {
+		return errors.New("centrifuge: protected broker outcome unconfirmed")
+	}
+	return nil
 }
 
 // Shutdown stops the node and closes its connections.
