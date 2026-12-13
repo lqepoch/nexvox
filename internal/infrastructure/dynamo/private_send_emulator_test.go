@@ -214,10 +214,19 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		}
 	}
 	scope := privatemessage.Scope{Actor: alice, Peer: bob, Pair: pair}
-	grant := privateSendGrantKey(scope)
-	grant["schema"], grant["tenant"], grant["sender"], grant["recipient"] = str(privateSendGrantSchema), str(tenant.String()), str(alice.Account()), str(bob.Account())
-	grant["revision"], grant["allowed"] = protectedUint(1), &types.AttributeValueMemberBOOL{Value: true}
-	put(ctx, authorityTable, grant)
+	setSendGrant := func(call context.Context, revision uint64, senderInc, recipientInc string) {
+		t.Helper()
+		row := privateSendGrantKey(scope)
+		row["schema"], row["tenant"], row["sender"], row["recipient"] = str(privateSendGrantSchema), str(tenant.String()), str(alice.Account()), str(bob.Account())
+		row["sender_incarnation"], row["recipient_incarnation"] = str(senderInc), str(recipientInc)
+		row["revision"], row["allowed"] = protectedUint(revision), &types.AttributeValueMemberBOOL{Value: true}
+		put(call, authorityTable, row)
+	}
+	legacyGrant := privateSendGrantKey(scope)
+	legacyGrant["sk"], legacyGrant["schema"], legacyGrant["tenant"] = str("v1"), str("nexvox-private-send-grant-v1"), str(tenant.String())
+	legacyGrant["sender"], legacyGrant["recipient"] = str(alice.Account()), str(bob.Account())
+	legacyGrant["revision"], legacyGrant["allowed"] = protectedUint(1), &types.AttributeValueMemberBOOL{Value: true}
+	put(ctx, authorityTable, legacyGrant)
 	setBlock := func(call context.Context, owner, peer channel.PrivateParticipant, revision uint64, blocked bool) {
 		t.Helper()
 		row := privateBlockKey(owner, peer)
@@ -292,6 +301,23 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 		}
 	}
 	mint()
+	denied(request)
+	count(0)
+	setSendGrant(ctx, 2, "retired-sender", peerIncarnation.String())
+	denied(request)
+	count(0)
+	setSendGrant(ctx, 3, actorIncarnation.String(), "retired-recipient")
+	denied(request)
+	count(0)
+	setSendGrant(ctx, 4, actorIncarnation.String(), peerIncarnation.String())
+	w.before = func(call context.Context) {
+		setSendGrant(call, 4, actorIncarnation.String(), "retired-recipient")
+	}
+	if got, err := sender.Send(ctx, reference, peerRef, request); !errors.Is(err, privatemessage.ErrDenied) || got.ID.String() != "" || w.before != nil {
+		t.Fatal("the write transaction did not deny a changed account grant", err)
+	}
+	count(0)
+	setSendGrant(ctx, 5, actorIncarnation.String(), peerIncarnation.String())
 	first, err := sender.Send(ctx, reference, peerRef, request)
 	if err != nil || first.ID.String() == "" {
 		t.Fatal("owned exact private send did not commit", err)
@@ -493,6 +519,29 @@ func TestAWSEmulatorPrivateSendFencedAcceptance(t *testing.T) {
 	}
 	assertPointers(4)
 	count(22)
+
+	checkRecentDenied := func(limit int) {
+		t.Helper()
+		if got, err := history.ReadRecent(ctx, bobRef, pair, bob, aliceRef, limit); !errors.Is(err, privatemessage.ErrDenied) || got != nil {
+			t.Fatal("the private history window disclosed a partial or unauthorized result", err)
+		}
+	}
+	if got, err := history.ReadRecent(ctx, bobRef, pair, bob, aliceRef, 3); err != nil || len(got) != 3 ||
+		got[0].Ordinal != 4 || got[0].Body != staleOrder.Body || got[1].Ordinal != 3 ||
+		got[1].Body != "the competing real provider write" || got[2].Ordinal != 2 || got[2].Body != uncertain.Body {
+		t.Fatal("the receiver did not get one coherent newest-first history window", err)
+	}
+	checkRecentDenied(0)
+	checkRecentDenied(MaxPrivateRecent + 1)
+	checkRecentDenied(4)
+	w.beforeHistoryBody = func(call context.Context) { grantHistory(call, 4, true) }
+	checkRecentDenied(3)
+	if w.beforeHistoryBody != nil {
+		t.Fatal("the recent window did not reach the coherent body release")
+	}
+	if got, err := history.ReadRecent(ctx, bobRef, pair, bob, aliceRef, 3); err != nil || len(got) != 3 {
+		t.Fatal("freshly authorized history did not recover after the revision change", err)
+	}
 	reverseKey := privateReverseKey(pair, locator.id)
 	reverse, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &messageTable, Key: reverseKey, ConsistentRead: aws.Bool(true)})
 	if err != nil || reverse == nil || len(reverse.Item) == 0 {

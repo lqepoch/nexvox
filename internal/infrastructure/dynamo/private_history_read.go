@@ -87,62 +87,121 @@ func (h *PrivateHistory) ReadLatest(ctx context.Context, reference identity.Sess
 }
 
 func (h *PrivateHistory) read(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64) (PrivateHistoryResult, error) {
-	var empty PrivateHistoryResult
-	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant || peerRef.String() == "" {
-		return empty, privatemessage.ErrDenied
+	rows, err := h.readWindow(ctx, reference, pair, viewer, peerRef, ordinal, 1)
+	if err != nil {
+		return PrivateHistoryResult{}, err
+	}
+	return rows[0], nil
+}
+
+// MaxPrivateRecent is the maximum number of recent messages in one coherent release.
+// MaxPrivateRecent 是一次一致性返回允许的最大近期私信条数。
+const MaxPrivateRecent = 8
+
+// ReadRecent returns the newest contiguous authorized messages in descending commit order.
+// No partial page or metadata is returned on an authorization, epoch or integrity failure.
+// ReadRecent 按提交顺序倒序返回最近连续且获准的私信。
+// 授权、可见性世代或完整性检查失败时，不返回部分结果或元数据。
+func (h *PrivateHistory) ReadRecent(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, limit int) ([]PrivateHistoryResult, error) {
+	return h.readWindow(ctx, reference, pair, viewer, peerRef, 0, limit)
+}
+
+func (h *PrivateHistory) readWindow(ctx context.Context, reference identity.SessionReference, pair channel.PrivatePair, viewer channel.PrivateParticipant, peerRef privatepolicy.PeerReference, ordinal uint64, limit int) ([]PrivateHistoryResult, error) {
+	if h == nil || h.authority == nil || ctx == nil || pair.Tenant() != h.tenant || peerRef.String() == "" || limit < 1 || limit > MaxPrivateRecent {
+		return nil, privatemessage.ErrDenied
 	}
 	other, ok := pair.Other(viewer)
 	if !ok {
-		return empty, privatemessage.ErrDenied
+		return nil, privatemessage.ErrDenied
 	}
 	ctx, stop := context.WithTimeout(ctx, requestBudget)
 	defer stop()
 	proof, err := reference.PrivatePairFence(ctx, pair)
 	if err != nil {
-		return empty, privatemessage.ErrDenied
+		return nil, privatemessage.ErrDenied
 	}
 	lookup, issued, deadline, ok := proof.StorageSnapshot(pair, viewer)
 	digest, _, _ := lookup.Keys()
 	if !ok || digest == (identity.SessionDigest{}) {
-		return empty, privatemessage.ErrDenied
+		return nil, privatemessage.ErrDenied
 	}
 	req := privateHistoryReadRequest{pair: pair, viewer: viewer, other: other, peerRef: peerRef, digest: digest, issued: issued, deadline: deadline}
 	row, err := h.authority.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &h.authority.authorityTable,
 		Key: privateSenderAnchorKey(digest), ConsistentRead: aws.Bool(true)}, singleAttempt)
 	if err != nil || row == nil {
-		return empty, privatemessage.ErrDenied
+		return nil, privatemessage.ErrDenied
 	}
 	anchor, err := readPrivateSenderAnchor(digest, issued.Actor, row.Item)
 	if err != nil {
-		return empty, privatemessage.ErrDenied
+		return nil, privatemessage.ErrDenied
 	}
 	first, _, ok := h.readFacts(ctx, req, anchor, ordinal, nil)
 	if !ok {
-		return empty, privatemessage.ErrDenied
+		return nil, privatemessage.ErrDenied
 	}
 	if ordinal == 0 {
 		ordinal = first.observedOrdinal
 	}
-	pointer := privateHistoryPointer{viewer: viewer, incarnation: first.viewer.incarnation, locator: first.locator, ordinal: ordinal}
-	hit, err := h.authority.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &h.messages, Key: pointer.key(), ConsistentRead: aws.Bool(true)}, singleAttempt)
-	if err != nil || hit == nil || !privateHistoryLive(ctx, deadline) {
-		return empty, privatemessage.ErrDenied
+	keys := make([]privateHistoryPointer, 0, limit)
+	for i := 0; i < limit && uint64(i) < ordinal; i++ {
+		keys = append(keys, privateHistoryPointer{viewer: viewer, incarnation: first.viewer.incarnation, locator: first.locator, ordinal: ordinal - uint64(i)})
 	}
-	witness, ok := confirmPrivateHistoryPointer(req, first, pointer, hit.Item)
-	if !ok {
-		return empty, privatemessage.ErrDenied
+	pointerRows := h.readPointerRows(ctx, keys)
+	if len(keys) == 0 || len(pointerRows) != len(keys) || !privateHistoryLive(ctx, deadline) {
+		return nil, privatemessage.ErrDenied
 	}
-	again, body, ok := h.readFacts(ctx, req, anchor, ordinal, &witness)
-	if !ok || again.observedOrdinal < first.observedOrdinal || !privateHistoryLive(ctx, deadline) {
-		return empty, privatemessage.ErrDenied
+	witnesses := make([]privateHistoryWitness, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for i, key := range keys {
+		witness, ok := confirmPrivateHistoryPointer(req, first, key, pointerRows[i].Item)
+		if !ok {
+			return nil, privatemessage.ErrDenied
+		}
+		if _, duplicate := seen[witness.pointer.messageKey]; duplicate {
+			return nil, privatemessage.ErrDenied
+		}
+		seen[witness.pointer.messageKey] = struct{}{}
+		witnesses = append(witnesses, witness)
 	}
-	// A newer legitimate commit does not invalidate the already-selected, separately verified point.
-	// 新的合法提交不影响已选中且独立核验的历史记录。
+	again, bodies, ok := h.readFacts(ctx, req, anchor, ordinal, witnesses)
+	if !ok || len(bodies) != len(keys) || again.observedOrdinal < first.observedOrdinal || !privateHistoryLive(ctx, deadline) {
+		return nil, privatemessage.ErrDenied
+	}
+	// A later commit does not invalidate the already-selected, coherently verified window.
+	// 后续提交不影响已选中且一致性核验通过的窗口。
 	again.observedOrdinal = first.observedOrdinal
 	if again != first {
-		return empty, privatemessage.ErrDenied
+		return nil, privatemessage.ErrDenied
 	}
-	return body, nil
+	return bodies, nil
+}
+
+func (h *PrivateHistory) readPointerRows(ctx context.Context, keys []privateHistoryPointer) []types.ItemResponse {
+	switch len(keys) {
+	case 0:
+		return nil
+	case 1:
+		out, err := h.authority.client.GetItem(ctx, &dynamodb.GetItemInput{TableName: &h.messages,
+			Key: keys[0].key(), ConsistentRead: aws.Bool(true)}, singleAttempt)
+		if err != nil || out == nil {
+			return nil
+		}
+		return []types.ItemResponse{{Item: out.Item}}
+	default:
+		items := make([]types.TransactGetItem, 0, len(keys))
+		for _, p := range keys {
+			items = append(items, privateHistoryGet(h.messages, p.key()))
+		}
+		out, err := h.authority.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: items}, singleAttempt)
+		if err != nil || out == nil {
+			return nil
+		}
+		return out.Responses
+	}
+}
+
+func privateHistoryGet(table string, key map[string]types.AttributeValue) types.TransactGetItem {
+	return types.TransactGetItem{Get: &types.Get{TableName: &table, Key: key}}
 }
 
 func privateHistoryLive(ctx context.Context, until time.Time) bool {
@@ -155,13 +214,11 @@ func privateHistoryGrantKey(viewer, other channel.PrivateParticipant) map[string
 	}
 }
 
-func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRequest, anchor privateSenderAnchor, ordinal uint64, witness *privateHistoryWitness) (privateHistoryFacts, PrivateHistoryResult, bool) {
+func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRequest, anchor privateSenderAnchor, ordinal uint64, witnesses []privateHistoryWitness) (privateHistoryFacts, []PrivateHistoryResult, bool) {
 	var none privateHistoryFacts
-	var empty PrivateHistoryResult
+	var empty []PrivateHistoryResult
 	s := h.authority
-	get := func(table string, key map[string]types.AttributeValue) types.TransactGetItem {
-		return types.TransactGetItem{Get: &types.Get{TableName: &table, Key: key}}
-	}
+	get := privateHistoryGet
 	rowKey := protectedSessionKey(req.digest)
 	bindingKey := protectedBindingKey(req.issued.Actor.Tenant, req.issued.Actor.Account)
 	grantKey := privateHistoryGrantKey(req.viewer, req.other)
@@ -173,10 +230,12 @@ func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRe
 		get(s.authorityTable, privateBlockKey(first, second)), get(s.authorityTable, privateBlockKey(second, first)),
 		get(h.messages, privateForwardKey(req.pair)),
 	}
-	if witness != nil {
-		p := witness.pointer
-		items = append(items, get(h.messages, p.key()), get(h.messages, map[string]types.AttributeValue{"pk": str(p.messageKey), "sk": str("MESSAGE")}),
-			get(h.messages, privateReverseKey(req.pair, p.locator)))
+	if len(witnesses) != 0 {
+		items = append(items, get(h.messages, privateReverseKey(req.pair, witnesses[0].pointer.locator)))
+		for _, witness := range witnesses {
+			p := witness.pointer
+			items = append(items, get(h.messages, p.key()), get(h.messages, map[string]types.AttributeValue{"pk": str(p.messageKey), "sk": str("MESSAGE")}))
+		}
 	}
 	out, err := s.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: items}, singleAttempt)
 	if err != nil || out == nil || len(out.Responses) != len(items) || !privateHistoryLive(ctx, req.deadline) {
@@ -213,16 +272,26 @@ func (h *PrivateHistory) readFacts(ctx context.Context, req privateHistoryReadRe
 		return none, empty, false
 	}
 	facts := privateHistoryFacts{anchor: anchor, viewer: viewer, peer: peer, blocks: blocks, grantRevision: revision, locator: locator.id, epoch: epoch, observedOrdinal: locator.ordinal}
-	if witness == nil {
+	if len(witnesses) == 0 {
 		return facts, empty, true
 	}
-	p := witness.pointer
-	if verified, ok := confirmPrivateHistoryPointer(req, facts, p, r[11].Item); !ok || verified != *witness ||
-		!confirmPrivateHistoryReverse(req.pair, epoch, locator.id, r[13].Item) {
+	if !confirmPrivateHistoryReverse(req.pair, epoch, locator.id, r[11].Item) {
 		return none, empty, false
 	}
-	body, ok := exactPrivateHistoryBody(req, facts, p, r[12].Item)
-	return facts, body, ok && privateHistoryLive(ctx, req.deadline)
+	bodies := make([]PrivateHistoryResult, 0, len(witnesses))
+	for i, witness := range witnesses {
+		p := witness.pointer
+		offset := 12 + 2*i
+		if verified, ok := confirmPrivateHistoryPointer(req, facts, p, r[offset].Item); !ok || verified != witness {
+			return none, empty, false
+		}
+		body, ok := exactPrivateHistoryBody(req, facts, p, r[offset+1].Item)
+		if !ok {
+			return none, empty, false
+		}
+		bodies = append(bodies, body)
+	}
+	return facts, bodies, privateHistoryLive(ctx, req.deadline)
 }
 
 func confirmPrivateHistoryPointer(req privateHistoryReadRequest, facts privateHistoryFacts, p privateHistoryPointer, row map[string]types.AttributeValue) (privateHistoryWitness, bool) {

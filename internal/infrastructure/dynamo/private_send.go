@@ -21,7 +21,7 @@ import (
 
 const (
 	privateSendWriterSchema  = "nexvox-private-send-writer-v2"
-	privateSendGrantSchema   = "nexvox-private-send-grant-v1"
+	privateSendGrantSchema   = "nexvox-private-send-grant-v2"
 	privateSendMessageSchema = "nexvox-private-message-v2"
 	privateSendReceiptSchema = "nexvox-private-accepted-v1"
 	privateSendIntentSchema  = "nexvox-private-intent-v1"
@@ -118,7 +118,7 @@ type privateSendAttempt struct {
 func privateSendGrantKey(scope privatemessage.Scope) map[string]types.AttributeValue {
 	return map[string]types.AttributeValue{
 		"pk": str("private-send-grant#" + hash(scope.Actor.Tenant().String(), scope.Actor.Account(), scope.Peer.Account())),
-		"sk": str("v1"),
+		"sk": str("v2"),
 	}
 }
 
@@ -175,9 +175,10 @@ func (a *privateSendAttempt) CheckSend(ctx context.Context, scope privatemessage
 	item := read.Responses[3].Item
 	version := protectedReadUint(item["revision"])
 	allowed, allowedOK := item["allowed"].(*types.AttributeValueMemberBOOL)
-	if len(item) != 8 || !protectedExactKey(item, key) || getString(item, "schema") != privateSendGrantSchema ||
+	if len(item) != 10 || !protectedExactKey(item, key) || getString(item, "schema") != privateSendGrantSchema ||
 		getString(item, "tenant") != scope.Pair.Tenant().String() || getString(item, "sender") != scope.Actor.Account() ||
-		getString(item, "recipient") != scope.Peer.Account() || version == 0 || !allowedOK || allowed == nil || !allowed.Value {
+		getString(item, "recipient") != scope.Peer.Account() || getString(item, "sender_incarnation") != senderAccount.incarnation.String() ||
+		getString(item, "recipient_incarnation") != peer.account.incarnation.String() || version == 0 || !allowedOK || allowed == nil || !allowed.Value {
 		return privatemessage.Grant{}, privatemessage.ErrDenied
 	}
 	blocks, err := decodePrivateBlockFence(scope.Pair, read.Responses[4:6])
@@ -215,10 +216,12 @@ func (a *privateSendAttempt) conditions() []types.TransactWriteItem {
 	scope := a.req.Scope
 	out = append(out, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{
 		TableName: &table, Key: privateSendGrantKey(scope),
-		ConditionExpression:      aws.String("#s=:s AND #t=:t AND #a=:a AND #p=:p AND #r=:r AND #b=:yes"),
-		ExpressionAttributeNames: map[string]string{"#s": "schema", "#t": "tenant", "#a": "sender", "#p": "recipient", "#r": "revision", "#b": "allowed"},
+		ConditionExpression: aws.String("#s=:s AND #t=:t AND #a=:a AND #p=:p AND #ai=:ai AND #pi=:pi AND #r=:r AND #b=:yes"),
+		ExpressionAttributeNames: map[string]string{"#s": "schema", "#t": "tenant", "#a": "sender", "#p": "recipient",
+			"#ai": "sender_incarnation", "#pi": "recipient_incarnation", "#r": "revision", "#b": "allowed"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":s": str(privateSendGrantSchema), ":t": str(scope.Pair.Tenant().String()),
-			":a": str(scope.Actor.Account()), ":p": str(scope.Peer.Account()), ":r": protectedUint(a.direction), ":yes": &types.AttributeValueMemberBOOL{Value: true}},
+			":a": str(scope.Actor.Account()), ":p": str(scope.Peer.Account()), ":ai": str(a.senderAccount.incarnation.String()),
+			":pi": str(a.peer.account.incarnation.String()), ":r": protectedUint(a.direction), ":yes": &types.AttributeValueMemberBOOL{Value: true}},
 	}})
 	out = append(out, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{
 		TableName: &table, Key: privateSendWriterKey(a.owner.tenant, a.owner.writer),
