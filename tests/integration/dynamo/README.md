@@ -117,9 +117,15 @@ lease adapter can claim the protected intent. The protected writer cannot use
 the ordinary history writer profile. This does not activate protected
 dispatch or migrate existing fixture data. A separate loopback-only TLS case uses a Cognito PKCE
 access token to obtain an opaque session and reach the opt-in protected REST
-send route. The test supplies an explicit send policy distinct from subscription
-permission, checks stable authorized replay, and denies replay after policy or
-session revocation. HTTP 202 only confirms acceptance. A separate loopback test runs two protected runtime instances with independent
+send route. The same runtime reads a protected World grant and the current
+account binding together in one DynamoDB transaction for each new WebSocket
+subscription. An absent or disabled grant denies even a valid Cognito-backed
+session; an explicitly enabled, positive-revision grant allows its exact
+tenant/world/channel. Provisioning is operator-owned, not exposed by this
+reader. The independent send policy still checks stable authorized replay and
+denies replay after policy or session revocation. HTTP 202 only confirms
+acceptance. The subscription grant is not active delivery, history, or send
+authority. A separate loopback test runs two protected runtime instances with independent
 connection registries, one official AWS Emulator table, and four native WSS
 connections (the target and a same-tenant peer on each instance). An
 exact-account writer cannot revoke the peer. The target's already-subscribed

@@ -17,6 +17,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/centrifugal/protocol"
+	"github.com/gorilla/websocket"
 
 	httpapi "github.com/lqepoch/nexvox/internal/api/http"
 	"github.com/lqepoch/nexvox/internal/app/identity"
@@ -24,6 +26,7 @@ import (
 	"github.com/lqepoch/nexvox/internal/domain/channel"
 	"github.com/lqepoch/nexvox/internal/domain/message"
 	"github.com/lqepoch/nexvox/internal/platform/protectedruntime"
+	adapter "github.com/lqepoch/nexvox/internal/realtime/centrifuge"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
 
@@ -82,6 +85,20 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	worldSubs, err := NewProtectedWorldSubscription(authorityTable, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setWorldGrant := func(revision uint64, allow bool) {
+		t.Helper()
+		row := protectedWorldSubscriptionKey(route)
+		row["schema"] = protectedS(protectedWorldSubscriptionSchema)
+		row["tenant"], row["world"], row["channel"] = protectedS(tenant.String()), protectedS(world.String()), protectedS(room.String())
+		row["revision"], row["public_live"] = protectedUint(revision), &types.AttributeValueMemberBOOL{Value: allow}
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authorityTable, Item: row}); err != nil {
+			t.Fatal("could not set the owned public World grant", err)
+		}
+	}
 	repo, err := NewRepository(client, messageTable)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +121,7 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
 		// Subscription permission alone must never authorize a send.
 		// 仅凭订阅权限绝不能获得发送资格。
-		Authorize:   func(context.Context, identity.ProtectedActor, channel.WorldChannelKey) error { return nil },
+		Authorize:   worldSubs.Authorize,
 		Certificate: cert, Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 2 * time.Second,
 		WorldSend: &protectedruntime.WorldSendConfig{
@@ -172,6 +189,67 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 	}
 	if err := json.Unmarshal(post(httpapi.ProtectedExchangePath, cognito.token, "", `{"characterId":"protected-character"}`, http.StatusCreated), &issued); err != nil || issued.Token == "" {
 		t.Fatal("the Cognito-to-protected-session exchange did not issue a bearer")
+	}
+	topic, err := adapter.WorldTopic(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := websocket.Dialer{TLSClientConfig: transport.TLSClientConfig.Clone(), NetDialContext: transport.DialContext,
+		HandshakeTimeout: time.Second, Subprotocols: []string{"centrifuge-json"}}
+	socket, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
+	if err != nil {
+		t.Fatal("could not open the owned protected WSS", err)
+	}
+	t.Cleanup(func() { _ = socket.Close() })
+	if socket.SetReadDeadline(time.Now().Add(5*time.Second)) != nil || socket.SetWriteDeadline(time.Now().Add(5*time.Second)) != nil {
+		t.Fatal("could not bound the owned protected WSS")
+	}
+	command := func(cmd *protocol.Command) *protocol.Reply {
+		t.Helper()
+		frame, err := protocol.NewJSONCommandEncoder().Encode(cmd)
+		if err != nil || socket.WriteMessage(websocket.TextMessage, frame) != nil {
+			t.Fatal("could not submit a native JSON command", err)
+		}
+		kind, frame, err := socket.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("could not read a native JSON reply", err)
+		}
+		out, err := protocol.NewJSONReplyDecoder(frame).Decode()
+		if err != nil || out == nil || out.Id != cmd.Id {
+			t.Fatal("could not match the native JSON reply to its command", err)
+		}
+		return out
+	}
+	if connected := command(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: issued.Token}}); connected.Error != nil || connected.Connect == nil {
+		t.Fatal("Cognito-backed protected WSS did not admit the active session")
+	}
+	subscribe := func(id uint32, allow bool) {
+		t.Helper()
+		got := command(&protocol.Command{Id: id, Subscribe: &protocol.SubscribeRequest{Channel: topic}})
+		if allow != (got.Error == nil && got.Subscribe != nil) || (!allow && got.Error == nil) {
+			t.Fatal("fresh World subscription did not follow the explicit provider grant")
+		}
+	}
+	subscribe(2, false)
+	setWorldGrant(1, true)
+	subscribe(3, true)
+	if unsubscribed := command(&protocol.Command{Id: 4, Unsubscribe: &protocol.UnsubscribeRequest{Channel: topic}}); unsubscribed.Error != nil {
+		t.Fatal("could not leave the protected channel")
+	}
+	setWorldGrant(2, false)
+	subscribe(5, false)
+	setWorldGrant(0, true)
+	subscribe(6, false)
+	setWorldGrant(3, true)
+	subscribe(7, true)
+	otherRoom, _ := channel.ParseChannelID("not-allowed")
+	otherRoute, _ := channel.NewWorldChannelKey(tenant, world, otherRoom)
+	otherTopic, err := adapter.WorldTopic(otherRoute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := command(&protocol.Command{Id: 8, Subscribe: &protocol.SubscribeRequest{Channel: otherTopic}}); out.Error == nil {
+		t.Fatal("a grant for one World channel admitted a sibling channel")
 	}
 	prefix := "/v1/tenants/protected-tenant/worlds/protected-world/channels/"
 	path := prefix + "protected-room/messages"
