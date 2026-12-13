@@ -153,9 +153,13 @@ func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
 		}
 		return out
 	}
-	token, _ := post(httpapi.ProtectedExchangePath, external.token, "", `{"characterId":"command-character"}`, http.StatusCreated)["sessionToken"].(string)
-	if token == "" {
-		t.Fatal("actual command did not exchange the Cognito credential")
+	started := time.Now()
+	exchange := post(httpapi.ProtectedExchangePath, external.token, "", `{"characterId":"command-character"}`, http.StatusCreated)
+	token, _ := exchange["sessionToken"].(string)
+	expiryText, _ := exchange["expiresAt"].(string)
+	expiry, err := time.Parse(time.RFC3339Nano, expiryText)
+	if token == "" || err != nil || expiry.Before(started.Add(20*time.Second)) || expiry.After(time.Now().Add(30*time.Second)) {
+		t.Fatal("actual command did not exchange the Cognito credential within the bounded local session lifetime")
 	}
 	dialer := websocket.Dialer{TLSClientConfig: transport.TLSClientConfig.Clone(), NetDialContext: transport.DialContext, Subprotocols: []string{"centrifuge-json"}}
 	socket, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)

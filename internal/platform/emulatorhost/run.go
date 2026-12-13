@@ -30,6 +30,8 @@ import (
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 )
 
+const localSessionLifetime = 30 * time.Second
+
 var errRuntime = errors.New("protected emulator runtime failed")
 
 // Run serves one explicitly configured local profile until its owner stops it.
@@ -110,7 +112,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	auth, err := identity.StartCognitoLocal(owner, identity.Config{
 		Cognito: cognito.Config{Issuer: issuer, ClientID: c.ClientID, RequiredScopes: []string{c.Scope}, MaxKeyAge: 2 * time.Minute},
 		Tenant:  tenant, Resolver: directory, RefreshInterval: 30 * time.Second,
-		RefreshTimeout: 2 * time.Second, BindingTimeout: time.Second, MaxBindingAge: time.Second,
+		RefreshTimeout: 2 * time.Second, BindingTimeout: time.Second, MaxBindingAge: localSessionLifetime,
 	}, source)
 	if err != nil {
 		return errRuntime
@@ -129,7 +131,7 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	sessionAudience, _ := message.ParseID("nexvox-local-world")
 	host, err := protectedruntime.Start(owner, listener, protectedruntime.Config{
 		Accounts: auth, Sessions: authority, Authorize: subs.Authorize, Certificate: cert, LocalRegistry: registry,
-		Session:  identity.SessionConfig{Tenant: tenant, Issuer: sessionIssuer, Audience: sessionAudience, Lifetime: time.Minute, Timeout: time.Second},
+		Session:  identity.SessionConfig{Tenant: tenant, Issuer: sessionIssuer, Audience: sessionAudience, Lifetime: localSessionLifetime, Timeout: time.Second},
 		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
 		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
 		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},

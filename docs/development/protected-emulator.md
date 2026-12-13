@@ -20,7 +20,7 @@ Provide one JSON object on standard input, then close the input. Use an owner-co
 | `certificate_pem`, `private_key_pem` | NexVox server certificate including a `127.0.0.1` IP SAN and its matching private key. Install the intended CA at clients. |
 | `broker_endpoint`, `broker_ca_pem`, `broker_namespace`, `broker_username`, `broker_password` | One literal loopback standalone Valkey endpoint using TLS 1.3 and authentication. Use its explicit CA and an isolated namespace beginning with `protected-world-`. |
 
-A successful startup line reports the bound HTTPS address. It does not mean a client has authenticated or a World route is authorized. Clients exchange a Cognito access token for an opaque session, then open TLS WebSockets with that session. The stream reader waits for a fresh route grant before dispatching. Runtime exits on an unresolved stream outcome instead of advancing past it. A persisted checkpoint acknowledges only the classified broker-side result, not delivery to every peer.
+A successful startup line reports the bound HTTPS address. It does not mean a client has authenticated or a World route is authorized. Clients exchange a Cognito access token for an opaque session valid for at most 30 seconds, then open TLS WebSockets with that session. The underlying credential or account binding can expire it sooner. The stream reader waits for a fresh route grant before dispatching. Runtime exits on an unresolved stream outcome instead of advancing past it. A persisted checkpoint acknowledges only the classified broker-side result, not delivery to every peer.
 
 Run the signed, authenticated local integration lane using the repository's Go launcher:
 
