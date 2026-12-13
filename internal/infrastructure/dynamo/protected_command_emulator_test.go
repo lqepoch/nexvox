@@ -237,6 +237,13 @@ func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 		t.Fatal("formal command rejected its protected session")
 	}
 	topic, _ := worldruntime.AudienceTopic(route, 1)
+	deniedResume := command(&protocol.Command{Id: 90, Subscribe: &protocol.SubscribeRequest{
+		Channel: topic, Recover: true, Epoch: "owned-unapproved-position", Offset: 1,
+	}})
+	if deniedResume.Error == nil || deniedResume.Subscribe != nil {
+		t.Fatal("formal protected command did not deny an unapproved native resume")
+	}
+	t.Log("Formal protected command denied native recovery while keeping the original socket")
 	if s := command(&protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topic}}); s.Subscribe == nil || s.Error != nil {
 		t.Fatal("formal command rejected its exact audience grant")
 	}
