@@ -32,14 +32,40 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return browserNode(ctx, args[1:], stdout)
 	}
 	if len(args) == 0 || args[0] != "dynamodb" {
-		return errors.New("usage: go run ./tools/local-test dynamodb --archive PATH [--valkey-archive PATH], or local-test rest-interop, or local-test browser-node --go PATH --node PATH --tsc PATH")
+		return errors.New("usage: go run ./tools/local-test dynamodb (--archive PATH [--valkey-archive PATH] | --emulator-dir PATH), or local-test rest-interop, or local-test browser-node --go PATH --node PATH --tsc PATH")
 	}
 	flags := flag.NewFlagSet("local-test dynamodb", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	archive := flags.String("archive", os.Getenv("NEXVOX_DYNAMO_LOCAL_ARCHIVE"), "")
-	valkey := flags.String("valkey-archive", os.Getenv("NEXVOX_DYNAMO_VALKEY_ARCHIVE"), "")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *archive == "" {
-		return errors.New("provide the pinned DynamoDB Local archive with --archive")
+	archive := flags.String("archive", "", "")
+	valkey := flags.String("valkey-archive", "", "")
+	emulator := flags.String("emulator-dir", "", "")
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 {
+		return errors.New("invalid local DynamoDB test arguments")
+	}
+	var emulatorSet, archiveSet, valkeySet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "emulator-dir":
+			emulatorSet = true
+		case "archive":
+			archiveSet = true
+		case "valkey-archive":
+			valkeySet = true
+		}
+	})
+	if emulatorSet && (*emulator == "" || archiveSet || valkeySet) {
+		return errors.New("choose the AWS Emulator run directory or the DynamoDB Local archives")
+	}
+	if *emulator == "" {
+		if !archiveSet {
+			*archive = os.Getenv("NEXVOX_DYNAMO_LOCAL_ARCHIVE")
+		}
+		if !valkeySet {
+			*valkey = os.Getenv("NEXVOX_DYNAMO_VALKEY_ARCHIVE")
+		}
+		if *archive == "" {
+			return errors.New("provide the pinned DynamoDB Local archive with --archive or use --emulator-dir")
+		}
 	}
 	root, err := os.Getwd()
 	if err != nil {
@@ -50,5 +76,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	if *emulator != "" {
+		return runAWSEmulator(ctx, root, *emulator, stdout)
+	}
 	return runDynamo(ctx, root, *archive, *valkey, stdout)
 }

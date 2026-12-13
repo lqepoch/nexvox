@@ -25,3 +25,24 @@ func TestLocalEndpointGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestAWSEmulatorOnlyAcceptsOneEmulatedCredentialProfile(t *testing.T) {
+	valid := "[default]\naws_access_key_id = EMULATOR_TEST\naws_secret_access_key = synthetic\n"
+	if creds, err := emulatorCredentials(valid); err != nil || creds.Source != "owned-emulator" {
+		t.Fatal("valid ephemeral fixture credentials rejected")
+	}
+	for _, tc := range []struct{ name, data string }{
+		{"empty", ""},
+		{"wrong issuer", "[default]\naws_access_key_id = NONLOCAL\naws_secret_access_key = synthetic\n"},
+		{"duplicate key", valid + "aws_access_key_id=EMULATOR_OTHER\n"},
+		{"second profile", valid + "[production]\n"},
+		{"session token", valid + "aws_session_token=extra\n"},
+		{"no profile", "aws_access_key_id=EMULATOR_TEST\naws_secret_access_key=synthetic\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := emulatorCredentials(tc.data); err == nil {
+				t.Fatal("unexpected credential shape accepted")
+			}
+		})
+	}
+}
