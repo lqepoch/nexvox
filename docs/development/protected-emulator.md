@@ -35,3 +35,11 @@ This builds the formal command and exercises real Cognito login, HTTPS, DynamoDB
 The default command does not mount the internal private paths. On an owned emulator only, add one `private_test` object with `mode: "fixed-pair-v1"`, `authority_table`, `messages_table`, `writer_id`, `writer_epoch` (canonical positive decimal string), and `first` and `second` objects each containing `account`, `reference` and `incarnation`. Both private tables must be different from all three World tables and use the `nexvox-private-test-` prefix. Use disposable tables on the authenticated local emulator. Startup neither seeds nor clears authority or data. The operator must supply an exact private sender directory, canonical account incarnations, typed references, current writer control, read/write grants and both block rows.
 
 The explicit profile enables POST paths under `/internal/test/private/`: `exchange`, `send` and `recent`. Use the private exchange, which issues a distinct audience from World, even when both use the same local Cognito app. Sender input is only the fixed peer reference, retry key and body; history accepts the fixed peer reference and limit 1–8. This is a fixed-pair integration fixture only. It has no recipient notification, public contract, auto-provisioning, production data retention or AWS deployment support.
+
+For a separate bounded integrated World calibration on Linux amd64, add
+`--world-wss32` to the explicit signed-emulator and pinned-Valkey launcher
+command. The test runs the same child executable and opens eight native TLS
+WebSockets each for four independently authenticated Cognito test users. It
+reconciles eight paced World publications and one final marker on each
+connection. The recorded duration is HTTP acceptance, not client delivery
+latency. This opt-in does not qualify 1,000 connections, production or GameLift.
