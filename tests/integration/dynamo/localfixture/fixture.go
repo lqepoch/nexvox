@@ -5,6 +5,7 @@ package localfixture
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -15,12 +16,14 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"testing"
 	"time"
 )
 
 const fixtureRegion = "us-east-1"
+const emulatorHTTPTimeout = 4 * time.Second
 
 type fixedResolver struct{ endpoint url.URL }
 
@@ -33,12 +36,17 @@ func (r fixedResolver) ResolveEndpoint(_ context.Context, params dynamodb.Endpoi
 
 type guardedTransport struct {
 	host      string
+	scheme    string
 	transport *http.Transport
 }
 
 func (g guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	u := req.URL
-	if req.Method != http.MethodPost || u == nil || u.Host != g.host || u.Scheme != "http" || u.User != nil || u.Opaque != "" ||
+	scheme := g.scheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	if req.Method != http.MethodPost || u == nil || u.Host != g.host || u.Scheme != scheme || u.User != nil || u.Opaque != "" ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.RawPath != "" && u.RawPath != "/") ||
 		(u.Path != "" && u.Path != "/") || (req.Host != "" && req.Host != g.host) {
 		return nil, errors.New("DynamoDB fixture rejected a non-local endpoint")
@@ -46,14 +54,18 @@ func (g guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return g.transport.RoundTrip(req)
 }
 
-func Client(port string) (*dynamodb.Client, func(), error) {
+func fixtureHost(port string) (string, error) {
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
-		return nil, nil, errors.New("DynamoDB fixture requires a canonical nonzero port")
+		return "", errors.New("DynamoDB fixture requires a canonical nonzero port")
 	}
-	host := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(n)).String()
+	return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(n)).String(), nil
+}
+
+func directTransport(host string, tlsConfig *tls.Config) *http.Transport {
 	dialer := net.Dialer{Timeout: time.Second}
-	transport := &http.Transport{
+	return &http.Transport{
+		TLSClientConfig: tlsConfig,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			if network != "tcp" || address != host {
 				return nil, errors.New("DynamoDB fixture blocked a non-local dial")
@@ -61,18 +73,39 @@ func Client(port string) (*dynamodb.Client, func(), error) {
 			return dialer.DialContext(ctx, "tcp4", host)
 		},
 	}
+}
+
+func Client(port string) (*dynamodb.Client, func(), error) {
+	host, err := fixtureHost(port)
+	if err != nil {
+		return nil, nil, err
+	}
+	scheme := "http"
+	credentials := aws.Credentials{AccessKeyID: "NEXVOXLOCALTEST", SecretAccessKey: "dummy-local-fixture-only", Source: "synthetic-local"}
+	var tlsConfig *tls.Config
+	if dir, explicit := os.LookupEnv(AWSEmulatorDirEnv); explicit {
+		access, err := localAccess(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if access.port != port {
+			return nil, nil, errors.New("AWS Emulator state port does not match the test endpoint")
+		}
+		scheme, credentials, tlsConfig = "https", access.credentials, access.tls
+	}
+	transport := directTransport(host, tlsConfig)
 	// No credential or endpoint discovery, HTTP proxy, redirects, or TLS fallback.
 	// 不使用凭证或端点发现、HTTP 代理、重定向或 TLS 回退。
 	client := dynamodb.New(dynamodb.Options{
 		Region: fixtureRegion, Retryer: aws.NopRetryer{},
-		EndpointResolverV2: fixedResolver{endpoint: url.URL{Scheme: "http", Host: host}},
+		EndpointResolverV2: fixedResolver{endpoint: url.URL{Scheme: scheme, Host: host}},
 		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-			return aws.Credentials{AccessKeyID: "NEXVOXLOCALTEST", SecretAccessKey: "dummy-local-fixture-only", Source: "synthetic-local"}, nil
+			return credentials, nil
 		}),
 		HTTPClient: &http.Client{
-			Transport:     guardedTransport{host: host, transport: transport},
+			Transport:     guardedTransport{host: host, scheme: scheme, transport: transport},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Timeout:       4 * time.Second,
+			Timeout:       emulatorHTTPTimeout,
 		},
 	})
 	return client, transport.CloseIdleConnections, nil
@@ -99,6 +132,14 @@ func Table(t *testing.T, ctx context.Context, client *dynamodb.Client) string {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, explicit := os.LookupEnv(AWSEmulatorDirEnv); explicit {
+		waiter := dynamodb.NewTableExistsWaiter(client, func(o *dynamodb.TableExistsWaiterOptions) {
+			o.MinDelay, o.MaxDelay = 100*time.Millisecond, 400*time.Millisecond
+		})
+		if err := waiter.Wait(ctx, &dynamodb.DescribeTableInput{TableName: &table}, 8*time.Second); err != nil {
+			t.Fatal("owned AWS Emulator table did not become ACTIVE")
+		}
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

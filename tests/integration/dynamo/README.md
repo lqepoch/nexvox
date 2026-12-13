@@ -71,3 +71,28 @@ and verifies no body read, broker call, retry or settlement is authorized.
 This is fixture behavior, not activation of durable dispatch or scheduled
 discovery, and not an application delivery/read receipt or a cross-system
 transaction. No hosted AWS, load, production capacity or exactly-once claims.
+
+## Optional AWS Emulator provider
+
+Start the current signed [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/) on
+owned IPv4 loopback with request authentication enabled and telemetry off. On
+Windows or macOS use its documented Docker setup, exposing only loopback and
+mounting that instance's state directory. Use one dedicated emulator instance for
+the test run; do not point this at an existing database or share the instance.
+
+Pass the absolute per-port state directory containing this run's
+`ca.pem` and `emulator_credentials`. The same Go command works without an
+OS-specific script:
+
+```text
+go run ./tools/local-test dynamodb --emulator-dir "/absolute/path/to/.aws/emulator/9297"
+```
+
+The launcher derives the literal loopback port from the directory and requires
+verified TLS and the emulator's simulated STS account before it runs tests.
+It uses only the generated temporary credential pair, waits for synthetic test
+tables to become ACTIVE, and runs the existing protected-session, REST acceptance
+and JSON/Protobuf WSS tests. It does not start or install the emulator, read
+ambient AWS profiles, use a Valkey archive, or replace the DynamoDB Local
+comparison. This verifies a local AWS API simulation, not live AWS, production
+IAM, or deployment readiness.

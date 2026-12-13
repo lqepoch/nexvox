@@ -132,3 +132,17 @@ func TestSystemEnvironmentExcludesAmbientCredentials(t *testing.T) {
 		t.Fatal("fixture child inherited unapproved ambient variables")
 	}
 }
+
+func TestDynamoProviderOptionsAreExplicitAndExclusive(t *testing.T) {
+	t.Setenv("NEXVOX_DYNAMO_LOCAL_ARCHIVE", "ambient-archive")
+	for _, args := range [][]string{
+		{"dynamodb", "--emulator-dir="},
+		{"dynamodb", "--emulator-dir", "some-dir", "--archive="},
+		{"dynamodb", "--emulator-dir", "some-dir", "--valkey-archive="},
+		{"dynamodb", "--emulator-dir", "some-dir", "unexpected"},
+	} {
+		if err := run(t.Context(), args, io.Discard); err == nil {
+			t.Fatal("ambiguous provider selection accepted")
+		}
+	}
+}
