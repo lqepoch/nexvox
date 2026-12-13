@@ -188,6 +188,10 @@ func (a *ProtectedWorldAppender) PublishClaim(ctx context.Context, claim *Protec
 		return ErrNotClaimable
 	}
 	i := s.intent
+	marker, err := protectedWorldDueMarker(i.Route, i.Envelope.ID(), i.Envelope.AcceptedAt(), i.Revision)
+	if err != nil {
+		return err
+	}
 	grant := protectedWorldSendGrant{route: i.Route, revision: i.Revision}
 	mark := a.claimStateChange(s, "claimed", "publishing")
 	items := []types.TransactWriteItem{grant.condition(a.authority), protectedClaimSenderCheck(a.authority, i, s.deadline), mark}
@@ -203,6 +207,7 @@ func (a *ProtectedWorldAppender) PublishClaim(ctx context.Context, claim *Protec
 	}
 	settled, err := a.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
 		a.claimStateChange(s, "publishing", "broker-confirmed"),
+		settleProtectedWorldDue(a.messages.table, marker),
 	}}, singleAttempt)
 	if err != nil || settled == nil || ctx.Err() != nil || !time.Now().Before(s.deadline) {
 		return ErrUnknown
