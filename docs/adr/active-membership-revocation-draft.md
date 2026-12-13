@@ -98,3 +98,16 @@ event revokes that subscription, and the same authorized socket must
 explicitly subscribe again. An older recovery floor cannot release
 replacement-epoch history. This fault test does not model replica election,
 cross-host DNS, IAM reauthentication, or a production downtime SLO.
+
+The signed-emulator binary can opt into an owned snapshot writer explicitly
+(`owned-snapshot-writer-v1`). Only this IPv4 loopback profile mounts
+`POST /v1/chat/world/recovery/bootstrap`. The request takes a protected
+application session, no query, body or idempotency key. A Cognito access
+token alone cannot call this endpoint. The same current viewer revision
+must pass an independent World history grant; the response is private and
+not cacheable. An explicitly supplied UTC coverage start must belong to the
+owned fixture; it is not evidence of migration coverage. The result is one
+complete bounded page with its native epoch/offset and opaque subscription
+ticket, not an unbounded export or a guarantee that previously disclosed
+bytes can be revoked. Stock due, leased, receive-only, and managed gateway
+profiles do not mount this route.

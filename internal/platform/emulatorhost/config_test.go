@@ -185,3 +185,49 @@ func TestOwnedDueWriterNeedsMessageTableButNoPhysicalSource(t *testing.T) {
 		t.Fatal("owned due writer accepted no message table")
 	}
 }
+
+func TestOwnedSnapshotWriterRequiresExclusiveCanonicalCoverage(t *testing.T) {
+	fields := map[string]any{"world_role": servingSnapshotWriter, "snapshot_from": "2026-12-13T13:00:00Z"}
+	for _, key := range strings.Fields("emulator_directory listen tenant world channel authority_table directory_table messages_table pool client_id scope certificate_pem private_key_pem broker_endpoint broker_ca_pem broker_namespace broker_username broker_password") {
+		fields[key] = "owned"
+	}
+	read := func() (config, error) {
+		t.Helper()
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readConfig(bytes.NewReader(data))
+	}
+	if got, err := read(); err != nil || got.WorldRole != servingSnapshotWriter || got.SnapshotFrom != fields["snapshot_from"] {
+		t.Fatal("exact snapshot role without a stream was rejected", err)
+	}
+	for _, tc := range []struct {
+		key   string
+		value any
+	}{
+		{"world_role", servingDueWriter},
+		{"stream_arn", "owned-stream"},
+		{"shard", "owned-shard"},
+		{"snapshot_from", nil},
+		{"snapshot_from", "2026-12-13T13:00:00+00:00"},
+		{"snapshot_from", "2026-12-13T13:00:00.000Z"},
+		{"snapshot_from", "0001-01-01T00:00:00Z"},
+		{"group_test", map[string]string{"mode": "single-ephemeral-v1", "kind": "guild", "channel": "owned-guild"}},
+	} {
+		old, existed := fields[tc.key]
+		if tc.value == nil {
+			delete(fields, tc.key)
+		} else {
+			fields[tc.key] = tc.value
+		}
+		if got, err := read(); !errors.Is(err, errConfig) || got != (config{}) {
+			t.Fatalf("snapshot profile did not reject %s=%v", tc.key, tc.value)
+		}
+		if existed {
+			fields[tc.key] = old
+		} else {
+			delete(fields, tc.key)
+		}
+	}
+}

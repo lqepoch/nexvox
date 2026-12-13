@@ -65,6 +65,7 @@ type Config struct {
 	Diagnostics         httpapi.SendDiagnostics
 	WorldSend           *WorldSendConfig
 	WorldAudience       *WorldAudienceConfig
+	WorldBootstrap      *WorldBootstrapConfig
 	PrivateTest         *PrivateTestConfig
 	GroupTest           *GroupTestConfig
 	// LocalRegistry must read the same authority as Sessions, without needing write capability.
@@ -88,6 +89,13 @@ type WorldSendConfig struct {
 	Append    send.ProtectedAppender
 	Settings  send.Config
 	Timeout   time.Duration
+}
+
+// WorldBootstrapConfig enables an explicit owned recovery bootstrap; no managed profile accepts it.
+// WorldBootstrapConfig 启用显式自有恢复引导，受管配置不接受此选项。
+type WorldBootstrapConfig struct {
+	Load    centrifuge.LoadOwnedWorldSnapshot
+	Timeout time.Duration
 }
 
 // PrivateTestConfig opts a directly owned IPv4 loopback test host into anchored private operations.
@@ -283,10 +291,15 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 		managedBroker = managed.broker
 		originCheck = gatewayOriginPolicy(managed.policy.BrowserOrigins)
 	}
+	var nativeRecovery *centrifuge.OwnedNativeRecoveryConfig
+	if cfg.WorldBootstrap != nil {
+		nativeRecovery = &centrifuge.OwnedNativeRecoveryConfig{Route: cfg.WorldAudience.Route}
+	}
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
 			Bind: application.Bind, Authorize: application.AuthorizeSubscription, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
 			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend, ManagedGatewayBroker: managedBroker, GatewayOriginCheck: originCheck,
+			NativeWorldRecovery: nativeRecovery,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := authorityGate.Acquire()
 				return authority, complete, accepted
@@ -314,6 +327,28 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 	}
 	if sendIngress != nil {
 		mux.Handle(httpapi.SendMessagePath, ownedRequest(sendIngress))
+	}
+	if bootstrap := cfg.WorldBootstrap; bootstrap != nil {
+		handler, err := httpapi.NewProtectedWorldBootstrapHandler(bootstrap.Timeout, func(call context.Context, credential string) (httpapi.ProtectedWorldBootstrap, error) {
+			empty := httpapi.ProtectedWorldBootstrap{}
+			ref, err := application.Bind(call, credential)
+			if errors.Is(err, identity.ErrUnauthenticated) {
+				return empty, httpapi.ErrUnauthenticated
+			}
+			if err != nil {
+				return empty, httpapi.ErrUnavailable
+			}
+			snapshot, err := rt.PrepareOwnedWorldSnapshot(call, ref, bootstrap.Load)
+			if err != nil || call.Err() != nil || authority.Err() != nil {
+				return empty, httpapi.ErrNotFound
+			}
+			return httpapi.ProtectedWorldBootstrap{Channel: snapshot.Channel, Epoch: snapshot.Position.Epoch,
+				Offset: snapshot.Position.Offset, Ticket: snapshot.Ticket(), Messages: snapshot.Messages}, nil
+		})
+		if err != nil {
+			return nil, ErrConfig
+		}
+		mux.Handle(httpapi.ProtectedWorldBootstrapPath, ownedRequest(handler))
 	}
 	if g := cfg.GroupTest; g != nil {
 		ingress, err := httpapi.NewProtectedGroupTestHandler(g.Route, g.Timeout, rt.SendOwnedGroup)
@@ -554,6 +589,11 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 }
 
 func validConfig(c Config) bool {
+	if b := c.WorldBootstrap; b != nil && (c.WorldAudience == nil || c.WorldAudience.Broker == nil ||
+		c.WorldAudience.DueRepair == nil || c.WorldSend == nil || c.GroupTest != nil || c.PrivateTest != nil ||
+		b.Load == nil || b.Timeout <= 0 || b.Timeout > 5*time.Second || b.Timeout > c.Write) {
+		return false
+	}
 	if c.IdleRecheck != nil && (c.LocalRegistry == nil || !c.IdleRecheck.valid(c.Drain)) {
 		return false
 	}

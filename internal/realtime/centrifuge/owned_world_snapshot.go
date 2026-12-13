@@ -16,6 +16,7 @@ import (
 // OwnedWorldSnapshot binds staged state to a broker position; it does not apply state to the client.
 // OwnedWorldSnapshot 将暂存状态绑定到中间件位置，不替客户端应用状态。
 type OwnedWorldSnapshot struct {
+	Channel  string
 	Position upstream.StreamPosition
 	Messages []message.Envelope
 	ticket   string
@@ -80,7 +81,7 @@ func (a *Adapter) PrepareOwnedWorldSnapshot(parent context.Context, ref identity
 	if err != nil {
 		return empty, errWorldRecoveryFloor
 	}
-	return OwnedWorldSnapshot{Position: top.StreamPosition, Messages: append([]message.Envelope(nil), page.Messages...), ticket: ticket}, nil
+	return OwnedWorldSnapshot{Channel: topic, Position: top.StreamPosition, Messages: append([]message.Envelope(nil), page.Messages...), ticket: ticket}, nil
 }
 
 func completeOwnedSnapshotPage(page durablehistory.Page, through time.Time) bool {
