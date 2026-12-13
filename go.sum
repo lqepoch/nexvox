@@ -18,6 +18,8 @@ github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.16 h1:bWoYJYpid0zXdCRtVt
 github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.16/go.mod h1:LycSBK17P+QuhKrRYLk7RQckE8S7LzrVf7uPWQINoO8=
 github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.16 h1:LEhELbIU8qL81hDd0XZDVkD+VxFvJx7rusLpYQ57xtA=
 github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.16/go.mod h1:RYdbHbRBE+qDn85t+mNcuwXWXHC7WGisD8j078jnQ6Y=
+github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider v1.81.0 h1:Mo6vlYl0pR983drTYKKzXqn/0NUVLxaqgo5tIJNfM2s=
+github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider v1.81.0/go.mod h1:TVsZosrezV3GltIGyfN1kLEjRdWuyBMWZlI2oqwjLsg=
 github.com/aws/aws-sdk-go-v2/service/dynamodb v1.75.1 h1:Km3vqqLTPhWO51gExpGKvt+tYinmwliG3HcdzlYMgWw=
 github.com/aws/aws-sdk-go-v2/service/dynamodb v1.75.1/go.mod h1:/omLxzzkaD6Q7LnGe97ThS8uORN3A9xIt7KNMgxHiaQ=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.28 h1:Bqcy3mjd+odq9I2eupgD+ICrIPVY3v4q+n6pulp4Ds0=

@@ -9,6 +9,7 @@ on:
       - 'internal/api/http/**'
       - 'internal/app/identity/**'
       - 'internal/app/localchat/**'
+      - 'internal/identity/cognito/**'
       - 'internal/infrastructure/dynamo/**'
       - 'internal/platform/protectedruntime/**'
       - 'internal/platform/transporthost/**'
