@@ -139,3 +139,28 @@ func TestDeploymentVerifierUsesOneFixedAnchorAndFinalExpiry(t *testing.T) {
 		t.Fatal("role files unexpectedly alias the same inode")
 	}
 }
+
+func TestReviewedDeploymentOwnsAuthenticatedCandidateBytes(t *testing.T) {
+	anchor, signed, key, raw, now := deploymentFixture(t)
+	want := string(raw)
+	signed.Subject = "receiver-gateway-v1"
+	body := marshalDeploymentFixture(t, signed)
+	fixtures := map[string]deploymentFile{
+		trustRootPath: {marshalDeploymentFixture(t, anchor), 1, 1},
+		"/candidate":  {raw, 1, 2},
+		"/approval":   {body, 1, 3},
+		"/signature":  {ed25519.Sign(key, append([]byte(approvalDomain), body...)), 1, 4},
+	}
+	reads := 0
+	proof, ok := readReviewedDeployment(t.Context(), func(_ context.Context, path string, _ int, _ bool) (deploymentFile, error) {
+		reads++
+		return fixtures[path], nil
+	}, "/candidate", "/approval", "/signature", func() time.Time { return now })
+	if !ok || reads != 4 || proof.scope.Subject != signed.Subject || proof.scope.Profile != Standalone {
+		t.Fatal("reviewed startup was not authenticated")
+	}
+	raw[0] ^= 0xff
+	if string(proof.candidate) != want {
+		t.Fatal("approved startup shared mutable input bytes")
+	}
+}

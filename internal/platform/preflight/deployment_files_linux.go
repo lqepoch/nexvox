@@ -21,7 +21,15 @@ func systemDeploymentReader(ctx context.Context, path string, limit int, anchor 
 	return readDeploymentRegular(ctx, path, limit, owners)
 }
 
-func readDeploymentRegular(ctx context.Context, path string, limit int, allowedOwner func(uint32) bool) (deploymentFile, error) {
+func systemGatewayKeyReader(ctx context.Context, path string, limit int) (deploymentFile, error) {
+	uid := os.Geteuid()
+	if uid == 0 {
+		return deploymentFile{}, ErrDeploymentVerification
+	}
+	return readDeploymentRegular(ctx, path, limit, func(got uint32) bool { return got == uint32(uid) }, 0077)
+}
+
+func readDeploymentRegular(ctx context.Context, path string, limit int, allowedOwner func(uint32) bool, masks ...uint32) (deploymentFile, error) {
 	if path == "/" || !filepath.IsAbs(path) || filepath.Clean(path) != path || len(path) > maxDeploymentPath ||
 		limit < 1 || limit > maxCandidateBytes || !deploymentLookupCurrent(ctx) {
 		return deploymentFile{}, ErrDeploymentVerification
@@ -30,7 +38,7 @@ func readDeploymentRegular(ctx context.Context, path string, limit int, allowedO
 	if err != nil {
 		return deploymentFile{}, ErrDeploymentVerification
 	}
-	return readDeploymentBeneath(ctx, dir, strings.Split(path[1:], "/"), limit, allowedOwner)
+	return readDeploymentBeneath(ctx, dir, strings.Split(path[1:], "/"), limit, allowedOwner, masks...)
 }
 
 const deploymentDirectoryFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
@@ -40,7 +48,7 @@ const deploymentDirectoryFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscal
 const deploymentOPath = 0x200000
 const deploymentProcFS = 0x9fa0
 
-func readDeploymentBeneath(ctx context.Context, dir int, dirs []string, limit int, allowedOwner func(uint32) bool) (deploymentFile, error) {
+func readDeploymentBeneath(ctx context.Context, dir int, dirs []string, limit int, allowedOwner func(uint32) bool, masks ...uint32) (deploymentFile, error) {
 	defer func() { _ = syscall.Close(dir) }()
 	for i, name := range dirs {
 		// Every next lookup is descriptor-relative to a verified directory.
@@ -54,7 +62,7 @@ func readDeploymentBeneath(ctx context.Context, dir int, dirs []string, limit in
 			if err != nil {
 				return deploymentFile{}, ErrDeploymentVerification
 			}
-			return readDeploymentFD(ctx, fd, limit, allowedOwner)
+			return readDeploymentFD(ctx, fd, limit, allowedOwner, masks...)
 		}
 		next, err := syscall.Openat(dir, name, deploymentDirectoryFlags, 0)
 		if err != nil {
@@ -71,12 +79,17 @@ func trustedDeploymentFD(fd int, kind uint32, allowedOwner func(uint32) bool) bo
 	return syscall.Fstat(fd, &info) == nil && allowedOwner(info.Uid) && info.Mode&syscall.S_IFMT == kind && info.Mode&0022 == 0
 }
 
-func readDeploymentFD(ctx context.Context, pinned, limit int, allowedOwner func(uint32) bool) (deploymentFile, error) {
+func readDeploymentFD(ctx context.Context, pinned, limit int, allowedOwner func(uint32) bool, masks ...uint32) (deploymentFile, error) {
 	defer syscall.Close(pinned)
 	var before syscall.Stat_t
 	if !deploymentLookupCurrent(ctx) || syscall.Fstat(pinned, &before) != nil || before.Mode&syscall.S_IFMT != syscall.S_IFREG ||
 		before.Mode&0022 != 0 || !allowedOwner(before.Uid) || before.Size < 1 || before.Size > int64(limit) || before.Nlink != 1 {
 		return deploymentFile{}, ErrDeploymentVerification
+	}
+	for _, mask := range masks {
+		if before.Mode&mask != 0 {
+			return deploymentFile{}, ErrDeploymentVerification
+		}
 	}
 	return readDeploymentPinned(ctx, pinned, before, limit, "/proc/self/fd")
 }

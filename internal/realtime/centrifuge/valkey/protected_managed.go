@@ -18,7 +18,10 @@ type GatewayTokenSource func(context.Context) (username, secret string, refreshA
 
 // ProtectedManagedGateway is the exclusive managed TLS broker attachment for a receiving gateway.
 // ProtectedManagedGateway 是接收网关专用的托管 TLS 中间件连接。
-type ProtectedManagedGateway struct{ config Config }
+type ProtectedManagedGateway struct {
+	config   Config
+	approval preflight.ApprovedGatewayBrokerTarget
+}
 
 // NewProtectedManagedGateway binds an approved peer policy without connecting or requesting a token.
 // NewProtectedManagedGateway 绑定获准的对端策略，不连接或请求令牌。
@@ -62,7 +65,7 @@ func NewProtectedManagedGateway(owner context.Context, approval preflight.Approv
 	if _, err := cfg.shardConfig(); err != nil {
 		return nil, err
 	}
-	return &ProtectedManagedGateway{config: cfg}, nil
+	return &ProtectedManagedGateway{config: cfg, approval: approval}, nil
 }
 
 func approvedGatewayPeer(addr netip.Addr, peers []netip.Prefix) bool {
@@ -72,6 +75,12 @@ func approvedGatewayPeer(addr netip.Addr, peers []netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+// Matches binds the attachment to the exact independently approved startup target.
+// Matches 将中间件适配器绑定到独立批准的确切启动目标。
+func (p *ProtectedManagedGateway) Matches(approval preflight.ApprovedGatewayBrokerTarget) bool {
+	return p != nil && p.approval.Matches(approval)
 }
 
 // Attach binds the reviewed broker without falling back to local or memory providers.

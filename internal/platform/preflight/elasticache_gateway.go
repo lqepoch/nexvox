@@ -39,6 +39,12 @@ func (a ApprovedGatewayBrokerTarget) Value() (GatewayBrokerTarget, bool) {
 	return t, t.Primary != ""
 }
 
+// Matches checks whether two sealed targets describe exactly the same broker.
+// Matches 检查两份封存目标是否描述同一个确切的中间件。
+func (a ApprovedGatewayBrokerTarget) Matches(other ApprovedGatewayBrokerTarget) bool {
+	return a.target.Primary != "" && sameGatewayBroker(a.target, other.target)
+}
+
 // ApproveGatewayBrokerTarget checks exact input and does not resolve or contact the endpoint.
 // ApproveGatewayBrokerTarget 核对确切输入，不解析或连接端点。
 func ApproveGatewayBrokerTarget(c Config, a Approval, proposed, reviewed GatewayBrokerTarget) (ApprovedGatewayBrokerTarget, error) {
@@ -55,21 +61,10 @@ func ApproveGatewayBrokerTarget(c Config, a Approval, proposed, reviewed Gateway
 		proposed.Presence < time.Minute || proposed.Presence > 5*time.Minute || proposed.Presence%time.Second != 0 {
 		return ApprovedGatewayBrokerTarget{}, ErrGatewayBroker
 	}
-	peers := slices.Clone(proposed.Peers)
-	seen := make(map[netip.Prefix]bool)
-	for _, p := range peers {
-		inside := false
-		for _, block := range privateNet {
-			if p.IsValid() && p.Addr().Is4() && p == p.Masked() && p.Bits() >= max(16, block.Bits()) && block.Contains(p.Addr()) {
-				inside = true
-			}
-		}
-		if !inside || seen[p] {
-			return ApprovedGatewayBrokerTarget{}, ErrGatewayBroker
-		}
-		seen[p] = true
+	if !gatewayPrivatePeers(proposed.Peers) {
+		return ApprovedGatewayBrokerTarget{}, ErrGatewayBroker
 	}
-	proposed.Peers = peers
+	proposed.Peers = slices.Clone(proposed.Peers)
 	return ApprovedGatewayBrokerTarget{target: proposed}, nil
 }
 

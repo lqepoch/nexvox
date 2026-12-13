@@ -76,8 +76,20 @@ func VerifyDeploymentArtifact(ctx context.Context, candidate, approval, signatur
 }
 
 func verifyDeploymentPaths(ctx context.Context, read deploymentReader, candidate, approval, signature string, clock func() time.Time) bool {
+	_, ok := readReviewedDeployment(ctx, read, candidate, approval, signature, clock)
+	return ok
+}
+
+// reviewedDeployment retains the exact authenticated snapshot and no file paths.
+// reviewedDeployment 保留已认证的确切字节快照，不保留文件路径。
+type reviewedDeployment struct {
+	candidate []byte
+	scope     detachedDeploymentApproval
+}
+
+func readReviewedDeployment(ctx context.Context, read deploymentReader, candidate, approval, signature string, clock func() time.Time) (reviewedDeployment, bool) {
 	if ctx == nil || clock == nil || read == nil || candidate == approval || candidate == signature || approval == signature {
-		return false
+		return reviewedDeployment{}, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, approvalBudget)
 	defer cancel()
@@ -96,15 +108,15 @@ func verifyDeploymentPaths(ctx context.Context, read deploymentReader, candidate
 	var checked time.Time
 	for i, input := range requests {
 		if !deploymentLookupCurrent(ctx) {
-			return false
+			return reviewedDeployment{}, false
 		}
 		f, err := read(ctx, input.path, input.max, i == 0)
 		if err != nil || len(f.bytes) == 0 || len(f.bytes) > input.max {
-			return false
+			return reviewedDeployment{}, false
 		}
 		for _, prior := range files[:i] {
 			if prior.device == f.device && prior.ino == f.ino {
-				return false
+				return reviewedDeployment{}, false
 			}
 		}
 		files[i] = f
@@ -113,14 +125,18 @@ func verifyDeploymentPaths(ctx context.Context, read deploymentReader, candidate
 			var valid bool
 			reviewed, valid = verifyDetachedDeployment(files[0].bytes, files[1].bytes, files[2].bytes, checked)
 			if !valid || started.IsZero() || checked.UTC().Before(started.UTC()) {
-				return false
+				return reviewedDeployment{}, false
 			}
 		}
 	}
-	sum := sha256.Sum256(files[3].bytes)
+	candidateBytes := bytes.Clone(files[3].bytes)
+	sum := sha256.Sum256(candidateBytes)
 	released := clock()
-	return reviewed.CandidateSHA256 == hex.EncodeToString(sum[:]) && !released.UTC().Before(checked.UTC()) &&
-		released.Unix() < reviewed.Expires && deploymentLookupCurrent(ctx)
+	if reviewed.CandidateSHA256 != hex.EncodeToString(sum[:]) || released.UTC().Before(checked.UTC()) ||
+		released.Unix() >= reviewed.Expires || !deploymentLookupCurrent(ctx) {
+		return reviewedDeployment{}, false
+	}
+	return reviewedDeployment{candidate: candidateBytes, scope: reviewed}, true
 }
 
 func verifyDetachedDeployment(anchorRaw, approvalRaw, signature []byte, now time.Time) (detachedDeploymentApproval, bool) {
