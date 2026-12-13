@@ -1,0 +1,96 @@
+name: AWS Emulator integration
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/aws-emulator.yml'
+      - 'go.mod'
+      - 'go.sum'
+      - 'internal/api/http/**'
+      - 'internal/app/identity/**'
+      - 'internal/app/localchat/**'
+      - 'internal/infrastructure/dynamo/**'
+      - 'internal/platform/protectedruntime/**'
+      - 'internal/platform/transporthost/**'
+      - 'internal/realtime/centrifuge/**'
+      - 'tests/integration/dynamo/**'
+      - 'tools/local-test/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dynamodb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Prime Go modules
+        run: go mod download
+      - name: Run DynamoDB tests against signed AWS Emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          emulator_pid=""
+          cleanup() {
+            if [[ -n "$emulator_pid" ]]; then
+              kill -TERM "$emulator_pid" 2>/dev/null || true
+              wait "$emulator_pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          mkdir "$work/keys" "$work/home" "$work/tmp"
+
+          # Pin the versioned package and the AWS publishing key. No system install.
+          # 固定版本化软件包及 AWS 发布公钥，不安装到系统。
+          url=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/aws-emulator_1.0.1215-1_amd64.deb
+          curl --fail --silent --show-error --proto '=https' --max-time 180 --retry 2 --output "$work/emulator.deb" "$url"
+          curl --fail --silent --show-error --proto '=https' --max-time 30 --retry 2 --output "$work/emulator.sig" "$url.sig"
+          curl --fail --silent --show-error --proto '=https' --max-time 30 --retry 2 --output "$work/publishing.asc" https://downloads.aws.com/keys/gpg/current.asc
+          echo "7663f8db1823d4c821afa3ba1a39bbbe49af83110222fc4ff34766adbf4662d0  $work/emulator.deb" | sha256sum --check --status
+          fingerprints="$(gpg --no-options --batch --homedir "$work/keys" --with-colons --show-keys "$work/publishing.asc" |
+            awk -F: '$1=="pub" { pub=1; next } pub && $1=="fpr" { print $10; pub=0 }')"
+          test "$fingerprints" = '98BCF336A3BE53B734E967C52E5BF49BD940F624'
+          gpg --no-options --batch --homedir "$work/keys" --dearmor --output "$work/keys/publishing.gpg" "$work/publishing.asc"
+          gpg --no-options --batch --no-autostart --homedir "$work/keys" --no-default-keyring --keyring "$work/keys/publishing.gpg" --verify "$work/emulator.sig" "$work/emulator.deb"
+          dpkg-deb --extract "$work/emulator.deb" "$work/package"
+          rm -- "$work/emulator.deb"
+
+          # Fresh state is private to this job; the Go launcher verifies TLS and the emulated STS account.
+          # 本次状态仅此任务可读；Go 启动器校验 TLS 及模拟的 STS 账号。
+          emulator="$work/package/opt/aws-emulator/bin/aws-emulator"
+          env -i HOME="$work/home" USERPROFILE="$work/home" TMPDIR="$work/tmp" PATH=/usr/bin:/bin \
+            AWS_EMULATOR_TELEMETRY=off "$emulator" --bind 127.0.0.1 --port 0 --auth on --telemetry off \
+            --idle-timeout 600 >"$work/emulator.log" 2>&1 &
+          emulator_pid="$!"
+          state=""
+          for ((attempt=0; attempt<120; attempt++)); do
+            kill -0 "$emulator_pid" 2>/dev/null || { echo "AWS Emulator exited before readiness"; exit 1; }
+            for candidate in "$work/home/.aws/emulator/"*; do
+              port="${candidate##*/}"
+              if [[ "$port" =~ ^[1-9][0-9]{0,4}$ && -s "$candidate/ca.pem" && -s "$candidate/emulator_credentials" ]] &&
+                curl --fail --silent --noproxy '*' --max-time 1 --cacert "$candidate/ca.pem" --output /dev/null \
+                  "https://127.0.0.1:$port/__admin/health"; then
+                state="$candidate"
+                break 2
+              fi
+            done
+            sleep 0.1
+          done
+          if [[ -z "$state" ]]; then
+            echo "AWS Emulator did not become ready on authenticated loopback"
+            exit 1
+          fi
+          GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local go run ./tools/local-test dynamodb --emulator-dir "$state"

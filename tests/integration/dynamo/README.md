@@ -72,7 +72,7 @@ This is fixture behavior, not activation of durable dispatch or scheduled
 discovery, and not an application delivery/read receipt or a cross-system
 transaction. No hosted AWS, load, production capacity or exactly-once claims.
 
-## Optional AWS Emulator provider
+## AWS Emulator integration (default for AWS API testing)
 
 Start the current signed [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/) on
 owned IPv4 loopback with request authentication enabled and telemetry off. On
@@ -94,5 +94,10 @@ It uses only the generated temporary credential pair, waits for synthetic test
 tables to become ACTIVE, and runs the existing protected-session, REST acceptance
 and JSON/Protobuf WSS tests. It does not start or install the emulator, read
 ambient AWS profiles, use a Valkey archive, or replace the DynamoDB Local
-comparison. This verifies a local AWS API simulation, not live AWS, production
-IAM, or deployment readiness.
+comparison. The [AWS Emulator workflow](../../../.github/workflows/aws-emulator.yml) runs
+this same command on supported changes and on demand. It pins the signed
+Linux package, uses a private per-job home and does not use AWS credentials
+or public AWS API endpoints. The archive commands above are independent,
+historical DynamoDB Local comparisons, not the AWS integration CI path.
+This verifies a local AWS API simulation, not live AWS, production IAM, or
+deployment readiness.
