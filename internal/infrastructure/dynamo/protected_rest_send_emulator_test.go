@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
 	stream "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
 	upstream "github.com/centrifugal/centrifuge"
 	"github.com/centrifugal/protocol"
@@ -37,6 +38,20 @@ import (
 	"github.com/lqepoch/nexvox/internal/realtime/centrifuge/valkey"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
 )
+
+type ownedStreamPollWitness struct {
+	protectedWorldStreamClient
+	nextPage chan struct{}
+	calls    int
+}
+
+func (w *ownedStreamPollWitness) GetRecords(ctx context.Context, in *dynamodbstreams.GetRecordsInput, opts ...func(*dynamodbstreams.Options)) (*dynamodbstreams.GetRecordsOutput, error) {
+	w.calls++
+	if w.calls == 2 {
+		close(w.nextPage)
+	}
+	return w.protectedWorldStreamClient.GetRecords(ctx, in, opts...)
+}
 
 type ownedSendGrantRaceClient struct {
 	SessionAuthorityClient
@@ -441,6 +456,8 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 			t.Fatal("the host published without an explicitly attached protected broker")
 		}
 	} else {
+		streamClient, streamARN, shardID, closeStream := openOwnedTableStream(t, ctx, messageTable)
+		defer closeStream()
 		raw := post(path, issued.Token, "formal-owned-dispatch-key", payload, http.StatusAccepted)
 		var dispatchReceipt struct {
 			ID string `json:"messageId"`
@@ -501,8 +518,76 @@ func TestAWSEmulatorProtectedRESTSend(t *testing.T) {
 		if confirmed, err := appender.ConfirmedWorldWake(ctx, wake); err != nil || confirmed {
 			t.Fatal("pending protected wake was treated as confirmed", err)
 		}
-		if last, err := appender.ProcessProtectedWorldPage(ctx, wake.Route, "owned-formal-host", "", []stream.Record{formalRecord}, host.DispatchProtected); err != nil || last == "" || last != aws.ToString(formalRecord.Dynamodb.SequenceNumber) {
-			t.Fatal("the formal host did not dispatch its exact protected envelope", err)
+		reader := &ownedStreamPollWitness{protectedWorldStreamClient: streamClient, nextPage: make(chan struct{})}
+		shard, err := appender.OpenProtectedWorldShard(ctx, reader, streamARN, shardID, route, "owned-formal-host", "", host.DispatchProtected)
+		if err != nil {
+			t.Fatal("the owned stream and shard did not match the formal host", err)
+		}
+		if position, err := shard.RestoreCheckpoint(ctx); err != nil || position != "" {
+			t.Fatal("the fresh owned stream did not begin with an empty durable checkpoint", err)
+		}
+		type pollExit struct {
+			checkpoint string
+			err        error
+		}
+		pollContext, stopPoll := context.WithCancel(ctx)
+		defer stopPoll()
+		pollDone := make(chan pollExit, 1)
+		go func() {
+			checkpoint, err := shard.Run(pollContext, 150*time.Millisecond)
+			pollDone <- pollExit{checkpoint, err}
+		}()
+		select {
+		case <-reader.nextPage:
+			stopPoll()
+		case stopped := <-pollDone:
+			t.Fatal("the owned poll loop quit before a second provider request", stopped.err)
+		case <-ctx.Done():
+			t.Fatal("the owned poll loop did not reach a second provider request", ctx.Err())
+		}
+		var stopped pollExit
+		select {
+		case stopped = <-pollDone:
+		case <-time.After(time.Second):
+			t.Fatal("the owned poll loop did not drain after cancellation")
+		}
+		checkpoint := stopped.checkpoint
+		expectedSeq := aws.ToString(formalRecord.Dynamodb.SequenceNumber)
+		if !errors.Is(stopped.err, context.Canceled) || checkpoint == "" || checkpoint != expectedSeq && !protectedSequenceAfter(checkpoint, expectedSeq) {
+			t.Fatal("the formal shard did not dispatch its exact protected envelope before draining", stopped.err)
+		}
+		reopened, err := appender.OpenProtectedWorldShard(ctx, streamClient, streamARN, shardID, route, "owned-reopened-host", "",
+			func(context.Context, channel.WorldChannelKey, message.ID, string) error {
+				t.Fatal("the restarted reader redispatched a checkpointed record")
+				return ErrUnknown
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if checkpoint == "1" {
+			t.Fatal("the provider did not advance beyond the stale checkpoint control")
+		}
+		if err := reopened.advanceCheckpoint(ctx, "1", "2"); !errors.Is(err, ErrUnknown) {
+			t.Fatal("a stale owner overwrote the live durable checkpoint", err)
+		}
+		if position, err := reopened.RestoreCheckpoint(ctx); err != nil || position != checkpoint {
+			t.Fatal("the fresh reader did not observe the durable authoritative cursor", err)
+		}
+		if after, err := reopened.Poll(ctx); err != nil || after == "" || after != checkpoint && !protectedSequenceAfter(after, checkpoint) {
+			t.Fatal("the restarted reader did not retain its checkpoint", err)
+		}
+		firstBody, err := publication.Encode(firstIntent.Envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstKind, firstFrame, err := socket.ReadMessage()
+		if err != nil || firstKind != websocket.TextMessage {
+			t.Fatal("the fresh durable reader did not deliver the older pending receipt", err)
+		}
+		firstReply, err := protocol.NewJSONReplyDecoder(firstFrame).Decode()
+		if err != nil || firstReply == nil || firstReply.Push == nil || firstReply.Push.Channel != currentTopic ||
+			firstReply.Push.Pub == nil || string(firstReply.Push.Pub.Data) != string(firstBody) {
+			t.Fatal("the fresh durable reader did not preserve shard order on the actual socket", err)
 		}
 		kind, body, err := socket.ReadMessage()
 		if err != nil || kind != websocket.TextMessage {

@@ -58,11 +58,11 @@ jobs:
 
           # Pin the versioned package and the AWS publishing key. No system install.
           # 固定版本化软件包及 AWS 发布公钥，不安装到系统。
-          url=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/aws-emulator_1.0.1216-1_amd64.deb
+          url=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/aws-emulator_1.0.1217-1_amd64.deb
           curl --fail --silent --show-error --proto '=https' --max-time 180 --retry 2 --output "$work/emulator.deb" "$url"
           curl --fail --silent --show-error --proto '=https' --max-time 30 --retry 2 --output "$work/emulator.sig" "$url.sig"
           curl --fail --silent --show-error --proto '=https' --max-time 30 --retry 2 --output "$work/publishing.asc" https://downloads.aws.com/keys/gpg/current.asc
-          echo "93f41e9545e33cf4c71cf6bfbff5f07b2fce0b62a69c01d318859b3fd817090a  $work/emulator.deb" | sha256sum --check --status
+          echo "41050bc3689ca4bbaf22a0aba9cde0c5031b36918d07639829661a2902a942da  $work/emulator.deb" | sha256sum --check --status
           fingerprints="$(gpg --no-options --batch --homedir "$work/keys" --with-colons --show-keys "$work/publishing.asc" |
             awk -F: '$1=="pub" { pub=1; next } pub && $1=="fpr" { print $10; pub=0 }')"
           test "$fingerprints" = '98BCF336A3BE53B734E967C52E5BF49BD940F624'

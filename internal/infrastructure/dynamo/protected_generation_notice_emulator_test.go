@@ -3,6 +3,7 @@ package dynamo
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,15 +34,14 @@ func awaitEmulatorGenerationNotice(t *testing.T, ctx context.Context, table stri
 	return found
 }
 
-func awaitOwnedStreamRecord(t *testing.T, ctx context.Context, table string, want func(types.Record) bool) {
+func openOwnedTableStream(t *testing.T, ctx context.Context, table string) (*dynamodbstreams.Client, string, string, func()) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
 	emulator, err := localfixture.OpenAWSEmulator(ctx, os.Getenv(localfixture.AWSEmulatorDirEnv))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer emulator.Close()
+	closeClient := sync.OnceFunc(func() { emulator.Close() })
+	t.Cleanup(closeClient)
 	config := emulator.SDK()
 	config.AccountIDEndpointMode = aws.AccountIDEndpointModeDisabled
 	client := dynamodbstreams.NewFromConfig(config)
@@ -62,8 +62,17 @@ func awaitOwnedStreamRecord(t *testing.T, ctx context.Context, table string, wan
 		d.StreamViewType != types.StreamViewTypeNewAndOldImages || len(d.Shards) != 1 || d.LastEvaluatedShardId != nil {
 		t.Fatal("expected the owned fixture stream to have one shard with old and new images")
 	}
+	return client, aws.ToString(arn), aws.ToString(d.Shards[0].ShardId), closeClient
+}
+
+func awaitOwnedStreamRecord(t *testing.T, ctx context.Context, table string, want func(types.Record) bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	client, arn, shard, closeClient := openOwnedTableStream(t, ctx, table)
+	defer closeClient()
 	position, err := client.GetShardIterator(ctx, &dynamodbstreams.GetShardIteratorInput{
-		StreamArn: arn, ShardId: d.Shards[0].ShardId, ShardIteratorType: types.ShardIteratorTypeTrimHorizon,
+		StreamArn: &arn, ShardId: &shard, ShardIteratorType: types.ShardIteratorTypeTrimHorizon,
 	})
 	if err != nil {
 		t.Fatal(err)
