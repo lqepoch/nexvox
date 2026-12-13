@@ -107,22 +107,41 @@ func (r *dueReader) readTurn(parent context.Context, cursor, limit int, cutoff t
 }
 
 func (r *dueReader) readPage(parent context.Context, p duePage) (dueBatchPage, error) {
-	if parent.Err() != nil {
+	return readDuePage(parent, r.client, r.table, p, dueProjection{revision: "schedule_revision"}, r.planner.seal)
+}
+
+type dueProjection struct {
+	revision string
+	schema   string
+}
+
+// readDuePage owns the provider query and its exact continuation witness for both outbox domains.
+// readDuePage 为两个发件箱域统一管理提供方查询及其确切续页证据。
+func readDuePage(parent context.Context, client dueQueryClient, table string, p duePage, fields dueProjection,
+	seal func(duePage, string, string) (dueCheckpoint, error),
+) (dueBatchPage, error) {
+	if parent == nil || parent.Err() != nil {
 		return dueBatchPage{}, errDueUnavailable
 	}
 	ctx, cancel := context.WithTimeout(parent, dueQueryBudget)
 	defer cancel()
 	input := &dynamodb.QueryInput{
-		TableName: &r.table, ConsistentRead: aws.Bool(true), ScanIndexForward: aws.Bool(true), Limit: aws.Int32(int32(p.limit)),
+		TableName: &table, ConsistentRead: aws.Bool(true), ScanIndexForward: aws.Bool(true), Limit: aws.Int32(int32(p.limit)),
 		KeyConditionExpression:    aws.String("#pk = :pk AND #sk <= :upper"),
 		ProjectionExpression:      aws.String("#pk, #sk, #id, #rev"),
-		ExpressionAttributeNames:  map[string]string{"#pk": "pk", "#sk": "sk", "#id": "message_id", "#rev": "schedule_revision"},
+		ExpressionAttributeNames:  map[string]string{"#pk": "pk", "#sk": "sk", "#id": "message_id", "#rev": fields.revision},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":pk": str(p.partition), ":upper": str(p.upper)},
+	}
+	expectedFields := 4
+	if fields.schema != "" {
+		expectedFields++
+		input.ExpressionAttributeNames["#schema"] = "schema"
+		input.ProjectionExpression = aws.String("#pk, #sk, #id, #rev, #schema")
 	}
 	if p.after != "" {
 		input.ExclusiveStartKey = map[string]types.AttributeValue{"pk": str(p.partition), "sk": str(p.after)}
 	}
-	result, err := r.client.Query(ctx, input, func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{}; o.RetryMaxAttempts = 1 })
+	result, err := client.Query(ctx, input, func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{}; o.RetryMaxAttempts = 1 })
 	if err != nil || ctx.Err() != nil || result == nil || len(result.Items) > p.limit {
 		return dueBatchPage{}, errDueUnavailable
 	}
@@ -130,9 +149,9 @@ func (r *dueReader) readPage(parent context.Context, p duePage) (dueBatchPage, e
 	base := p
 	for _, row := range result.Items {
 		sk := getString(row, "sk")
-		checkpoint, err := r.planner.seal(base, getString(row, "pk"), sk)
-		rev, ok := row["schedule_revision"].(*types.AttributeValueMemberN)
-		if err != nil || len(row) != 4 || !ok || rev == nil || len(rev.Value) > 20 || getString(row, "message_id") != sk[dueTimeWidth+1:] {
+		checkpoint, err := seal(base, getString(row, "pk"), sk)
+		rev, ok := row[fields.revision].(*types.AttributeValueMemberN)
+		if err != nil || len(row) != expectedFields || (fields.schema != "" && getString(row, "schema") != fields.schema) || !ok || rev == nil || len(rev.Value) > 20 || getString(row, "message_id") != sk[dueTimeWidth+1:] {
 			return dueBatchPage{}, errDueUnavailable
 		}
 		n, err := strconv.ParseUint(rev.Value, 10, 64)
@@ -151,7 +170,7 @@ func (r *dueReader) readPage(parent context.Context, p duePage) (dueBatchPage, e
 		if len(key) != 2 || len(out.hints) == 0 || getString(key, "pk") != p.partition || getString(key, "sk") != base.after {
 			return dueBatchPage{}, errDueUnavailable
 		}
-		c, err := r.planner.seal(p, p.partition, base.after)
+		c, err := seal(p, p.partition, base.after)
 		if err != nil {
 			return dueBatchPage{}, errDueUnavailable
 		}

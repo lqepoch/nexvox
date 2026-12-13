@@ -37,7 +37,7 @@ type protectedClaimState struct {
 // No automatic retry or acknowledgement is provided.
 // 不提供自动重试或确认。
 func (a *ProtectedWorldAppender) ClaimOnce(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string) (*ProtectedWorldClaim, error) {
-	return a.claim(ctx, route, id, owner, "pending", nil)
+	return a.claim(ctx, route, id, owner, "pending", nil, nil)
 }
 
 // RecoverExpiredClaim replaces only an expired reservation that has not acquired a publishing marker.
@@ -45,10 +45,10 @@ func (a *ProtectedWorldAppender) ClaimOnce(ctx context.Context, route channel.Wo
 // A declined or uncertain broker attempt is not automatically recoverable.
 // 已拒绝或结果不明的中间件尝试均不可自动恢复。
 func (a *ProtectedWorldAppender) RecoverExpiredClaim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner string) (*ProtectedWorldClaim, error) {
-	return a.claim(ctx, route, id, owner, "claimed", nil)
+	return a.claim(ctx, route, id, owner, "claimed", nil, nil)
 }
 
-func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner, phase string, shard *protectedShardPermit) (*ProtectedWorldClaim, error) {
+func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldChannelKey, id message.ID, owner, phase string, shard *protectedShardPermit, wake *ProtectedWorldWake) (*ProtectedWorldClaim, error) {
 	if a == nil || ctx == nil || !validID(owner) {
 		return nil, ErrInvalid
 	}
@@ -68,9 +68,9 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 	if err != nil {
 		return nil, err
 	}
-	if shard != nil && shard.wake != nil {
+	if wake != nil {
 		stamp, stampErr := intent.Envelope.AcceptedAt().MarshalText()
-		if stampErr != nil || intent.Revision != shard.wake.revision || string(stamp) != shard.wake.accepted {
+		if stampErr != nil || route != wake.Route || id != wake.MessageID || intent.Revision != wake.revision || string(stamp) != wake.accepted {
 			return nil, ErrInvalidWorldWake
 		}
 	}
