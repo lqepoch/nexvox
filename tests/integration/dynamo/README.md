@@ -126,6 +126,14 @@ before closing its idle target socket. An unconfirmed future generation does
 not notify either connection; both peer sockets retain unsubscribe/subscribe
 access. Registry capacity is reclaimed after each physical close.
 
+A second run leaves DynamoDB Streams disabled and supplies no wake signal to
+the remote instance. Its optional owner-bound round-robin uses the same strong
+read to detect the generation advance and closes the same target socket. Both
+unaffected peers keep their original sockets. The worker has a bounded batch
+and per-pass time budget and is joined during host drain. This is a loopback
+path for a healthy authority, not an availability lease. No coverage time is
+promised under authority loss or at production scale.
+
 This exercises the AWS SDK stream and generation reconciliation boundaries, not
 a production stream consumer. It does not establish checkpoint or shard-split
 recovery, stream retention guarantees, production IAM, protected publication,

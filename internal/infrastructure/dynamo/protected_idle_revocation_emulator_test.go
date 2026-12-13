@@ -44,6 +44,12 @@ func (f idleAccountFixtures) Authenticate(ctx context.Context, token string) (id
 }
 
 func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
+	t.Run("stream-notice", func(t *testing.T) { verifyProtectedIdleRevocation(t, true) })
+	t.Run("no-notice-periodic-recheck", func(t *testing.T) { verifyProtectedIdleRevocation(t, false) })
+}
+
+func verifyProtectedIdleRevocation(t *testing.T, withStream bool) {
+	t.Helper()
 	if os.Getenv(localfixture.AWSEmulatorDirEnv) == "" || os.Getenv("NEXVOX_DYNAMO_LOCAL_TEST") != "1" {
 		t.Skip("requires an owned AWS Emulator integration run")
 	}
@@ -54,7 +60,12 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(closeTransport)
-	table := localfixture.TableWithGenerationStream(t, ctx, client)
+	var table string
+	if withStream {
+		table = localfixture.TableWithGenerationStream(t, ctx, client)
+	} else {
+		table = localfixture.Table(t, ctx, client)
+	}
 	tenant, _ := channel.ParseTenantID("idle-tenant")
 	world, _ := channel.ParseWorldID("idle-world")
 	room, _ := channel.ParseChannelID("idle-room")
@@ -98,7 +109,7 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	verifier, signed := signedProtectedCredential(t)
 	peerVerifier, peerSigned := signedProtectedCredential(t)
 	cert, trust := ownedProtectedTLS(t)
-	startHost := func(owner *sessionrevocation.Owner) string {
+	startHost := func(owner *sessionrevocation.Owner, idleRecheck *protectedruntime.IdleRecheckConfig) string {
 		t.Helper()
 		listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -108,7 +119,7 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 		host, err := protectedruntime.Start(hostCtx, listener, protectedruntime.Config{
 			Accounts: idleAccountFixtures{
 				first: protectedAccountFixture{verifier, tenant, account}, second: protectedAccountFixture{peerVerifier, tenant, peerAccount},
-			}, Sessions: authority, LocalRevocations: owner,
+			}, Sessions: authority, LocalRevocations: owner, IdleRecheck: idleRecheck,
 			Session: identity.SessionConfig{Tenant: tenant, Issuer: issuer, Audience: audience, Lifetime: 30 * time.Second, Timeout: time.Second},
 			Authorize: func(_ context.Context, subject identity.ProtectedActor, requested channel.WorldChannelKey) error {
 				if (subject != actor && subject != peerActor) || requested != route {
@@ -131,7 +142,11 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 		})
 		return host.Addr().String()
 	}
-	address, remoteAddress := startHost(revocations), startHost(remoteRevocations)
+	var remoteRecheck *protectedruntime.IdleRecheckConfig
+	if !withStream {
+		remoteRecheck = &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: time.Second, Batch: 1}
+	}
+	address, remoteAddress := startHost(revocations, nil), startHost(remoteRevocations, remoteRecheck)
 	dialOwned := func(ctx context.Context, network, target string) (net.Conn, error) {
 		if network != "tcp" || (target != address && target != remoteAddress) {
 			return nil, errors.New("refused a non-owned connection")
@@ -208,7 +223,7 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	for _, c := range []struct {
 		socket *websocket.Conn
 		token  string
-	}{{socket, token}, {localPeer, peerToken}, {remoteTarget, token}, {peer, peerToken}} {
+	}{{socket, token}, {localPeer, peerToken}, {peer, peerToken}, {remoteTarget, token}} {
 		if command(c.socket, &protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: c.token}}).Connect == nil {
 			t.Fatal("verified connection did not return a connect receipt")
 		}
@@ -265,22 +280,24 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	}
 	awaitTerminal(socket)
 	awaitOccupancy(revocations.Registry(), 1)
-	if remoteRevocations.Registry().Stats().Occupancy != 2 {
-		t.Fatal("the remote registry changed before processing the stream notice")
-	}
-	notice := awaitEmulatorGenerationNotice(t, ctx, table, principal)
-	if notice.Generation != result.Generation {
-		t.Fatal("stream did not report the committed generation")
-	}
-	// A claimed generation ahead of DynamoDB cannot close either remote connection.
-	// 高于 DynamoDB 已提交值的代次不能关闭任一远端连接。
-	early, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation+1)
-	if !errors.Is(err, sessionregistry.ErrUnavailable) || early.Notified != 0 || remoteRevocations.Registry().Stats().Occupancy != 2 {
-		t.Fatal("unconfirmed stream generation affected a remote socket")
-	}
-	reconciled, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation)
-	if err != nil || reconciled.Notified != 1 || reconciled.Failed != 0 {
-		t.Fatal("the remote registry did not confirm the signal against DynamoDB", err)
+	if withStream {
+		if remoteRevocations.Registry().Stats().Occupancy != 2 {
+			t.Fatal("the remote registry changed before processing the stream notice")
+		}
+		notice := awaitEmulatorGenerationNotice(t, ctx, table, principal)
+		if notice.Generation != result.Generation {
+			t.Fatal("stream did not report the committed generation")
+		}
+		// A claimed generation ahead of DynamoDB cannot close either remote connection.
+		// 高于 DynamoDB 已提交值的代次不能关闭任一远端连接。
+		early, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation+1)
+		if !errors.Is(err, sessionregistry.ErrUnavailable) || early.Notified != 0 || remoteRevocations.Registry().Stats().Occupancy != 2 {
+			t.Fatal("unconfirmed stream generation affected a remote socket")
+		}
+		reconciled, err := remoteRevocations.Registry().ReconcileAtLeast(ctx, notice.Principal, notice.Generation)
+		if err != nil || reconciled.Notified != 1 || reconciled.Failed != 0 {
+			t.Fatal("the remote registry did not confirm the signal against DynamoDB", err)
+		}
 	}
 	awaitTerminal(remoteTarget)
 	awaitOccupancy(remoteRevocations.Registry(), 1)
@@ -298,5 +315,9 @@ func TestAWSEmulatorProtectedIdleRevocation(t *testing.T) {
 	}
 	awaitOccupancy(revocations.Registry(), 0)
 	awaitOccupancy(remoteRevocations.Registry(), 0)
-	t.Log("DynamoDB stream and confirmed generation closed both idle target sockets while preserving both same-tenant peer sockets")
+	if withStream {
+		t.Log("DynamoDB stream and confirmed generation closed both idle target sockets while preserving both same-tenant peer sockets")
+	} else {
+		t.Log("Periodic strong-read recheck closed the remote idle target socket with no stream or notification; both same-tenant peer sockets remained authorized")
+	}
 }

@@ -3,6 +3,7 @@
 package sessionregistry
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"sync"
@@ -95,6 +96,7 @@ type Config struct {
 }
 
 type group struct {
+	rotation    *list.Element
 	observedBan observedBanPolicy
 	floor       session.Generation
 	items       map[message.ID]*entry
@@ -131,6 +133,8 @@ type Registry struct {
 	inFlight     int
 	clockFloor   time.Time
 	users        map[Principal]*group
+	rotation     list.List
+	sweeping     bool
 }
 
 // Registration is an opaque handle for one reservation, not an authorization or credential.
@@ -216,6 +220,7 @@ func (r *Registry) Register(ctx context.Context, p Principal, connectionID strin
 	}
 	if g == nil {
 		g = &group{floor: before, observedBan: first.policy.policyStamp(), items: make(map[message.ID]*entry)}
+		g.rotation = r.rotation.PushBack(p)
 		r.users[p] = g
 	} else {
 		r.observeLocked(g, before)
@@ -303,6 +308,7 @@ func (r *Registry) removeLocked(g *group, e *entry) {
 	delete(g.items, e.id)
 	r.total--
 	if len(g.items) == 0 {
+		r.rotation.Remove(g.rotation)
 		delete(r.users, e.principal)
 	}
 }

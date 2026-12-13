@@ -68,12 +68,15 @@ type Config struct {
 	// LocalRevocations must be backed by the same authority as Sessions. It is local only.
 	// LocalRevocations 须以与 Sessions 相同的权威来源为后端，仅在本进程生效。
 	LocalRevocations *sessionrevocation.Owner
-	Exchange         time.Duration
-	ReadHeader       time.Duration
-	ReadRequest      time.Duration
-	Write            time.Duration
-	Idle             time.Duration
-	Drain            time.Duration
+	// IdleRecheck enables bounded loopback reconciliation independent of notification delivery.
+	// IdleRecheck 启用不依赖通知投递的有界回环复核。
+	IdleRecheck *IdleRecheckConfig
+	Exchange    time.Duration
+	ReadHeader  time.Duration
+	ReadRequest time.Duration
+	Write       time.Duration
+	Idle        time.Duration
+	Drain       time.Duration
 }
 
 // WorldSendConfig opts into local protected REST send; it never enables direct realtime publishing.
@@ -237,6 +240,10 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		return nil, ErrConfig
 	}
 	handedOff = true
+	var rechecked <-chan struct{}
+	if cfg.IdleRecheck != nil {
+		rechecked = startIdleRecheck(authority, cfg.LocalRevocations.Registry(), *cfg.IdleRecheck, cfg.Diagnostics)
+	}
 	h := &Host{addr: addr, done: make(chan struct{})}
 	go func() {
 		defer close(h.done)
@@ -249,6 +256,13 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Drain)
 		defer cancel()
 		h.result = host.Shutdown(stop)
+		if rechecked != nil {
+			select {
+			case <-rechecked:
+			case <-stop.Done():
+				h.result = errors.Join(h.result, stop.Err())
+			}
+		}
 		select {
 		case <-drained:
 		case <-stop.Done():
@@ -263,11 +277,11 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 func (h *Host) Addr() netip.AddrPort { return h.addr }
 
 // Wait waits for the existing owner to cancel or Serve to finish, plus bounded cleanup.
-// Success confirms admitted HTTPS and synchronous WSS authority operations drained
-// and the realtime node shut down. An error is not proof of drain, and provider-owned
-// asynchronous work is outside the contract.
+// Success confirms admitted HTTPS and synchronous WSS authority operations
+// drained, the optional idle recheck exited, and the realtime node shut down.
+// An error is not proof of drain; work owned by providers remains outside this contract.
 // Wait 等待现有所有者取消或 Serve 结束，以及有界清理。
-// 成功确认已准入的 HTTPS 及同步 WSS 权威操作排空、实时节点关闭。
+// 成功确认已准入的 HTTPS 及同步 WSS 权威操作排空、可选空闲复核退出、实时节点关闭。
 // 错误不能证明排空，也不涵盖提供方自有的异步任务。
 func (h *Host) Wait() error { <-h.done; return h.result }
 
@@ -305,6 +319,9 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 }
 
 func validConfig(c Config) bool {
+	if c.IdleRecheck != nil && (c.LocalRevocations == nil || !c.IdleRecheck.valid(c.Drain)) {
+		return false
+	}
 	if absentOwner(c.Accounts) || absentOwner(c.Sessions) || c.Authorize == nil ||
 		absentOwner(c.Certificate.PrivateKey) || len(c.Certificate.Certificate) < 1 || len(c.Certificate.Certificate) > 8 ||
 		c.Exchange > 5*time.Second || c.Exchange > c.Write || c.ReadHeader > c.ReadRequest ||
