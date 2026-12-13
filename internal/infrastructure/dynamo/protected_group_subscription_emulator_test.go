@@ -253,6 +253,7 @@ func TestAWSEmulatorProtectedTypedGroupAdmission(t *testing.T) {
 	if err := provider.Authorize(ctx, fresh, other); err != nil {
 		t.Fatal("Guild membership removal changed the unrelated Alliance owner", err)
 	}
+	testOwnedGamePlacement(t, ctx, client, table, fresh, provider, put)
 	t.Log("Owned Cognito and DynamoDB independently verified current typed group subscription scope")
 
 }

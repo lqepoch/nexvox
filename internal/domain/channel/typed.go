@@ -4,16 +4,18 @@ package channel
 // ChannelKind 是显式产品类型，不是主题前缀或授权。
 type ChannelKind uint8
 
+// Keep these IDs stable: typed group authority persists them under a versioned schema.
+// 保持这些编号稳定：类型化组频道权威在版本化结构中持久保存它们。
 const (
-	KindWorld ChannelKind = iota + 1
-	KindTrade
-	KindAlliance
-	KindGuild
-	KindParty
-	KindRaid
-	KindMap
-	KindProximity
-	KindSystem
+	KindWorld     ChannelKind = 1
+	KindTrade     ChannelKind = 2
+	KindAlliance  ChannelKind = 3
+	KindGuild     ChannelKind = 4
+	KindParty     ChannelKind = 5
+	KindRaid      ChannelKind = 6
+	KindMap       ChannelKind = 7
+	KindProximity ChannelKind = 8
+	KindSystem    ChannelKind = 9
 )
 
 func (k ChannelKind) Valid() bool {
