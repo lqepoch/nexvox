@@ -16,6 +16,7 @@ import (
 type protectedShardPermit struct {
 	appender *ProtectedWorldAppender
 	lease    protectedShardLease
+	wake     *ProtectedWorldWake
 }
 
 func (a *ProtectedWorldAppender) claimFromShard(ctx context.Context, route channel.WorldChannelKey, id message.ID, lease protectedShardLease, recoverExpired bool) (*ProtectedWorldClaim, error) {

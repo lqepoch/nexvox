@@ -68,6 +68,12 @@ func (a *ProtectedWorldAppender) claim(ctx context.Context, route channel.WorldC
 	if err != nil {
 		return nil, err
 	}
+	if shard != nil && shard.wake != nil {
+		stamp, stampErr := intent.Envelope.AcceptedAt().MarshalText()
+		if stampErr != nil || intent.Revision != shard.wake.revision || string(stamp) != shard.wake.accepted {
+			return nil, ErrInvalidWorldWake
+		}
+	}
 	observed := time.Now()
 	if phase == "claimed" && (prior.until.IsZero() || observed.Before(prior.until)) {
 		return nil, ErrNotClaimable

@@ -31,8 +31,20 @@ func (a *ProtectedWorldAppender) ProcessProtectedWorldPage(
 		(after != "" && !validProtectedSequence(after)) || len(page) > protectedWorldPageLimit || dispatch == nil {
 		return after, ErrInvalid
 	}
+	return a.processProtectedWorldPage(ctx, after, page, func(wake ProtectedWorldWake) error {
+		if wake.Route != route {
+			return nil
+		}
+		return a.confirmDispatch(ctx, wake, dispatch(ctx, wake.Route, wake.MessageID, owner))
+	})
+}
+
+func (a *ProtectedWorldAppender) processProtectedWorldPage(ctx context.Context, after string, page []stream.Record, dispatch func(ProtectedWorldWake) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return after, err
+	}
+	if len(page) > protectedWorldPageLimit {
+		return after, ErrInvalidWorldWake
 	}
 	// Validate the entire sequence before any handoff; a malformed page cannot emit a partial prefix.
 	// 在交接前验证整个序列；格式错误的页面不能发出部分前缀。
@@ -55,12 +67,9 @@ func (a *ProtectedWorldAppender) ProcessProtectedWorldPage(
 		if err != nil {
 			return after, err
 		}
-		if ok && wake.Route == route {
-			if dispatchErr := dispatch(ctx, wake.Route, wake.MessageID, owner); dispatchErr != nil {
-				confirmed, observeErr := a.ConfirmedWorldWake(ctx, wake)
-				if !confirmed || observeErr != nil {
-					return after, errors.Join(dispatchErr, observeErr)
-				}
+		if ok {
+			if err := dispatch(wake); err != nil {
+				return after, err
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -69,6 +78,17 @@ func (a *ProtectedWorldAppender) ProcessProtectedWorldPage(
 		after = aws.ToString(event.Dynamodb.SequenceNumber)
 	}
 	return after, nil
+}
+
+func (a *ProtectedWorldAppender) confirmDispatch(ctx context.Context, wake ProtectedWorldWake, issue error) error {
+	if issue == nil {
+		return nil
+	}
+	confirmed, err := a.ConfirmedWorldWake(ctx, wake)
+	if !confirmed || err != nil {
+		return errors.Join(issue, err)
+	}
+	return nil
 }
 
 func validProtectedSequence(sequence string) bool {
