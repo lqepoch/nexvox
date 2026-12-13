@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -181,6 +182,42 @@ func (a *AWSEmulator) UserPoolJWKS(ctx context.Context, pool string) ([]byte, er
 		return nil, errors.New("invalid AWS Emulator key size")
 	}
 	return keys, nil
+}
+
+// CognitoHostedRequest sends a form or discovery request only to the owned emulator.
+// CognitoHostedRequest 仅向自有模拟器发送表单或发现请求。
+func (a *AWSEmulator) CognitoHostedRequest(ctx context.Context, method string, endpoint *url.URL, form url.Values) (*http.Response, error) {
+	if endpoint == nil || endpoint.Scheme != "https" || endpoint.Host != a.host || endpoint.User != nil || endpoint.Fragment != "" ||
+		endpoint.Opaque != "" || endpoint.RawPath != "" || !(method == http.MethodGet && form == nil || method == http.MethodPost && form != nil) {
+		return nil, errors.New("refused a Cognito hosted request outside the owned test boundary")
+	}
+	path := endpoint.Path
+	switch method {
+	case http.MethodGet:
+		if !strings.HasSuffix(path, "/.well-known/openid-configuration") && !strings.HasSuffix(path, "/oauth2/authorize") {
+			return nil, errors.New("invalid Cognito discovery or authorization path")
+		}
+	case http.MethodPost:
+		if !strings.HasSuffix(path, "/login") && !strings.HasSuffix(path, "/oauth2/token") {
+			return nil, errors.New("invalid Cognito login or token path")
+		}
+	}
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
+	if err != nil {
+		return nil, errors.New("invalid owned Cognito hosted request")
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	response, err := newEmulatorHTTP(a.transport).Do(req)
+	if err != nil {
+		return nil, errors.New("owned Cognito hosted request failed")
+	}
+	return response, nil
 }
 
 // Close releases idle connections to the local emulator.

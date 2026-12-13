@@ -3,7 +3,15 @@ package dynamo
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +21,12 @@ import (
 
 	"github.com/lqepoch/nexvox/internal/identity/cognito"
 	"github.com/lqepoch/nexvox/tests/integration/dynamo/localfixture"
+)
+
+const (
+	testCognitoResource = "nexvox-api"
+	testCognitoScope    = testCognitoResource + "/chat"
+	testCognitoCallback = "http://localhost:54321/callback"
 )
 
 type emulatorAccessToken struct {
@@ -48,18 +62,37 @@ func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
 			t.Error("AWS Emulator did not remove the fixture Cognito user pool")
 		}
 	})
+	if _, err := client.CreateResourceServer(ctx, &cognitoidp.CreateResourceServerInput{
+		UserPoolId: poolID, Identifier: aws.String(testCognitoResource), Name: aws.String("NexVox chat test"),
+		Scopes: []types.ResourceServerScopeType{{ScopeName: aws.String("chat"), ScopeDescription: aws.String("Chat for owned tests")}},
+	}); err != nil {
+		t.Fatal("AWS Emulator did not create the test Cognito resource scope")
+	}
 	app, err := client.CreateUserPoolClient(ctx, &cognitoidp.CreateUserPoolClientInput{
-		UserPoolId: poolID, ClientName: aws.String("nexvox-owned-test-client"), GenerateSecret: false,
-		ExplicitAuthFlows: []types.ExplicitAuthFlowsType{types.ExplicitAuthFlowsTypeAllowAdminUserPasswordAuth},
+		UserPoolId: poolID, ClientName: aws.String("nexvox-owned-public-client"), GenerateSecret: false,
+		AllowedOAuthFlowsUserPoolClient: true, AllowedOAuthFlows: []types.OAuthFlowType{types.OAuthFlowTypeCode},
+		AllowedOAuthScopes: []string{"openid", testCognitoScope}, CallbackURLs: []string{testCognitoCallback},
+		SupportedIdentityProviders: []string{"COGNITO"},
 	})
 	if err != nil || app == nil || app.UserPoolClient == nil || aws.ToString(app.UserPoolClient.ClientId) == "" {
 		t.Fatal("AWS Emulator did not create a fixture Cognito app client")
 	}
-	clientID := app.UserPoolClient.ClientId
+	clientID := aws.ToString(app.UserPoolClient.ClientId)
+	domain := aws.String("nx-chat-" + strings.ToLower(rand.Text()))
+	if _, err := client.CreateUserPoolDomain(ctx, &cognitoidp.CreateUserPoolDomainInput{UserPoolId: poolID, Domain: domain}); err != nil {
+		t.Fatal("AWS Emulator did not create the owned Cognito hosted domain")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := client.DeleteUserPoolDomain(ctx, &cognitoidp.DeleteUserPoolDomainInput{UserPoolId: poolID, Domain: domain}); err != nil {
+			t.Error("AWS Emulator did not remove the fixture Cognito domain")
+		}
+	})
 	const user = "nexvox-emulated-user"
 	pass := "Aa1!" + rand.Text()
-	// Admin authentication is only a test fixture. The deployed game login is not configured here.
-	// 管理员认证仅用于测试夹具；这里不配置部署后的游戏登录流程。
+	// Provision only the disposable fixture user; login itself must use the public PKCE flow.
+	// 只创建临时测试用户；登录本身必须走公开客户端的 PKCE 流程。
 	if _, err := client.AdminCreateUser(ctx, &cognitoidp.AdminCreateUserInput{
 		UserPoolId: poolID, Username: aws.String(user), TemporaryPassword: aws.String(pass),
 		MessageAction: types.MessageActionTypeSuppress,
@@ -71,12 +104,11 @@ func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
 	}); err != nil {
 		t.Fatal("AWS Emulator did not initialize the synthetic Cognito user")
 	}
-	auth, err := client.AdminInitiateAuth(ctx, &cognitoidp.AdminInitiateAuthInput{
-		UserPoolId: poolID, ClientId: clientID, AuthFlow: types.AuthFlowTypeAdminUserPasswordAuth,
-		AuthParameters: map[string]string{"USERNAME": user, "PASSWORD": pass},
-	})
-	if err != nil || auth == nil || auth.AuthenticationResult == nil || aws.ToString(auth.AuthenticationResult.AccessToken) == "" {
-		t.Fatal("AWS Emulator did not issue a Cognito access token")
+	issuer := "https://cognito-idp." + sdk.Region + ".amazonaws.com/" + aws.ToString(poolID)
+	discovery := aws.ToString(sdk.BaseEndpoint) + "/" + aws.ToString(poolID) + "/.well-known/openid-configuration"
+	grants, err := exchangeFixturePKCE(ctx, emulator, discovery, issuer, clientID, user, pass)
+	if err != nil {
+		t.Fatal(err)
 	}
 	keys, err := emulator.UserPoolJWKS(ctx, aws.ToString(poolID))
 	if err != nil {
@@ -84,23 +116,123 @@ func ownedEmulatorAccessToken(t *testing.T) *emulatorAccessToken {
 	}
 	const keyAge = 2 * time.Minute
 	verifier, err := cognito.New(cognito.Config{
-		Issuer:   "https://cognito-idp." + sdk.Region + ".amazonaws.com/" + aws.ToString(poolID),
-		ClientID: aws.ToString(clientID), MaxKeyAge: keyAge,
+		Issuer: issuer, ClientID: clientID, RequiredScopes: []string{testCognitoScope}, MaxKeyAge: keyAge,
 	})
 	now := time.Now()
 	if err != nil || verifier.ReplaceJWKS(keys, now) != nil {
 		t.Fatal("Emulated JWKS did not satisfy the Cognito verifier")
 	}
-	token := aws.ToString(auth.AuthenticationResult.AccessToken)
+	token := grants.Access
 	external, err := verifier.Verify(ctx, token, now)
 	if err != nil {
 		t.Fatal("Emulated access token did not satisfy the Cognito verifier")
 	}
-	if wrong := aws.ToString(auth.AuthenticationResult.IdToken); wrong == "" {
-		t.Fatal("AWS Emulator did not issue the comparison ID token")
-	} else if _, err := verifier.Verify(ctx, wrong, now); err == nil {
+	if _, err := verifier.Verify(ctx, grants.ID, now); !errors.Is(err, cognito.ErrInvalidToken) {
 		t.Fatal("Cognito verifier accepted an ID token for application admission")
 	}
-	t.Log("Verified the unchanged AWS Emulator Cognito access token with the owned pool JWKS")
+	t.Log("Verified the unchanged AWS Emulator Cognito PKCE access token and required chat scope")
 	return &emulatorAccessToken{verifier: verifier, token: token, identity: external}
+}
+
+type fixturePKCETokens struct {
+	Access string `json:"access_token"`
+	ID     string `json:"id_token"`
+}
+
+func exchangeFixturePKCE(ctx context.Context, emulator *localfixture.AWSEmulator, discovery, issuer, clientID, user, password string) (fixturePKCETokens, error) {
+	var zero fixturePKCETokens
+	discoveryURL, err := url.Parse(discovery)
+	if err != nil {
+		return zero, errors.New("invalid Cognito discovery URI")
+	}
+	resp, err := emulator.CognitoHostedRequest(ctx, http.MethodGet, discoveryURL, nil)
+	if err != nil {
+		return zero, err
+	}
+	var doc struct {
+		Issuer        string `json:"issuer"`
+		Authorization string `json:"authorization_endpoint"`
+		Token         string `json:"token_endpoint"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&doc)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || doc.Issuer != issuer {
+		return zero, errors.New("owned Cognito discovery did not confirm the configured issuer")
+	}
+	authorize, err := url.Parse(doc.Authorization)
+	if err != nil || !ownedOAuthURL(discoveryURL, authorize) || authorize.RawQuery != "" {
+		return zero, errors.New("Cognito authorization endpoint is outside the owned emulator")
+	}
+	tokenEndpoint, err := url.Parse(doc.Token)
+	if err != nil || !ownedOAuthURL(discoveryURL, tokenEndpoint) || tokenEndpoint.RawQuery != "" {
+		return zero, errors.New("Cognito token endpoint is outside the owned emulator")
+	}
+	verifier, state := rand.Text()+rand.Text(), rand.Text()
+	challenge := sha256.Sum256([]byte(verifier))
+	authorize.RawQuery = url.Values{
+		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {testCognitoCallback},
+		"scope": {"openid " + testCognitoScope}, "state": {state}, "code_challenge_method": {"S256"},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(challenge[:])},
+	}.Encode()
+	resp, err = emulator.CognitoHostedRequest(ctx, http.MethodGet, authorize, nil)
+	if err != nil {
+		return zero, err
+	}
+	login, err := resp.Location()
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusFound || !ownedOAuthURL(discoveryURL, login) ||
+		!strings.HasSuffix(login.Path, "/login") {
+		return zero, errors.New("Cognito did not redirect authorization to the owned login form")
+	}
+	resp, err = emulator.CognitoHostedRequest(ctx, http.MethodPost, login, url.Values{
+		"username": {user}, "password": {password}, "signInSubmitButton": {"Sign in"},
+	})
+	if err != nil {
+		return zero, err
+	}
+	redirect, err := resp.Location()
+	_ = resp.Body.Close()
+	expected, _ := url.Parse(testCognitoCallback)
+	// The test reads but never follows the client callback.
+	// 测试只读取客户端回调，不发起回调请求。
+	if err != nil || resp.StatusCode != http.StatusFound || redirect.Scheme != expected.Scheme || redirect.Host != expected.Host ||
+		redirect.Path != expected.Path || redirect.Fragment != "" || redirect.User != nil {
+		return zero, errors.New("Cognito did not return to the registered callback")
+	}
+	query := redirect.Query()
+	if len(query["state"]) != 1 || query.Get("state") != state || len(query["code"]) != 1 || query.Get("code") == "" {
+		return zero, errors.New("Cognito did not return a single state-bound authorization code")
+	}
+	form := url.Values{
+		"grant_type": {"authorization_code"}, "client_id": {clientID}, "redirect_uri": {testCognitoCallback},
+		"code": {query.Get("code")}, "code_verifier": {verifier},
+	}
+	resp, err = emulator.CognitoHostedRequest(ctx, http.MethodPost, tokenEndpoint, form)
+	if err != nil {
+		return zero, err
+	}
+	var grants fixturePKCETokens
+	err = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&grants)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || grants.Access == "" || grants.ID == "" {
+		return zero, errors.New("Cognito did not return both tokens for a valid PKCE exchange")
+	}
+	resp, err = emulator.CognitoHostedRequest(ctx, http.MethodPost, tokenEndpoint, form)
+	if err != nil {
+		return zero, err
+	}
+	var replay struct {
+		Error string `json:"error"`
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&replay)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusBadRequest || replay.Error != "invalid_grant" {
+		return zero, errors.New("Cognito did not reject a second exchange for the same code")
+	}
+	return grants, nil
+}
+
+func ownedOAuthURL(discovery, candidate *url.URL) bool {
+	return candidate != nil && candidate.Scheme == "https" && candidate.Host == discovery.Host &&
+		candidate.User == nil && candidate.Fragment == "" && candidate.Opaque == ""
 }
