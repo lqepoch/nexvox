@@ -57,14 +57,16 @@ func TestTypedRoutePlanGoldenAndExactAuthority(t *testing.T) {
 		}
 	}
 	cfg := Config{
-		AuthorizeTradeSubscribe:     hook(channel.KindTrade),
-		AuthorizeAllianceSubscribe:  hook(channel.KindAlliance),
-		AuthorizeGuildSubscribe:     hook(channel.KindGuild),
-		AuthorizePartySubscribe:     hook(channel.KindParty),
-		AuthorizeRaidSubscribe:      hook(channel.KindRaid),
-		AuthorizeMapSubscribe:       hook(channel.KindMap),
-		AuthorizeProximitySubscribe: hook(channel.KindProximity),
-		AuthorizeSystemSubscribe:    hook(channel.KindSystem),
+		TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{
+			channel.KindTrade:     hook(channel.KindTrade),
+			channel.KindAlliance:  hook(channel.KindAlliance),
+			channel.KindGuild:     hook(channel.KindGuild),
+			channel.KindParty:     hook(channel.KindParty),
+			channel.KindRaid:      hook(channel.KindRaid),
+			channel.KindMap:       hook(channel.KindMap),
+			channel.KindProximity: hook(channel.KindProximity),
+			channel.KindSystem:    hook(channel.KindSystem),
+		},
 		AuthorizeSubscribe: func(gotContext context.Context, subject Subject, key channel.WorldChannelKey) error {
 			t.Helper()
 			if gotContext != ctx || subject != sub || key != legacy {
@@ -151,14 +153,30 @@ func TestProtectedWorldRejectsEachTypedSubscribeSlot(t *testing.T) {
 		name string
 		set  func(*Config)
 	}{
-		{"trade", func(cfg *Config) { cfg.AuthorizeTradeSubscribe = hook }},
-		{"alliance", func(cfg *Config) { cfg.AuthorizeAllianceSubscribe = hook }},
-		{"guild", func(cfg *Config) { cfg.AuthorizeGuildSubscribe = hook }},
-		{"party", func(cfg *Config) { cfg.AuthorizePartySubscribe = hook }},
-		{"raid", func(cfg *Config) { cfg.AuthorizeRaidSubscribe = hook }},
-		{"map", func(cfg *Config) { cfg.AuthorizeMapSubscribe = hook }},
-		{"proximity", func(cfg *Config) { cfg.AuthorizeProximitySubscribe = hook }},
-		{"system", func(cfg *Config) { cfg.AuthorizeSystemSubscribe = hook }},
+		{"trade", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindTrade: hook}
+		}},
+		{"alliance", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindAlliance: hook}
+		}},
+		{"guild", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindGuild: hook}
+		}},
+		{"party", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindParty: hook}
+		}},
+		{"raid", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindRaid: hook}
+		}},
+		{"map", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindMap: hook}
+		}},
+		{"proximity", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindProximity: hook}
+		}},
+		{"system", func(cfg *Config) {
+			cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindSystem: hook}
+		}},
 	}
 	if len(cases) != len(typedRoutePlans) {
 		t.Fatal("test must exercise every live typed namespace")
@@ -193,4 +211,23 @@ func TestProtectedWorldRejectsEachTypedSubscribeSlot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTypedSubscriptionsAreClosedAndOwned(t *testing.T) {
+	allow := func(context.Context, Subject, channel.RoutingKey) error { return nil }
+	for _, registration := range []map[channel.ChannelKind]AuthorizeTypedSubscribe{
+		{channel.KindWorld: allow}, {channel.ChannelKind(255): allow}, {channel.KindGuild: nil},
+	} {
+		if a, err := New(Config{Authenticate: trustedFixture, TypedSubscriptions: registration}); err == nil || a != nil {
+			t.Fatal("invalid typed registration was activated")
+		}
+	}
+	registry := map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindGuild: allow}
+	_, endpoint := startFixture(t, Config{Authenticate: trustedFixture, TypedSubscriptions: registry})
+	delete(registry, channel.KindGuild)
+	registry[channel.KindAlliance] = allow
+	peer := openFixture(t, endpoint)
+	checkReply(t, peer, 1, "connect", map[string]any{"token": "team-a"}, true)
+	checkReply(t, peer, 2, "subscribe", map[string]any{"channel": "v1:gu:team-a:primary:same-name"}, true)
+	checkReply(t, peer, 3, "subscribe", map[string]any{"channel": "v1:al:team-a:primary:same-name"}, false)
 }

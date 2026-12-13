@@ -77,7 +77,7 @@ func (f fixture) configureGuild(cfg *localchat.Config, expires time.Time) (http.
 		return nil, err
 	}
 	scope := x.definition.Key().Scope()
-	cfg.AuthorizeGuildSubscribe = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
+	cfg.TypedSubscriptions[channel.KindGuild] = func(ctx context.Context, subject centrifuge.Subject, key channel.RoutingKey) error {
 		if subject.TenantID != scope.Tenant().String() {
 			return authorization.ErrDenied
 		}

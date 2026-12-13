@@ -33,9 +33,9 @@ func TestMapAndProximityFreshSubscriptionPoliciesAreDisjoint(t *testing.T) {
 			}
 			cfg := Config{Authenticate: trustedFixture}
 			if tc.kind == channel.KindMap {
-				cfg.AuthorizeMapSubscribe = check
+				cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindMap: check}
 			} else {
-				cfg.AuthorizeProximitySubscribe = check
+				cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindProximity: check}
 			}
 			_, endpoint := startFixture(t, cfg)
 			peer := openFixture(t, endpoint)

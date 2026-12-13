@@ -33,9 +33,9 @@ func TestPartyAndRaidFreshSubscriptionPoliciesAreDisjoint(t *testing.T) {
 			}
 			cfg := Config{Authenticate: trustedFixture}
 			if tc.kind == channel.KindParty {
-				cfg.AuthorizePartySubscribe = check
+				cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindParty: check}
 			} else {
-				cfg.AuthorizeRaidSubscribe = check
+				cfg.TypedSubscriptions = map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindRaid: check}
 			}
 			_, endpoint := startFixture(t, cfg)
 			peer := openFixture(t, endpoint)

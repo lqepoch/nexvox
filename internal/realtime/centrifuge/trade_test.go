@@ -57,13 +57,13 @@ func TestTradeOptInTransportUsesExactAuthorityAndNeverAliasesWorld(t *testing.T)
 			worldChecks.Add(1)
 			return nil
 		},
-		AuthorizeTradeSubscribe: func(ctx context.Context, subject Subject, requested channel.RoutingKey) error {
+		TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindTrade: func(ctx context.Context, subject Subject, requested channel.RoutingKey) error {
 			tradeChecks.Add(1)
 			if _, ok := ctx.Deadline(); !ok || requested != key || subject.TenantID != "team-a" || subject.UserID != "same-user" {
 				return errors.New("no Trade grant")
 			}
 			return nil
-		},
+		}},
 	})
 	trade := openFixture(t, endpoint)
 	legacy := openFixture(t, endpoint)

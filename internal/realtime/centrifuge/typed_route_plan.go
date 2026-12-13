@@ -9,7 +9,6 @@ import (
 type typedRoutePlan struct {
 	kind            channel.ChannelKind
 	wire            string
-	subscribe       func(*Config) AuthorizeTypedSubscribe
 	needsTradeOffer bool
 }
 
@@ -18,25 +17,36 @@ type typedRoutePlan struct {
 // 旧版和受保护世界保留独立的准入和发送路径；此表不授予任何权限，也不启用发布、
 // 历史、恢复或在线状态。
 var typedRoutePlans = [...]typedRoutePlan{
-	{channel.KindTrade, "tr", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeTradeSubscribe }, true},
-	{channel.KindAlliance, "al", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeAllianceSubscribe }, false},
-	{channel.KindGuild, "gu", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeGuildSubscribe }, false},
-	{channel.KindParty, "pa", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizePartySubscribe }, false},
-	{channel.KindRaid, "ra", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeRaidSubscribe }, false},
-	{channel.KindMap, "mp", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeMapSubscribe }, false},
-	{channel.KindProximity, "px", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeProximitySubscribe }, false},
-	{channel.KindSystem, "sy", func(c *Config) AuthorizeTypedSubscribe { return c.AuthorizeSystemSubscribe }, false},
+	{channel.KindTrade, "tr", true},
+	{channel.KindAlliance, "al", false},
+	{channel.KindGuild, "gu", false},
+	{channel.KindParty, "pa", false},
+	{channel.KindRaid, "ra", false},
+	{channel.KindMap, "mp", false},
+	{channel.KindProximity, "px", false},
+	{channel.KindSystem, "sy", false},
 }
 
-// hasTypedSubscribe checks configured slots, never invokes an authorizer.
-// hasTypedSubscribe 只检查已配置的入口，不调用授权方。
-func hasTypedSubscribe(cfg *Config) bool {
-	for _, plan := range typedRoutePlans {
-		if plan.subscribe != nil && plan.subscribe(cfg) != nil {
-			return true
+func validTypedSubscriptions(registry map[channel.ChannelKind]AuthorizeTypedSubscribe) bool {
+	if len(registry) > len(typedRoutePlans) {
+		return false
+	}
+	for kind, authorize := range registry {
+		if authorize == nil {
+			return false
+		}
+		found := false
+		for _, plan := range typedRoutePlans {
+			if plan.kind == kind {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // TradeTopic encodes only an exact world-scoped Trade route in a disjoint namespace.
@@ -82,7 +92,7 @@ func decodeTypedRoute(topic string) (channel.RoutingKey, typedRoutePlan, error) 
 			break
 		}
 	}
-	if selected.subscribe == nil {
+	if selected.kind == 0 {
 		return invalid, noPlan, channel.ErrInvalidID
 	}
 

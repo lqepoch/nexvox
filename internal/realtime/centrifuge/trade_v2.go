@@ -14,7 +14,7 @@ func validateTradeV2(cfg Config) error {
 	if configuredRoute == (channel.RoutingKey{}) {
 		return nil
 	}
-	if !configuredRoute.Valid() || configuredRoute.Kind() != channel.KindTrade || cfg.AuthorizeTradeSubscribe == nil ||
+	if !configuredRoute.Valid() || configuredRoute.Kind() != channel.KindTrade || cfg.TypedSubscriptions[channel.KindTrade] == nil ||
 		cfg.AttachBroker != nil || cfg.TradeHistory != nil || cfg.ProtectedWorld != nil {
 		return errors.New("centrifuge: trade version two requires one local route without history")
 	}

@@ -435,14 +435,14 @@ func TestProtectedWorldHasNoLegacyOrUnsealedFallback(t *testing.T) {
 		{ProtectedWorld: guard, Authenticate: trustedFixture},
 		{ProtectedWorld: guard, AttachBroker: func(*upstream.Node) (func(), error) { return func() {}, nil }},
 		{ProtectedWorld: guard, AuthorizeSubscribe: func(context.Context, Subject, channel.WorldChannelKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizeTradeSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizeAllianceSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizeGuildSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizePartySubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizeRaidSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizeMapSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizeProximitySubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
-		{ProtectedWorld: guard, AuthorizeSystemSubscribe: func(context.Context, Subject, channel.RoutingKey) error { return nil }},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindTrade: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindAlliance: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindGuild: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindParty: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindRaid: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindMap: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindProximity: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
+		{ProtectedWorld: guard, TypedSubscriptions: map[channel.ChannelKind]AuthorizeTypedSubscribe{channel.KindSystem: func(context.Context, Subject, channel.RoutingKey) error { return nil }}},
 	} {
 		if a, err := New(cfg); err == nil || a != nil {
 			t.Fatal("ambiguous or incomplete protected world configuration")

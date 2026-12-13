@@ -332,7 +332,8 @@ func localCredentialDigest(raw string) ([sha256.Size]byte, bool) {
 
 func chatConfig(cfg fixture, expiresAt time.Time) localchat.Config {
 	return localchat.Config{
-		OperationBudget: cfg.operationBudget,
+		TypedSubscriptions: make(map[channel.ChannelKind]centrifuge.AuthorizeTypedSubscribe),
+		OperationBudget:    cfg.operationBudget,
 		Verify: func(ctx context.Context, token string) (localchat.Identity, error) {
 			presented := sha256.Sum256([]byte(token))
 			if ctx.Err() != nil || subtle.ConstantTimeCompare(presented[:], cfg.digest[:]) != 1 ||
