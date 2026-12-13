@@ -57,7 +57,7 @@ func (a *ProtectedWorldAppender) OpenProtectedWorldShard(ctx context.Context, cl
 	route channel.WorldChannelKey, owner, after string,
 	dispatch func(context.Context, channel.WorldChannelKey, message.ID, string) error,
 ) (*ProtectedWorldShard, error) {
-	if a == nil || !a.requireRouteGrant || ctx == nil || client == nil || !route.Valid() || !validID(owner) ||
+	if a == nil || !a.requireRouteGrant || a.requireAudienceGrant || ctx == nil || client == nil || !route.Valid() || !validID(owner) ||
 		(after != "" && !validProtectedSequence(after)) || shardID == "" || len(shardID) > 256 || dispatch == nil {
 		return nil, ErrInvalid
 	}

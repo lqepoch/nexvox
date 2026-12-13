@@ -656,10 +656,21 @@ func (a *Adapter) publishJSON(ctx context.Context, topic string, topicErr error,
 // PublishProtectedAudience is the transport boundary for the trusted known-key owner only.
 // PublishProtectedAudience 仅用作可信已知键所有者的传输边界。
 func (a *Adapter) PublishProtectedAudience(ctx context.Context, route channel.WorldChannelKey, item message.Envelope) error {
+	if a == nil || a.audience == nil {
+		return errors.New("centrifuge: no protected audience publisher")
+	}
+	return a.PublishProtectedAudienceAtRevision(ctx, route, a.audience.Revision(route), item)
+}
+
+// PublishProtectedAudienceAtRevision never redirects an already bound item to a newer audience.
+// PublishProtectedAudienceAtRevision 不会将已绑定的消息重定向给新版本的接收方。
+func (a *Adapter) PublishProtectedAudienceAtRevision(ctx context.Context, route channel.WorldChannelKey, revision uint64, item message.Envelope) error {
 	if a == nil || ctx == nil || !a.protectedBroker || a.audience == nil || !route.Valid() || item.ID().String() == "" {
 		return errors.New("centrifuge: no protected audience publisher")
 	}
-	revision := a.audience.Revision(route)
+	if revision == 0 || revision != a.audience.Revision(route) {
+		return errors.New("centrifuge: protected audience unavailable")
+	}
 	topic, err := worldruntime.AudienceTopic(route, revision)
 	if err != nil || a.draining.Load() || ctx.Err() != nil {
 		return errors.New("centrifuge: protected audience unavailable")

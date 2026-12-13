@@ -31,10 +31,11 @@ func protectedWorldAddresses(tenant channel.TenantID, id message.ID) (messagePK,
 // ProtectedWorldAppender 通过同一提供方客户端，在会话栅栏下写入世界频道记录。
 // 调用者必须执行实际频道发送策略；此适配器不是公开运行时。
 type ProtectedWorldAppender struct {
-	messages          *Repository
-	client            SessionAuthorityClient
-	authority         string
-	requireRouteGrant bool
+	messages             *Repository
+	client               SessionAuthorityClient
+	authority            string
+	requireRouteGrant    bool
+	requireAudienceGrant bool
 }
 
 // NewProtectedWorldAppender reuses one client for both caller-approved tables.
@@ -63,6 +64,17 @@ func NewRouteFencedProtectedWorldAppender(messages *Repository, authorityTable s
 	return w, nil
 }
 
+// NewAudienceFencedProtectedWorldAppender also binds acceptance to the exact viewer audience.
+// NewAudienceFencedProtectedWorldAppender 还使消息接收事务绑定确切的接收方受众。
+func NewAudienceFencedProtectedWorldAppender(messages *Repository, authorityTable string) (*ProtectedWorldAppender, error) {
+	w, err := NewRouteFencedProtectedWorldAppender(messages, authorityTable)
+	if err != nil {
+		return nil, err
+	}
+	w.requireAudienceGrant = true
+	return w, nil
+}
+
 // Append requires a sealed World session, not caller-selected identity or account.
 // Append 要求密封的世界会话，不接收调用方选定的身份或账户。
 func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.WorldSendSession, route channel.WorldChannelKey, key string, envelope message.Envelope) (Receipt, error) {
@@ -81,7 +93,31 @@ func (a *ProtectedWorldAppender) Append(ctx context.Context, proof identity.Worl
 	write := &protectedWorldWrite{
 		authority: a.authority, client: a.client, digest: digest, issued: issued, deadline: deadline,
 	}
-	if a.requireRouteGrant {
+	if a.requireAudienceGrant {
+		bounded, stop := context.WithTimeout(ctx, requestBudget)
+		defer stop()
+		ctx = bounded
+		routeKey := protectedWorldSubscriptionKey(route)
+		observed, err := a.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: []types.TransactGetItem{
+			{Get: &types.Get{TableName: &a.authority, Key: protectedWorldSendGrantKey(route)}},
+			{Get: &types.Get{TableName: &a.authority, Key: routeKey}},
+		}}, singleAttempt)
+		if err != nil || observed == nil || len(observed.Responses) != 2 || ctx.Err() != nil || !time.Now().Before(deadline) {
+			return Receipt{}, ErrUnknown
+		}
+		write.grant, err = readProtectedWorldSendGrant(observed.Responses[0].Item, route)
+		if err != nil {
+			return Receipt{}, err
+		}
+		audience, err := readProtectedWorldAudience(observed.Responses[1].Item, route, routeKey)
+		if err != nil {
+			return Receipt{}, err
+		}
+		if !audience.Enabled {
+			return Receipt{}, identity.ErrUnauthenticated
+		}
+		write.audience = protectedWorldAudienceFence{route: route, revision: audience.Revision}
+	} else if a.requireRouteGrant {
 		bounded, stop := context.WithTimeout(ctx, requestBudget)
 		defer stop()
 		ctx = bounded
@@ -106,12 +142,16 @@ type protectedWorldWrite struct {
 	issued    identity.IssuedSession
 	deadline  time.Time
 	grant     protectedWorldSendGrant
+	audience  protectedWorldAudienceFence
 }
 
 func (p *protectedWorldWrite) conditions() []types.TransactWriteItem {
 	conditions := protectedSessionConditions(p.authority, p.digest, p.issued, p.deadline)
 	if p.grant.revision != 0 {
 		conditions = append(conditions, p.grant.condition(p.authority))
+	}
+	if p.audience.revision != 0 {
+		conditions = append(conditions, p.audience.condition(p.authority))
 	}
 	return conditions
 }
@@ -160,6 +200,9 @@ func (p *protectedWorldWrite) token(prior string) string {
 	if p.grant.revision != 0 {
 		prior = hash(prior, protectedWorldSendGrantSchema, "grant-intent-revision-v1", strconv.FormatUint(p.grant.revision, 10))
 	}
+	if p.audience.revision != 0 {
+		prior = hash(prior, "protected-world-audience-intent-v1", strconv.FormatUint(p.audience.revision, 10))
+	}
 	return hash("protected-world-sender-snapshot-v1", prior, p.authority, hex.EncodeToString(p.digest[:]), a.Character.String(),
 		strconv.FormatUint(uint64(a.Generation), 10), strconv.FormatUint(a.Revision, 10), p.issued.Issuer.String(),
 		p.issued.Audience.String(), strconv.FormatInt(p.issued.ExpiresAt.UnixNano(), 10),
@@ -169,6 +212,9 @@ func (p *protectedWorldWrite) token(prior string) string {
 func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route channel.WorldChannelKey, pk, intent, body string, writeErr error) (Receipt, error) {
 	grantChecks := 2
 	if p.grant.revision != 0 {
+		grantChecks++
+	}
+	if p.audience.revision != 0 {
 		grantChecks++
 	}
 	var canceled *types.TransactionCanceledException
@@ -190,6 +236,9 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 	}
 	if p.grant.revision != 0 {
 		reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &p.authority, Key: protectedWorldSendGrantKey(route)}})
+	}
+	if p.audience.revision != 0 {
+		reads = append(reads, types.TransactGetItem{Get: &types.Get{TableName: &p.authority, Key: protectedWorldSubscriptionKey(route)}})
 	}
 	out, err := p.client.TransactGetItems(ctx, &dynamodb.TransactGetItemsInput{TransactItems: reads}, singleAttempt)
 	if err != nil || ctx.Err() != nil || out == nil || len(out.Responses) != len(reads) || !time.Now().Before(p.deadline) {
@@ -217,6 +266,17 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 			return Receipt{}, identity.ErrUnauthenticated
 		}
 	}
+	if p.audience.revision != 0 {
+		current, err := readProtectedWorldAudience(out.Responses[4].Item, route, protectedWorldSubscriptionKey(route))
+		switch {
+		case errors.Is(err, identity.ErrUnauthenticated):
+			return Receipt{}, identity.ErrUnauthenticated
+		case err != nil:
+			return Receipt{}, ErrUnknown
+		case !current.Enabled || current.Revision != p.audience.revision:
+			return Receipt{}, identity.ErrUnauthenticated
+		}
+	}
 	prior := out.Responses[2].Item
 	if len(prior) == 0 {
 		return Receipt{}, classify(writeErr)
@@ -224,6 +284,14 @@ func (p *protectedWorldWrite) reconcile(ctx context.Context, table string, route
 	storedGrant := prior["send_grant_revision"]
 	if (p.grant.revision == 0 && storedGrant != nil) || (p.grant.revision != 0 && protectedReadUint(storedGrant) != p.grant.revision) {
 		return Receipt{}, identity.ErrUnauthenticated
+	}
+	storedAudience := prior["audience_revision"]
+	if (p.audience.revision == 0 && storedAudience != nil) ||
+		(p.audience.revision != 0 && protectedReadUint(storedAudience) != p.audience.revision) {
+		return Receipt{}, identity.ErrUnauthenticated
+	}
+	if p.audience.revision != 0 {
+		return replayWithSchema(prior, route, pk, intent, body, protectedAudienceReceiptSchema)
 	}
 	return replay(prior, route, pk, intent, body)
 }

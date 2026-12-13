@@ -37,7 +37,7 @@ func (a *ProtectedWorldAppender) openLeasedWorldShard(ctx context.Context, clien
 }
 
 func (a *ProtectedWorldAppender) prepareLeasedWorldShard(ctx context.Context, client protectedWorldStreamClient, leases *protectedShardLeases, shard, owner string, state *leasedWorldShard) (*ProtectedWorldShard, error) {
-	if a == nil || !a.requireRouteGrant || a.messages == nil || ctx == nil || client == nil || leases == nil ||
+	if a == nil || !a.requireRouteGrant || a.requireAudienceGrant || a.messages == nil || ctx == nil || client == nil || leases == nil ||
 		leases.sourceTable != a.messages.table || !validID(shard) || !validID(owner) {
 		return nil, ErrInvalid
 	}

@@ -16,10 +16,11 @@ import (
 // ProtectedWorldIntent holds immutable accepted data and its route grant revision, not a claim.
 // ProtectedWorldIntent 持有不可变的已接收数据及路由授权版本，不持有认领资格。
 type ProtectedWorldIntent struct {
-	Route    channel.WorldChannelKey
-	Envelope message.Envelope
-	Sender   identity.ProtectedActor
-	Revision uint64
+	Route            channel.WorldChannelKey
+	Envelope         message.Envelope
+	Sender           identity.ProtectedActor
+	Revision         uint64
+	AudienceRevision uint64
 }
 
 // Pending reads only one exact, still-pending protected intent under the current send grant.
@@ -76,11 +77,25 @@ func (a *ProtectedWorldAppender) readIntent(ctx context.Context, route channel.W
 			getString(row, "channel") == route.Channel().String() && getString(row, "message_id") == id.String() &&
 			getString(row, "accepted_at") == stamp && protectedReadUint(row["send_grant_revision"]) == grant.revision
 	}
+	messageSchema, outboxSchema := protectedWorldMessageSchema, protectedWorldOutboxSchema
+	if a.requireAudienceGrant {
+		messageSchema, outboxSchema = protectedAudienceMessageSchema, protectedAudienceOutboxSchema
+	}
 	actor, valid := decodeProtectedActor(msg)
 	body, bodyType := msg["body"].(*types.AttributeValueMemberS)
-	if !valid || !matches(msg, msgPK, messageSK, protectedWorldMessageSchema) ||
-		!matches(pending, outboxPK, outboxSK, protectedWorldOutboxSchema) || getString(pending, "state") != phase ||
+	if !valid || !matches(msg, msgPK, messageSK, messageSchema) ||
+		!matches(pending, outboxPK, outboxSK, outboxSchema) || getString(pending, "state") != phase ||
 		!bodyType || body == nil || len(body.Value) > maxBodyBytes || !utf8.ValidString(body.Value) {
+		return empty, noReservation, ErrNotClaimable
+	}
+	audience := protectedReadUint(msg["audience_revision"])
+	if a.requireAudienceGrant {
+		if audience == 0 || audience != protectedReadUint(pending["audience_revision"]) {
+			return empty, noReservation, ErrNotClaimable
+		}
+	} else if msg["audience_revision"] != nil || pending["audience_revision"] != nil {
+		// Rolling back to an unpinned publisher must not redirect a fenced intent.
+		// 回退至未绑定的发布方时，不得重新路由已设栅栏的意图。
 		return empty, noReservation, ErrNotClaimable
 	}
 	envelope, err := message.NewEnvelope(id, body.Value, accepted)
@@ -94,5 +109,5 @@ func (a *ProtectedWorldAppender) readIntent(ctx context.Context, route channel.W
 			return empty, noReservation, ErrNotClaimable
 		}
 	}
-	return ProtectedWorldIntent{Route: route, Envelope: envelope, Sender: actor, Revision: grant.revision}, prior, nil
+	return ProtectedWorldIntent{Route: route, Envelope: envelope, Sender: actor, Revision: grant.revision, AudienceRevision: audience}, prior, nil
 }

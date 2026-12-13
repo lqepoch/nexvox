@@ -173,3 +173,14 @@ coverage of the in-scope inventory are demonstrated. This prerequisite
 does not change deployed IAM. The signed AWS Emulator is the allowed
 integration environment for this protected path; it proves neither AWS
 authorization nor managed retention, load, or multi-shard behavior.
+
+The optional audience-fenced acceptance path captures the authoritative
+viewer revision in the same transaction as acceptance. Its message,
+outbox, and receipt schemas are distinct: older unpinned workers must not
+hydrate an audience-bound item or return its receipt. A typed publisher
+may select only the exact immutable topic of the pinned revision; it must
+not substitute the current revision after an intervening authority change.
+The old ordinary/leased owned-stream entry is explicitly incompatible
+with this writer until its typed publication boundary is wired and tested.
+Protected local acceptance, an attempt callback, and actual WebSocket
+receipt remain separate evidence.

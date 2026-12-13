@@ -26,7 +26,7 @@ var errOwnedTopologyLimit = errors.New("owned World stream exceeds the topology 
 // RunOwnedLeasedWorldTopology 在确切指定的自有流中，为各合格分片运行已有租约读取器。
 // 启动锚点必须可见或已持久化完成；它不是单分片上限。
 func (a *ProtectedWorldAppender) RunOwnedLeasedWorldTopology(ctx context.Context, client protectedWorldStreamClient, control protectedShardLeaseClient, controlTable, source, anchor, ownerLabel string, route channel.WorldChannelKey, scope worldruntime.ProtectedDispatchScope) error {
-	if a == nil || !a.requireRouteGrant || a.messages == nil || ctx == nil || client == nil || !validID(anchor) ||
+	if a == nil || !a.requireRouteGrant || a.requireAudienceGrant || a.messages == nil || ctx == nil || client == nil || !validID(anchor) ||
 		!validID(ownerLabel) || !route.Valid() || scope == nil {
 		return ErrInvalid
 	}
