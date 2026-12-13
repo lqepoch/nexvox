@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	maxConfigBytes = 160 * 1024
-	servingGateway = "gateway-v1"
+	maxConfigBytes      = 160 * 1024
+	servingGateway      = "gateway-v1"
+	servingLeasedWriter = "leased-writer-v1"
 )
 
 var errConfig = errors.New("invalid protected emulator configuration")
@@ -101,6 +102,10 @@ func readConfig(input io.Reader) (config, error) {
 	switch c.WorldRole {
 	case "":
 		delete(fields, "world_role")
+	case servingLeasedWriter:
+		if c.StreamARN == "" || c.Shard == "" || c.MessagesTable == "" || c.Group != nil || c.Private != nil {
+			return empty, errConfig
+		}
 	case servingGateway:
 		if c.StreamARN != "" || c.Shard != "" || c.MessagesTable != "" || c.Group != nil || c.Private != nil {
 			return empty, errConfig

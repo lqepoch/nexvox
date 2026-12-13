@@ -24,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	stream "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
 	"github.com/centrifugal/protocol"
 	"github.com/gorilla/websocket"
 
@@ -39,14 +40,18 @@ import (
 )
 
 func TestAWSEmulatorProtectedNativeCommand(t *testing.T) {
-	testOwnedNativeCommand(t, false)
+	testOwnedNativeCommand(t, false, false)
 }
 
 func TestAWSEmulatorProtectedNativePrivateDirectoryCommand(t *testing.T) {
-	testOwnedNativeCommand(t, true)
+	testOwnedNativeCommand(t, true, false)
 }
 
-func testOwnedNativeCommand(t *testing.T, dynamic bool) {
+func TestAWSEmulatorProtectedNativeLeasedWriter(t *testing.T) {
+	testOwnedNativeCommand(t, false, true)
+}
+
+func testOwnedNativeCommand(t *testing.T, dynamic, leased bool) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("owned child process interrupt is not implemented in the Windows test harness")
@@ -60,7 +65,7 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		t.Fatal("formal executable is not an owned absolute path")
 	}
 	var calibration string
-	if !dynamic {
+	if !dynamic && !leased {
 		calibration = os.Getenv("NEXVOX_PROTECTED_NATIVE_WORLD_CALIBRATION")
 	}
 	budget := 22 * time.Second
@@ -119,9 +124,13 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		t.Fatal(err)
 	}
 	pool := subject.Issuer[strings.LastIndex(subject.Issuer, "/")+1:]
-	privateAuthority, privateMessages := localfixture.PrivateTestTable(t, ctx, client), localfixture.PrivateTestTable(t, ctx, client)
-	pairConfig, addReceiver := seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "receiver")
-	var addSecond func() *emulatorAccessToken
+	var privateAuthority, privateMessages string
+	var pairConfig map[string]any
+	var addReceiver, addSecond func() *emulatorAccessToken
+	if !leased {
+		privateAuthority, privateMessages = localfixture.PrivateTestTable(t, ctx, client), localfixture.PrivateTestTable(t, ctx, client)
+		pairConfig, addReceiver = seedCommandPrivate(t, ctx, client, privateAuthority, privateMessages, actor, external, "receiver")
+	}
 	var groupTest map[string]string
 	var groupTopic string
 	var permitGroup, removeGroup func()
@@ -133,8 +142,6 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		groupTest, groupTopic, permitGroup, removeGroup = seedFormalGroup(t, ctx, client, authority, actor)
 	}
 	settings := map[string]any{
-		"private_test": pairConfig,
-
 		"emulator_directory": os.Getenv(localfixture.AWSEmulatorDirEnv), "listen": "127.0.0.1:0",
 		"tenant": tenant.String(), "world": world.String(), "channel": room.String(),
 		"authority_table": authority, "directory_table": directory, "messages_table": messages,
@@ -143,6 +150,11 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		"private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})),
 		"broker_endpoint": valkey.endpoint, "broker_ca_pem": valkey.ca, "broker_namespace": "protected-world-command",
 		"broker_username": "default", "broker_password": valkey.password,
+	}
+	if leased {
+		settings["world_role"] = "leased-writer-v1"
+	} else {
+		settings["private_test"] = pairConfig
 	}
 	if groupTest != nil {
 		settings["group_test"] = groupTest
@@ -255,6 +267,12 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		}
 		stopGateway()
 		t.Log("Separate receiver-only gateway received the exact writer frame without message table or stream inputs")
+	}
+	if leased {
+		verifyFormalLeaseCheckpoint(t, ctx, client, authority, messages, arn, shard, route, id)
+		finishOwnedNativeCommand(t, cmd, socket, errOut)
+		t.Log("Formal leased writer delivered to the retained native WSS and persisted the physical shard checkpoint")
+		return
 	}
 
 	if dynamic {
@@ -372,10 +390,16 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 	if calibration == "wss32" {
 		qualifyProtectedCommandWorld32(t, ctx, client, authority, directory, external, actor, address, topic, dialer, socket, token, post)
 	}
+	finishOwnedNativeCommand(t, cmd, socket, errOut)
+	t.Log("Built formal executable served and drained the owned Cognito, DynamoDB Streams, TLS Valkey and WebSocket profile")
+}
+
+func finishOwnedNativeCommand(t *testing.T, cmd *exec.Cmd, socket *websocket.Conn, errOut *bytes.Buffer) {
+	t.Helper()
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = socket.ReadMessage()
+	_, _, err := socket.ReadMessage()
 	var closed *websocket.CloseError
 	if !errors.As(err, &closed) || closed.Code != 3001 {
 		t.Fatal("formal command did not perform native graceful closure", err)
@@ -383,7 +407,42 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 	if err := cmd.Wait(); err != nil || errOut.Len() != 0 {
 		t.Fatal("formal command did not terminate cleanly", err)
 	}
-	t.Log("Built formal executable served and drained the owned Cognito, DynamoDB Streams, TLS Valkey and WebSocket profile")
+}
+
+func verifyFormalLeaseCheckpoint(t *testing.T, ctx context.Context, client *dynamodb.Client, authority, messages, arn, shard string, route channel.WorldChannelKey, id string) {
+	t.Helper()
+	var target string
+	awaitOwnedStreamRecord(t, ctx, messages, func(record stream.Record) bool {
+		wake, ok, err := DecodeProtectedWorldWake(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok || wake.Route != route || wake.MessageID.String() != id {
+			return false
+		}
+		target = aws.ToString(record.Dynamodb.SequenceNumber)
+		return true
+	})
+	leases, err := newProtectedShardLeases(client, authority, messages, arn, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	for until.Err() == nil {
+		cursor, err := leases.read(until, shard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cursor.epoch > 0 && cursor.owner == "formal-emulator-leased-writer" && (cursor.sequence == target || protectedSequenceAfter(cursor.sequence, target)) {
+			return
+		}
+		select {
+		case <-until.Done():
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	t.Fatal("the formal writer did not durably checkpoint the delivered wake")
 }
 
 func startOwnedNativeFixture(t *testing.T, ctx context.Context, binary string, settings map[string]any) (*exec.Cmd, string, *bytes.Buffer) {

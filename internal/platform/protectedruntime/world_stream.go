@@ -23,6 +23,10 @@ type WorldStreamPrepare func(
 	func(context.Context, channel.WorldChannelKey, message.ID, string) error,
 ) (func(context.Context) error, error)
 
+// LeasedWorldStreamPrepare prepares a leased local source using the host's dispatch scope.
+// LeasedWorldStreamPrepare 使用宿主提供的投递作用域准备带租约的本地数据源。
+type LeasedWorldStreamPrepare func(context.Context, channel.WorldChannelKey, worldruntime.ProtectedDispatchScope) (func(context.Context) error, error)
+
 func startWorldStream(owner context.Context, audience *worldruntime.AudienceOwner, route channel.WorldChannelKey, run func(context.Context) error) <-chan error {
 	result := make(chan error, 1)
 	go func() {
