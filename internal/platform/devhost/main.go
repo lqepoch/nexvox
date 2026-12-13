@@ -587,27 +587,18 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 			pollEnded = true
 			failed = err != nil
 		}
-		phaseDone := phase.BeginDrain()
-		stopPoll()
-		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-		defer cancel()
-		if err := host.Shutdown(drain); err != nil {
-			failed = true
-		}
-		if !pollEnded {
+		drainErr := host.DrainOwned(ctx, &phase, drainBudget, stopPoll, func(drain context.Context) error {
+			if pollEnded {
+				return nil
+			}
 			select {
 			case err := <-polled:
-				failed = failed || err != nil
+				return err
 			case <-drain.Done():
-				failed = true
+				return drain.Err()
 			}
-		}
-		select {
-		case <-phaseDone:
-		case <-drain.Done():
-			failed = true
-		}
-		stopped <- failed
+		})
+		stopped <- failed || drainErr != nil
 	}()
 	var announceErr error
 	if tlsConfig == nil {

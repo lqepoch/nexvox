@@ -356,37 +356,30 @@ func Start(ctx context.Context, listener net.Listener, cfg Config) (*Host, error
 				streamFailed = ErrWorldStream
 			}
 		}
-		drained := phase.BeginDrain()
-		cancelAuthority()
-		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Drain)
-		defer cancel()
-		h.result = errors.Join(streamFailed, host.Shutdown(stop))
-		if streamFinished != nil {
-			select {
-			case <-streamFinished:
-			case <-stop.Done():
-				h.result = errors.Join(h.result, stop.Err())
+		h.result = errors.Join(streamFailed, host.DrainOwned(ctx, &phase, cfg.Drain, cancelAuthority, func(stop context.Context) error {
+			if streamFinished != nil {
+				select {
+				case <-streamFinished:
+				case <-stop.Done():
+					return stop.Err()
+				}
 			}
-		}
-		if rechecked != nil {
-			select {
-			case <-rechecked:
-			case <-stop.Done():
-				h.result = errors.Join(h.result, stop.Err())
+			if rechecked != nil {
+				select {
+				case <-rechecked:
+				case <-stop.Done():
+					return stop.Err()
+				}
 			}
-		}
-		if audience != nil {
-			select {
-			case <-audience.Done():
-			case <-stop.Done():
-				h.result = errors.Join(h.result, stop.Err())
+			if audience != nil {
+				select {
+				case <-audience.Done():
+				case <-stop.Done():
+					return stop.Err()
+				}
 			}
-		}
-		select {
-		case <-drained:
-		case <-stop.Done():
-			h.result = errors.Join(h.result, stop.Err())
-		}
+			return nil
+		}))
 	}()
 	return h, nil
 }
