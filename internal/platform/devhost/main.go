@@ -567,8 +567,43 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 	}
 	handedOff = true
 	go func() { polled <- poll(pollCtx, chat, &metrics) }()
-	var failed bool
-	var pollEnded bool
+	// Keep resource shutdown independent of the caller-owned address writer.
+	// 资源关停不依赖调用方拥有的地址输出。
+	stopOnOutputError, outputFailed := context.WithCancel(context.WithoutCancel(ctx))
+	defer outputFailed()
+	stopped := make(chan bool, 1)
+	go func() {
+		var failed, pollEnded bool
+		select {
+		case <-ctx.Done():
+		case <-host.Done():
+		case <-stopOnOutputError.Done():
+		case err := <-polled:
+			pollEnded = true
+			failed = err != nil
+		}
+		phaseDone := phase.BeginDrain()
+		stopPoll()
+		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
+		defer cancel()
+		if err := host.Shutdown(drain); err != nil {
+			failed = true
+		}
+		if !pollEnded {
+			select {
+			case err := <-polled:
+				failed = failed || err != nil
+			case <-drain.Done():
+				failed = true
+			}
+		}
+		select {
+		case <-phaseDone:
+		case <-drain.Done():
+			failed = true
+		}
+		stopped <- failed
+	}()
 	var announceErr error
 	if tlsConfig == nil {
 		_, announceErr = fmt.Fprintln(output, "http://"+address)
@@ -576,39 +611,17 @@ func run(ctx context.Context, args []string, output io.Writer, diagnostics *logg
 		_, announceErr = fmt.Fprintln(output, "https://"+address)
 	}
 	if announceErr != nil {
-		failed = true
+		outputFailed()
 	} else {
 		diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStarted})
-		select {
-		case <-ctx.Done():
-		case <-host.Done():
-		case err := <-polled:
-			pollEnded = true
-			failed = err != nil
-		}
 	}
-	phaseDone := phase.BeginDrain()
-	stopPoll()
+	// A writer without its own cancellation can still hold the caller, not the listener.
+	// 不支持取消的输出可阻塞调用方，但不能阻塞监听器关停。
+	failed := <-stopped
+	// Emit the existing diagnostics in CLI order without gating resource cleanup.
+	// 按命令行原有顺序输出诊断，但不阻塞资源清理。
 	diagnostics.TryLog(logging.Event{Module: logging.Operations, Code: logging.StateTransition})
-	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
-	defer cancel()
-	if err := host.Shutdown(drain); err != nil {
-		failed = true
-	}
-	if !pollEnded {
-		select {
-		case err := <-polled:
-			failed = failed || err != nil
-		case <-drain.Done():
-			failed = true
-		}
-	}
-	select {
-	case <-phaseDone:
-	case <-drain.Done():
-		failed = true
-	}
-	if failed {
+	if failed || announceErr != nil {
 		return errRuntime
 	}
 	diagnostics.TryLog(logging.Event{Module: logging.Platform, Code: logging.ModuleStopped})
