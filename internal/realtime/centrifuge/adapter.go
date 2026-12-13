@@ -253,6 +253,9 @@ func New(cfg Config) (*Adapter, error) {
 		}
 	}
 	if protected.Bind != nil {
+		node.OnCommandRead(func(_ *upstream.Client, event upstream.CommandReadEvent) error {
+			return rejectUnapprovedProtectedRecovery(event.Command)
+		})
 		node.OnTransportWrite(func(client *upstream.Client, event upstream.TransportWriteEvent) bool {
 			if protected.OwnedGroup != nil && event.Channel == "" && event.FrameType == protocol.FrameTypePushPublication {
 				return false
