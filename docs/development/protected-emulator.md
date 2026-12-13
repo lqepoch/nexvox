@@ -76,3 +76,17 @@ to `/internal/test/group/send`. Direct native client publish is not enabled.
 A successful response means the ephemeral broker operation was confirmed,
 not durable storage, delivery to every socket, or a retry key. This local
 fixture does not opt into a group production profile.
+
+### Receiver-only World gateway
+
+For an owned second gateway on the same authority and TLS Valkey namespace, set
+`world_role` to `gateway-v1` and omit `messages_table`, `stream_arn`,
+`shard`, `private_test`, and `group_test`. It exchanges and binds sessions
+and receives authorized World publications, but does not mount the World send
+route or construct a Streams reader. Omit `world_role` to retain the existing
+combined test fixture; all three write/stream fields remain required there.
+
+The signed integration test starts one combined command and one gateway, checks
+that the gateway refuses the send route and that both original sockets receive
+the same publication. This demonstrates role separation, not shard election,
+managed AWS behavior, or production capacity.

@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -145,24 +147,7 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 	if groupTest != nil {
 		settings["group_test"] = groupTest
 	}
-	cfg, err := json.Marshal(settings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var errOut bytes.Buffer
-	cmd := exec.CommandContext(ctx, binary, "--mode", "protected-emulator", "--stdin-config")
-	cmd.Stdin, cmd.Stderr = bytes.NewReader(cfg), &errOut
-	stdout, err := cmd.StdoutPipe()
-	if err != nil || cmd.Start() != nil {
-		t.Fatal("could not start the actual command")
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	const marker = "protected emulator listening on https://"
-	address, ok := strings.CutPrefix(strings.TrimSpace(line), marker)
-	if err != nil || !ok || !strings.HasPrefix(address, "127.0.0.1:") {
-		t.Fatal("actual protected command did not bind the required local profile", err)
-	}
+	cmd, address, errOut := startOwnedNativeFixture(t, ctx, binary, settings)
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: trust, MinVersion: tls.VersionTLS13},
 		DialContext: func(ctx context.Context, n, target string) (net.Conn, error) {
 			if n != "tcp" || target != address {
@@ -246,12 +231,32 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 	if s := command(&protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: "foreign"}}); s.Error == nil {
 		t.Fatal("formal command admitted an unrelated topic")
 	}
+	var gateway *websocket.Conn
+	var stopGateway func()
+	if !dynamic && calibration == "" {
+		gateway, stopGateway = startOwnedWorldGateway(t, ctx, binary, settings, trust, token, topic)
+		defer gateway.Close()
+	}
 	id, _ := post("/v1/tenants/command-tenant/worlds/command-world/channels/command-room/messages", token, "owned-command-delivery", `{"body":"native command exact body"}`, http.StatusAccepted)["messageId"].(string)
 	frame := read()
 	if id == "" || frame.Push == nil || frame.Push.Channel != topic || frame.Push.Pub == nil ||
 		!bytes.Contains(frame.Push.Pub.Data, []byte(id)) || !bytes.Contains(frame.Push.Pub.Data, []byte("native command exact body")) {
 		t.Fatal("formal command did not deliver the accepted receipt")
 	}
+	if gateway != nil {
+		kind, data, err := gateway.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("gateway did not receive the writer publication", err)
+		}
+		reply, err := protocol.NewJSONReplyDecoder(data).Decode()
+		if err != nil || reply == nil || reply.Push == nil || reply.Push.Channel != topic || reply.Push.Pub == nil ||
+			!bytes.Equal(reply.Push.Pub.Data, frame.Push.Pub.Data) {
+			t.Fatal("writer and gateway did not receive the same protected publication", err)
+		}
+		stopGateway()
+		t.Log("Separate receiver-only gateway received the exact writer frame without message table or stream inputs")
+	}
+
 	if dynamic {
 		if s := command(&protocol.Command{Id: 4, Subscribe: &protocol.SubscribeRequest{Channel: groupTopic}}); s.Subscribe == nil || s.Error != nil {
 			t.Fatal("formal command rejected its exact separately authorized group subscription")
@@ -379,6 +384,104 @@ func testOwnedNativeCommand(t *testing.T, dynamic bool) {
 		t.Fatal("formal command did not terminate cleanly", err)
 	}
 	t.Log("Built formal executable served and drained the owned Cognito, DynamoDB Streams, TLS Valkey and WebSocket profile")
+}
+
+func startOwnedNativeFixture(t *testing.T, ctx context.Context, binary string, settings map[string]any) (*exec.Cmd, string, *bytes.Buffer) {
+	t.Helper()
+	cfg, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errOut := new(bytes.Buffer)
+	cmd := exec.CommandContext(ctx, binary, "--mode", "protected-emulator", "--stdin-config")
+	cmd.Stdin, cmd.Stderr = bytes.NewReader(cfg), errOut
+	stdout, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		t.Fatal("could not start the actual command")
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	address, ok := strings.CutPrefix(strings.TrimSpace(line), "protected emulator listening on https://")
+	parsed, parseErr := netip.ParseAddrPort(address)
+	if err != nil || !ok || parseErr != nil || parsed.Addr() != netip.MustParseAddr("127.0.0.1") || parsed.Port() == 0 {
+		t.Fatal("actual protected command did not bind the required local profile", err)
+	}
+	return cmd, address, errOut
+}
+
+func startOwnedWorldGateway(t *testing.T, ctx context.Context, binary string, writer map[string]any,
+	trust *x509.CertPool, token, topic string) (*websocket.Conn, func()) {
+	t.Helper()
+	settings := maps.Clone(writer)
+	for _, key := range []string{"messages_table", "stream_arn", "shard", "group_test", "private_test"} {
+		delete(settings, key)
+	}
+	settings["world_role"] = "gateway-v1"
+	cmd, address, errOut := startOwnedNativeFixture(t, ctx, binary, settings)
+	tlsConfig := &tls.Config{RootCAs: trust, MinVersion: tls.VersionTLS13}
+	dial := func(call context.Context, network, target string) (net.Conn, error) {
+		if network != "tcp" || target != address {
+			return nil, errors.New("non-owned gateway test address")
+		}
+		return (&net.Dialer{}).DialContext(call, "tcp4", address)
+	}
+	httpTransport := &http.Transport{TLSClientConfig: tlsConfig.Clone(), DialContext: dial}
+	t.Cleanup(httpTransport.CloseIdleConnections)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://"+address+"/v1/tenants/command-tenant/worlds/command-world/channels/command-room/messages",
+		strings.NewReader(`{"body":"must not be accepted"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "gateway-must-not-write")
+	res, err := (&http.Client{Transport: httpTransport, Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal("gateway rejection was not observed", err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatal("receive-only gateway mounted the send endpoint")
+	}
+	dialer := websocket.Dialer{TLSClientConfig: tlsConfig, NetDialContext: dial, Subprotocols: []string{"centrifuge-json"}}
+	socket, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
+	if err != nil {
+		t.Fatal("gateway socket is unavailable", err)
+	}
+	t.Cleanup(func() { _ = socket.Close() })
+	_ = socket.SetReadDeadline(time.Now().Add(6 * time.Second))
+	for _, request := range []*protocol.Command{
+		{Id: 1, Connect: &protocol.ConnectRequest{Token: token}},
+		{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topic}},
+	} {
+		data, err := protocol.NewJSONCommandEncoder().Encode(request)
+		if err != nil || socket.WriteMessage(websocket.TextMessage, data) != nil {
+			t.Fatal("gateway socket command was not written")
+		}
+		kind, frame, err := socket.ReadMessage()
+		if err != nil || kind != websocket.TextMessage {
+			t.Fatal("gateway did not answer the socket command", err)
+		}
+		reply, err := protocol.NewJSONReplyDecoder(frame).Decode()
+		if err != nil || reply == nil || reply.Id != request.Id || reply.Error != nil ||
+			request.Connect != nil && reply.Connect == nil || request.Subscribe != nil && reply.Subscribe == nil {
+			t.Fatal("gateway did not authorize the exact sealed session and topic", err)
+		}
+	}
+	return socket, func() {
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := socket.ReadMessage()
+		var closed *websocket.CloseError
+		if !errors.As(err, &closed) || closed.Code != 3001 {
+			t.Fatal("gateway did not drain its native socket", err)
+		}
+		if err := cmd.Wait(); err != nil || errOut.Len() != 0 {
+			t.Fatal("gateway did not terminate cleanly", err)
+		}
+	}
 }
 
 func seedCommandPrivate(t *testing.T, ctx context.Context, client *dynamodb.Client, authority, messages string, actor identity.ProtectedActor, issuer *emulatorAccessToken, name string) (map[string]any, func() *emulatorAccessToken) {

@@ -78,15 +78,23 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 	}
 	defer source.Close()
 	client := dynamodb.NewFromConfig(source.SDK())
-	streamClient := dynamodbstreams.NewFromConfig(source.SDK())
-	tables, err := dynamo.NewRuntimeTables(client, c.AuthorityTable, c.MessagesTable)
-	if err != nil {
-		return errConfig
-	}
-	authority := tables.Authority
-	writer, err := dynamo.NewRouteFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
-	if err != nil {
-		return errConfig
+	var authority *dynamo.SessionAuthority
+	var writer *dynamo.ProtectedWorldAppender
+	if c.WorldRole == servingGateway {
+		authority, err = dynamo.NewSessionAuthority(c.AuthorityTable, client)
+		if err != nil {
+			return errConfig
+		}
+	} else {
+		tables, err := dynamo.NewRuntimeTables(client, c.AuthorityTable, c.MessagesTable)
+		if err != nil {
+			return errConfig
+		}
+		authority = tables.Authority
+		writer, err = dynamo.NewRouteFencedProtectedWorldAppender(tables.Messages, c.AuthorityTable)
+		if err != nil {
+			return errConfig
+		}
 	}
 	subs, err := dynamo.NewProtectedWorldSubscription(c.AuthorityTable, client)
 	if err != nil {
@@ -137,31 +145,28 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 		_ = listener.Close()
 		return err
 	}
-	host, err := protectedruntime.Start(owner, listener, protectedruntime.Config{
-		Accounts: auth, Sessions: authority, Authorize: subs.Authorize, Certificate: cert, LocalRegistry: registry,
-		Session:  identity.SessionConfig{Tenant: tenant, Issuer: sessionIssuer, Audience: sessionAudience, Lifetime: localSessionLifetime, Timeout: time.Second},
-		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
-		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
-		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
-		PrivateTest: privateTest, GroupTest: group,
-		WorldAudience: &protectedruntime.WorldAudienceConfig{
-			Route: route, Read: subs.Observe, Broker: broker, Dispatch: writer,
-			Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond},
-			Stream: func(prepare context.Context, exact channel.WorldChannelKey, dispatch func(context.Context, channel.WorldChannelKey, message.ID, string) error) (func(context.Context) error, error) {
-				shard, err := writer.OpenProtectedWorldShard(prepare, streamClient, c.StreamARN, c.Shard, exact, "formal-emulator-host", "", dispatch)
-				if err != nil {
-					return nil, err
-				}
-				if _, err := shard.RestoreCheckpoint(prepare); err != nil {
-					return nil, err
-				}
-				return func(life context.Context) error {
-					_, err := shard.Run(life, 150*time.Millisecond)
-					return err
-				}, nil
-			},
-		},
-		WorldSend: &protectedruntime.WorldSendConfig{
+	audience := &protectedruntime.WorldAudienceConfig{
+		Route: route, Read: subs.Observe, Broker: broker,
+		Timing: worldruntime.AudienceConfig{Refresh: 100 * time.Millisecond, Timeout: 200 * time.Millisecond, Lease: 650 * time.Millisecond},
+	}
+	var worldSend *protectedruntime.WorldSendConfig
+	if writer != nil {
+		streamClient := dynamodbstreams.NewFromConfig(source.SDK())
+		audience.Dispatch = writer
+		audience.Stream = func(prepare context.Context, exact channel.WorldChannelKey, dispatch func(context.Context, channel.WorldChannelKey, message.ID, string) error) (func(context.Context) error, error) {
+			shard, err := writer.OpenProtectedWorldShard(prepare, streamClient, c.StreamARN, c.Shard, exact, "formal-emulator-host", "", dispatch)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := shard.RestoreCheckpoint(prepare); err != nil {
+				return nil, err
+			}
+			return func(life context.Context) error {
+				_, err := shard.Run(life, 150*time.Millisecond)
+				return err
+			}, nil
+		}
+		worldSend = &protectedruntime.WorldSendConfig{
 			// The local route policy admits only the exact sealed actor scope; DynamoDB independently checks the current send grant.
 			// 本地路由策略只接纳确切的密封主体范围；DynamoDB 独立核验当前发送授权。
 			Authorize: func(call context.Context, actor identity.ProtectedActor, target channel.WorldChannelKey) error {
@@ -176,7 +181,16 @@ func Run(ctx context.Context, input io.Reader, output io.Writer) error {
 					return message.ParseID("m-" + rand.Text())
 				},
 			},
-		},
+		}
+	}
+	host, err := protectedruntime.Start(owner, listener, protectedruntime.Config{
+		Accounts: auth, Sessions: authority, Authorize: subs.Authorize, Certificate: cert, LocalRegistry: registry,
+		Session:  identity.SessionConfig{Tenant: tenant, Issuer: sessionIssuer, Audience: sessionAudience, Lifetime: localSessionLifetime, Timeout: time.Second},
+		Exchange: 2 * time.Second, ReadHeader: time.Second, ReadRequest: 2 * time.Second,
+		Write: 4 * time.Second, Idle: 3 * time.Second, Drain: 3 * time.Second,
+		IdleRecheck: &protectedruntime.IdleRecheckConfig{Interval: 100 * time.Millisecond, Budget: 200 * time.Millisecond, Batch: 32},
+		PrivateTest: privateTest, GroupTest: group,
+		WorldAudience: audience, WorldSend: worldSend,
 	})
 	if err != nil {
 		return errRuntime
