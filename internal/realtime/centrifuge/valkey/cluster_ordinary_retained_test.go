@@ -5,6 +5,7 @@ package valkey_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -79,15 +80,32 @@ func TestLocalValkeyTLSOrdinaryRetainedHandoff(t *testing.T) {
 	}
 	publisher, subscriber := start(f.nodes[1].addr), start(original.addr)
 	retained := connectClusterPeer(t, ctx, subscriber, "tenant-a")
-	route := clusterTestRoute(t, "tenant-a", "ordinary-retained")
-	topic, err := adapter.WorldTopic(route)
-	if err != nil {
-		t.Fatal(err)
+	// Select one exact hash-slot range that will move and one that will not.
+	// 选择一个将会移动的确切槽范围和一个保持不变的槽范围。
+	findRoute := func(prefix string, owned clusterLocalPeer) (channel.WorldChannelKey, string, string, int) {
+		t.Helper()
+		for i := range 64 {
+			route := clusterTestRoute(t, "tenant-a", fmt.Sprintf("%s-%d", prefix, i))
+			topic, err := adapter.WorldTopic(route)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := namespace + ".client.{" + topic + "}"
+			slot, err := strconv.Atoi(f.must(t, from, "CLUSTER", "KEYSLOT", wire))
+			if err != nil {
+				t.Fatal("invalid exact ordinary topic slot")
+			}
+			if slot >= owned.min && slot <= owned.max {
+				return route, topic, wire, slot
+			}
+		}
+		t.Fatal("bounded fixture names did not cover an owned range")
+		return channel.WorldChannelKey{}, "", "", -1
 	}
+	route, topic, wire, movedSlot := findRoute("ordinary-retained", original)
+	control, controlTopic, _, controlSlot := findRoute("ordinary-control", f.nodes[1])
 	retained.subscribe(t, topic, true)
-	// The pinned ordinary cluster broker wraps the exact topic in hash-tag braces.
-	// 固定版本的普通集群中间件为确切主题加上哈希标签花括号。
-	wire := namespace + ".client.{" + topic + "}"
+	retained.subscribe(t, controlTopic, true)
 	ordinarySubscriptions := func(member int) int {
 		t.Helper()
 		response := f.must(t, member, "PUBSUB", "NUMSUB", wire)
@@ -105,7 +123,8 @@ func TestLocalValkeyTLSOrdinaryRetainedHandoff(t *testing.T) {
 		}
 		receiver.expect(t, name, []byte(body))
 	}
-	marker(retained, route, topic, `{"marker":"before"}`)
+	marker(retained, route, topic, `{"marker":"before-moved"}`)
+	marker(retained, control, controlTopic, `{"marker":"before-control"}`)
 	originalCount, total := 0, 0
 	for i := range f.nodes {
 		count := ordinarySubscriptions(i)
@@ -124,7 +143,11 @@ func TestLocalValkeyTLSOrdinaryRetainedHandoff(t *testing.T) {
 	f.nodes[from].min, f.nodes[from].max, f.nodes[from].replicaOf = -1, -1, replica.id
 	f.waitExact(t)
 	readyReplication(t, f, from, to)
-	marker(retained, route, topic, `{"marker":"after-original-socket"}`)
+	if movedSlot < f.nodes[to].min || movedSlot > f.nodes[to].max || controlSlot < f.nodes[1].min || controlSlot > f.nodes[1].max {
+		t.Fatal("the exact moved or unchanged publication slot lost its expected owner")
+	}
+	marker(retained, route, topic, `{"marker":"after-moved-original-socket"}`)
+	marker(retained, control, controlTopic, `{"marker":"after-control-original-socket"}`)
 	fresh := connectClusterPeer(t, ctx, subscriber, "tenant-a")
 	freshRoute := clusterTestRoute(t, "tenant-a", "ordinary-new")
 	freshTopic, err := adapter.WorldTopic(freshRoute)

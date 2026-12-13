@@ -104,3 +104,31 @@ func (w *ProtectedGeneration) CompareAndAdvance(ctx context.Context, principal s
 	}
 	return expected + 1, nil
 }
+
+// NewLocalProtectedRevocationOwner uses a tenant read scope and the exact approved write target on one table and client.
+// NewLocalProtectedRevocationOwner 在同一数据表及客户端上使用租户读取范围和确切获准写入目标。
+func NewLocalProtectedRevocationOwner(table string, client SessionAuthorityClient, target identity.ProtectedActor, cfg sessionrevocation.Config) (*sessionrevocation.Owner, error) {
+	writer, err := NewProtectedGeneration(table, client, target)
+	if err != nil {
+		return nil, err
+	}
+	reader := protectedTenantGenerationReader{authority: writer.authority, tenant: target.Tenant}
+	return sessionrevocation.NewWithGenerationReader(writer, reader, cfg)
+}
+
+type protectedTenantGenerationReader struct {
+	authority *SessionAuthority
+	tenant    channel.TenantID
+}
+
+func (r protectedTenantGenerationReader) CurrentGeneration(ctx context.Context, p sessionregistry.Principal) (session.Generation, error) {
+	account, err := identity.ParseUserID(p.User())
+	if err != nil || p.Tenant() != r.tenant {
+		return 0, sessionrevocation.ErrInvalid
+	}
+	binding, err := r.authority.CurrentBinding(ctx, r.tenant, account)
+	if err != nil || !binding.Active || binding.Actor.Tenant != r.tenant || binding.Actor.Account != account {
+		return 0, sessionrevocation.ErrUnconfirmed
+	}
+	return binding.Actor.Generation, nil
+}

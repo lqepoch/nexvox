@@ -70,10 +70,11 @@ NEXVOX_VALKEY_TLS_CLUSTER_SERVER=/absolute/path/to/valkey-server go test -mod=re
 ```
 
 Both NexVox applications and an old subscription stay up throughout a
-coordinated role-and-slot handoff. Test publications are witnessed before the
-handoff, on the retained socket afterward, on a newly connected socket with a
-new subscription, and then on both sockets subscribed to the same route.
-On the pinned Centrifuge v0.40.1 and Valkey 9.2.2, three local race runs
-passed. The demoted primary hosted the witnessed ordinary subscription
-before handoff in two of those runs. This is not a sharded Pub/Sub recovery
+coordinated role-and-slot handoff. Valkey reports the exact ordinary channel
+slots, one in the range that moves and one in a control range that stays put.
+Test publications are witnessed on both before and after handoff, followed by
+new subscriptions and one exact shared marker on the retained and new sockets.
+On pinned Centrifuge v0.40.1 and Valkey 9.2.2, three local race runs passed.
+The demoted primary hosted the witnessed ordinary subscription for the moved
+route before handoff in one of those exact-range runs. This is not a sharded Pub/Sub recovery
 fix, abrupt failure test, capacity measurement or production adoption.
