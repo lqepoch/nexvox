@@ -68,6 +68,7 @@ type Config struct {
 	WorldBootstrap      *WorldBootstrapConfig
 	PrivateTest         *PrivateTestConfig
 	PrivateInbox        *PrivateInboxConfig
+	TimedEvents         *TimedEventsConfig
 	GroupTest           *GroupTestConfig
 	// LocalRegistry must read the same authority as Sessions, without needing write capability.
 	// LocalRegistry 须读取与 Sessions 相同的权威来源，无需写入权限。
@@ -114,6 +115,19 @@ type PrivateInboxConfig struct {
 	Sessions   *identity.ProtectedSessions
 	Operations httpapi.PrivateInboxOperations
 	Timeout    time.Duration
+}
+
+// TimedEventsConfig mounts workload control and the same bounded event subscription authority.
+// TimedEventsConfig 挂载工作负载控制及同一套有界活动订阅权限。
+type TimedEventsConfig struct {
+	Scope       channel.ChannelScope
+	Auth        *identity.WorkloadAuthenticator
+	Operations  httpapi.TimedEventControlOperations
+	Player      httpapi.TimedEventPlayerOperations
+	Observe     func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	ObserveSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	Lease       time.Duration
+	Timeout     time.Duration
 }
 
 // GroupTestConfig binds one owned route to separate subscribe and ephemeral send authority.
@@ -199,6 +213,14 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 	if p := cfg.PrivateInbox; p != nil {
 		if managed != nil || cfg.PrivateTest != nil || cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
 			!p.Sessions.PrivateAudienceIsolatedFrom(cfg.Session) || p.Timeout <= 0 || p.Timeout >= cfg.Write {
+			return nil, ErrConfig
+		}
+	}
+
+	if e := cfg.TimedEvents; e != nil {
+		if managed != nil || cfg.GroupTest != nil || cfg.DirectTLSName != "" || addr.Addr() != netip.MustParseAddr("127.0.0.1") ||
+			cfg.WorldAudience == nil || cfg.WorldAudience.Broker == nil || !e.Scope.Valid() || e.Scope.Tenant() != cfg.Session.Tenant ||
+			e.Scope.World() != cfg.WorldAudience.Route.World() || e.Timeout <= 0 || e.Timeout >= cfg.Write {
 			return nil, ErrConfig
 		}
 	}
@@ -301,6 +323,25 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 		}
 		groupSend = g.AuthorizeSend
 	}
+	var timedControl, timedPlayer http.Handler
+	var timedSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	if e := cfg.TimedEvents; e != nil {
+		timedControl, err = httpapi.NewTimedEventControlHandler(e.Scope, e.Auth, e.Operations, e.Timeout, cfg.Diagnostics)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		timedPlayer, err = httpapi.NewTimedEventPlayerHandler(e.Scope, application.Bind, e.Player, e.Timeout, cfg.Diagnostics)
+		if err != nil || e.ObserveSend == nil {
+			return nil, ErrConfig
+		}
+		timedSend = e.ObserveSend
+
+		group, err = centrifuge.NewTimedEventGroups(e.Scope, e.Observe, e.Lease)
+		if err != nil {
+			return nil, ErrConfig
+		}
+	}
+
 	var phase lifecycle.Lifecycle
 	unavailable := func(w http.ResponseWriter) {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -327,7 +368,7 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 	rt, err := centrifuge.New(centrifuge.Config{
 		ProtectedWorld: &centrifuge.ProtectedWorldConfig{
 			Bind: application.Bind, Authorize: application.AuthorizeSubscription, LocalRegistry: cfg.LocalRegistry, Audience: audience, LocalBroker: localBroker,
-			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend, ManagedGatewayBroker: managedBroker, GatewayOriginCheck: originCheck,
+			OwnedGroup: group, AuthorizeOwnedGroupSend: groupSend, ObserveTimedEventSend: timedSend, ManagedGatewayBroker: managedBroker, GatewayOriginCheck: originCheck,
 			NativeWorldRecovery: nativeRecovery,
 			Admit: func() (context.Context, func(), bool) {
 				complete, accepted := authorityGate.Acquire()
@@ -404,6 +445,23 @@ func start(ctx context.Context, listener net.Listener, cfg Config, managed *mana
 		for _, path := range []string{httpapi.PrivateSendPath, httpapi.PrivateInboxPath, httpapi.PrivateHistoryPath, httpapi.PrivateReadPath} {
 			mux.Handle(path, ownedRequest(inboxOperations))
 		}
+	}
+
+	if timedControl != nil {
+		publish, err := httpapi.NewTimedEventSendHandler(cfg.TimedEvents.Scope, cfg.TimedEvents.Timeout, rt.SendOwnedGroup)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		mux.Handle(httpapi.TimedEventControlPath, ownedRequest(timedControl))
+		mux.Handle(httpapi.TimedEventControlPath+"/", ownedRequest(timedControl))
+		mux.Handle(httpapi.TimedEventPlayerPath, ownedRequest(timedPlayer))
+		mux.Handle(httpapi.TimedEventPlayerPath+"/", ownedRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/messages") {
+				publish.ServeHTTP(w, r)
+			} else {
+				timedPlayer.ServeHTTP(w, r)
+			}
+		})))
 	}
 
 	mux.Handle("GET "+websocketPath, processGate.Upgrade(rt))
@@ -631,7 +689,7 @@ func exactLoopback(raw net.Addr) (netip.AddrPort, bool) {
 
 func validConfig(c Config) bool {
 	if b := c.WorldBootstrap; b != nil && (c.WorldAudience == nil || c.WorldAudience.Broker == nil ||
-		c.WorldAudience.DueRepair == nil || c.WorldSend == nil || c.GroupTest != nil || c.PrivateTest != nil || c.PrivateInbox != nil ||
+		c.WorldAudience.DueRepair == nil || c.WorldSend == nil || c.GroupTest != nil || c.PrivateTest != nil || c.PrivateInbox != nil || c.TimedEvents != nil ||
 		b.Load == nil || b.Timeout <= 0 || b.Timeout > 5*time.Second || b.Timeout > c.Write) {
 		return false
 	}

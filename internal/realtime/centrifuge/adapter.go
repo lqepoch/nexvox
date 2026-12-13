@@ -96,13 +96,16 @@ type ProtectedWorldConfig struct {
 	// GatewayOriginCheck applies only after the dedicated gateway validates its edge.
 	// GatewayOriginCheck 仅在专用网关已验证边缘连接后应用。
 	GatewayOriginCheck func(*http.Request) bool
-	// OwnedGroup explicitly enables a single local test route; no executable profile supplies it.
-	// OwnedGroup 显式启用单个本地测试频道；可执行文件配置均未提供它。
+	// OwnedGroup enables explicitly scoped protected groups on an owned runtime.
+	// OwnedGroup 在自有运行时启用显式限域的受保护群频道。
 	OwnedGroup *OwnedGroup
-	// AuthorizeOwnedGroupSend permits the one programmatic group publisher only after exact live authorization.
-	// AuthorizeOwnedGroupSend 仅在确切实时授权后允许单个程序内群组发布方。
+	// AuthorizeOwnedGroupSend checks the fixed fixture route, separately from subscribing.
+	// AuthorizeOwnedGroupSend 核验固定测试群频道的发送权限，与订阅权限分开。
 	AuthorizeOwnedGroupSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) error
-	NativeWorldRecovery     *OwnedNativeRecoveryConfig
+	// ObserveTimedEventSend returns current send authority and the hard deadline for an event.
+	// ObserveTimedEventSend 返回活动的当前发送权威和硬截止时间。
+	ObserveTimedEventSend func(context.Context, identity.ProtectedActor, channel.RoutingKey) (channel.GroupMembershipVersion, error)
+	NativeWorldRecovery   *OwnedNativeRecoveryConfig
 }
 
 // Config contains trusted policy hooks and optional process-owned broker wiring.
@@ -196,20 +199,24 @@ func New(cfg Config) (*Adapter, error) {
 			return nil, errors.New("centrifuge: managed origin policy requires a managed gateway broker")
 		}
 		if protected.ManagedGatewayBroker != nil && (protected.LocalBroker != nil || protected.Audience == nil || protected.OwnedGroup != nil ||
-			protected.AuthorizeOwnedGroupSend != nil) {
+			protected.AuthorizeOwnedGroupSend != nil || protected.ObserveTimedEventSend != nil) {
 			return nil, errors.New("centrifuge: managed gateway broker requires exclusive receive-only world audience")
 		}
-		if protected.AuthorizeOwnedGroupSend != nil && (protected.OwnedGroup == nil || protected.LocalBroker == nil) {
+		if (protected.AuthorizeOwnedGroupSend != nil || protected.ObserveTimedEventSend != nil) && (protected.OwnedGroup == nil || protected.LocalBroker == nil) {
 			return nil, errors.New("centrifuge: owned group publication requires an exact group and explicit broker")
 		}
+		if protected.ObserveTimedEventSend != nil && (!protected.OwnedGroup.eventScope.Valid() || protected.AuthorizeOwnedGroupSend != nil) {
+			return nil, errors.New("centrifuge: timed event publication requires its scoped observer")
+		}
+
 		if protected.LocalBroker != nil && protected.Audience == nil && protected.OwnedGroup == nil {
 			return nil, errors.New("centrifuge: protected broker requires a route audience")
 		}
-		if protected.OwnedGroup != nil && (protected.OwnedGroup.Topic() == "" || protected.LocalRegistry.FreshnessLease() == 0) {
+		if protected.OwnedGroup != nil && (!protected.OwnedGroup.scope().Valid() || protected.LocalRegistry.FreshnessLease() == 0) {
 			return nil, errors.New("centrifuge: owned group requires local fixture and freshness registry")
 		}
 		if protected.OwnedGroup != nil && protected.Audience != nil &&
-			(protected.LocalBroker == nil || !protected.Audience.MatchesScope(protected.OwnedGroup.route.Scope())) {
+			(protected.LocalBroker == nil || !protected.Audience.MatchesScope(protected.OwnedGroup.scope())) {
 			return nil, errors.New("centrifuge: combined owned routes require one explicit broker and scope")
 		}
 		if protected.Audience != nil && (protected.LocalRegistry == nil || protected.LocalRegistry.FreshnessLease() == 0) {
@@ -287,14 +294,18 @@ func New(cfg Config) (*Adapter, error) {
 			if protected.OwnedGroup != nil && event.Channel == "" && event.FrameType == protocol.FrameTypePushPublication {
 				return false
 			}
-			if protected.OwnedGroup != nil && event.Channel == protected.OwnedGroup.Topic() {
+			if strings.HasPrefix(event.Channel, timedEventPrefix) && !protected.OwnedGroup.matches(event.Channel) {
+				return false
+			}
+
+			if protected.OwnedGroup != nil && protected.OwnedGroup.matches(event.Channel) {
 				switch event.FrameType {
 				case protocol.FrameTypePushPublication:
 					connected, _ := client.Context().Value(subjectKey{}).(connectionSubject)
 					if connected.delivery == nil || !protectedTransportWrite(client, event) {
 						return false
 					}
-					if !protected.OwnedGroup.deliver(connected.delivery.group.Load(), time.Now()) {
+					if !protected.OwnedGroup.deliver(connected.delivery.groupProof(event.Channel), time.Now()) {
 						protected.OwnedGroup.fencedWrites.Add(1)
 						return false
 					}
@@ -383,6 +394,12 @@ func New(cfg Config) (*Adapter, error) {
 				historyBudget = &budget.history
 			}
 		}
+		if protected.Bind != nil && protected.OwnedGroup != nil {
+			client.OnUnsubscribe(func(event upstream.UnsubscribeEvent) {
+				connected.delivery.dropGroupProof(event.Channel)
+			})
+		}
+
 		client.OnSubscribe(func(event upstream.SubscribeEvent, reply upstream.SubscribeCallback) {
 			if registration != nil && !registration.LocallyFresh() {
 				recordAdmission(cfg.Diagnostics, false)
@@ -409,7 +426,7 @@ func New(cfg Config) (*Adapter, error) {
 					return
 				}
 				defer complete()
-				if protected.OwnedGroup != nil && event.Channel == protected.OwnedGroup.Topic() {
+				if protected.OwnedGroup != nil && protected.OwnedGroup.matches(event.Channel) {
 					groupProof, err = protected.OwnedGroup.admit(policyCtx, owner, connected.reference, event)
 				} else {
 					worldEvent := event
@@ -450,12 +467,12 @@ func New(cfg Config) (*Adapter, error) {
 				}
 			}
 			if groupProof != nil {
-				if connected.delivery == nil || !protected.OwnedGroup.watch(owner, groupProof) {
+				if connected.delivery == nil || !protected.OwnedGroup.watch(owner, groupProof) ||
+					!connected.delivery.saveGroupProof(event.Channel, groupProof) {
 					recordAdmission(cfg.Diagnostics, false)
 					reply(upstream.SubscribeReply{}, upstream.ErrorPermissionDenied)
 					return
 				}
-				connected.delivery.group.Store(groupProof)
 			}
 			recordAdmission(cfg.Diagnostics, true)
 			if enableRecovery {
@@ -514,7 +531,7 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, errors.Join(err, stopErr)
 	}
 	var groupSend *ProtectedWorldConfig
-	if protected.AuthorizeOwnedGroupSend != nil {
+	if protected.AuthorizeOwnedGroupSend != nil || protected.ObserveTimedEventSend != nil {
 		groupSend = &protected
 	}
 	return &Adapter{

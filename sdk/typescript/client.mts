@@ -99,6 +99,40 @@ export interface PrivateMessage {
   readonly ordinal: string;
 }
 
+/** An authorized event and its exact native subscription topic.
+ * 已授权活动及其确切原生订阅主题。 */
+export interface TimedEvent {
+  readonly eventId: string;
+  readonly label: string;
+  readonly topic: string;
+  readonly opensAt: string;
+  readonly expiresAt: string;
+}
+
+/** A bounded view; partial never means the player has no other events.
+ * 有界结果；部分结果不表示玩家没有其他活动。 */
+export interface TimedEventWindow {
+  readonly events: readonly TimedEvent[];
+  readonly partial: boolean;
+}
+
+function instantOrder(v: string): string {
+  return v.slice(0, 19) + (v[19] === "." ? v.slice(20, -1) : "").padEnd(9, "0");
+}
+
+function timedEvent(value: unknown): TimedEvent {
+  if (!isObject(value) || !exactShape(value, ["eventId", "label", "topic", "opensAt", "expiresAt"]) ||
+      !isID(value.eventId) || typeof value.label !== "string" || value.label.length === 0 ||
+      encoder.encode(value.label).byteLength > 128 || typeof value.topic !== "string" ||
+      !isUTCInstant(value.opensAt) || !isUTCInstant(value.expiresAt) || instantOrder(value.opensAt) >= instantOrder(value.expiresAt)) {
+    throw new ProtocolError();
+  }
+  const slices = value.topic.split(":");
+  if (slices.length !== 5 || slices[0] !== "timed-event" || slices[1] !== "v1" ||
+      !isID(slices[2]) || !isID(slices[3]) || slices[4] !== value.eventId) throw new ProtocolError();
+  return {eventId: value.eventId, label: value.label, topic: value.topic, opensAt: value.opensAt, expiresAt: value.expiresAt};
+}
+
 function isPrivateCursor(value: unknown): value is string {
   return typeof value === "string" && value.length <= 384 && !/[^A-Za-z0-9_-]/.test(value);
 }
@@ -124,7 +158,8 @@ const statuses = {
   503: ["unavailable", "retry_with_backoff"],
 } as const;
 
-type CanonicalFailure = (typeof statuses)[keyof typeof statuses];
+const ephemeralUnconfirmed = ["publication_unconfirmed", "no_retry"] as const;
+type CanonicalFailure = (typeof statuses)[keyof typeof statuses] | typeof ephemeralUnconfirmed;
 
 /** A recognized, sanitized server failure. A 404 never distinguishes absence from concealment.
  * 已识别且不含内部细节的服务端错误；404 不区分资源不存在和被隐藏。 */
@@ -485,6 +520,39 @@ export class NexVoxRestClient {
     if (!isObject(value) || !exactShape(value, ["marked"]) || value.marked !== true) throw new ProtocolError();
   }
 
+  /** Discover the bounded active-event window using the current World session.
+   * 使用当前世界会话发现有界活动窗口。 */
+  async listTimedEvents(signal?: AbortSignal): Promise<TimedEventWindow> {
+    const value = await this.#request(this.#origin + "/v1/chat/events", {method: "GET"}, 200, 8192, signal);
+    if (!isObject(value) || !exactShape(value, ["events", "partial"]) || !Array.isArray(value.events) ||
+        value.events.length > 6 || typeof value.partial !== "boolean") throw new ProtocolError();
+    const events = value.events.map(timedEvent);
+    if (new Set(events.map((event) => event.eventId)).size !== events.length) throw new ProtocolError();
+    return {events, partial: value.partial};
+  }
+
+  /** Resolve an exact event while the caller can still subscribe to it.
+   * 在调用者仍有订阅权限时定位确切活动。 */
+  async getTimedEvent(eventId: string, signal?: AbortSignal): Promise<TimedEvent> {
+    if (!isID(eventId)) throw new TypeError("Invalid timed event ID.");
+    const event = timedEvent(await this.#request(this.#origin + "/v1/chat/events/" + eventId,
+      {method: "GET"}, 200, 4096, signal));
+    if (event.eventId !== eventId) throw new ProtocolError();
+    return event;
+  }
+
+  /** Submit once; a missing broker confirmation is not safe to retry automatically.
+   * 仅提交一次；中间件未确认时不可自动重试。 */
+  async sendTimedEventMessage(eventId: string, body: string, signal?: AbortSignal): Promise<string> {
+    if (!isID(eventId) || !body) throw new TypeError("Invalid timed event message.");
+    const result = await this.#request(this.#origin + "/v1/chat/events/" + eventId + "/messages", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: encodeBody(body),
+    }, 200, 256, signal, this.#token, true);
+    if (!isObject(result) || !exactShape(result, ["messageId", "delivery"]) ||
+        !isID(result.messageId) || result.delivery !== "ephemeral") throw new ProtocolError();
+    return result.messageId;
+  }
+
   #postPrivate(path: string, body: object, status: number, limit: number, signal?: AbortSignal,
       token: ClientOptions["privateBearerToken"] = this.#privateToken): Promise<unknown> {
     if (token === undefined) throw new TypeError("A separate private session provider is required.");
@@ -493,7 +561,7 @@ export class NexVoxRestClient {
     }, status, limit, signal, token);
   }
 
-  async #request(url: string, init: RequestInit, expected: number, limit: number, signal?: AbortSignal, provider = this.#token): Promise<unknown> {
+  async #request(url: string, init: RequestInit, expected: number, limit: number, signal?: AbortSignal, provider = this.#token, ephemeral = false): Promise<unknown> {
     signal?.throwIfAborted();
     const token = await provider(signal);
     signal?.throwIfAborted();
@@ -512,7 +580,8 @@ export class NexVoxRestClient {
     }
     signal?.throwIfAborted();
     if (response.status === expected) return value;
-    const failure = statuses[response.status as keyof typeof statuses];
+    const failure = ephemeral && response.status === 503 && isObject(value) && value.reason === ephemeralUnconfirmed[0]
+      ? ephemeralUnconfirmed : statuses[response.status as keyof typeof statuses];
     if (!failure || (init.method === "GET" && response.status === 409) ||
         !isObject(value) || !exactShape(value, ["reason", "retry"]) ||
         value.reason !== failure[0] || value.retry !== failure[1]) {

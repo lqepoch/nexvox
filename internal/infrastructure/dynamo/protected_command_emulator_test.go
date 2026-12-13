@@ -55,6 +55,10 @@ func TestAWSEmulatorProtectedNativePrivateInbox(t *testing.T) {
 	testOwnedNativeCommand(t, "inbox")
 }
 
+func TestAWSEmulatorProtectedNativeTimedEventControl(t *testing.T) {
+	testOwnedNativeCommand(t, "events")
+}
+
 func TestAWSEmulatorProtectedNativeLeasedWriter(t *testing.T) {
 	testOwnedNativeCommand(t, "leased")
 }
@@ -75,6 +79,7 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	t.Helper()
 	position := mode == "position"
 	inbox := mode == "inbox"
+	timed := mode == "events"
 	dynamic, leased, snapshot := mode == "directory", mode == "leased", mode == "snapshot" || position
 	due := mode == "due" || snapshot
 	if runtime.GOOS == "windows" {
@@ -89,14 +94,14 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		t.Fatal("formal executable is not an owned absolute path")
 	}
 	var calibration string
-	if !inbox && !dynamic && !leased && !due {
+	if !inbox && !timed && !dynamic && !leased && !due {
 		calibration = os.Getenv("NEXVOX_PROTECTED_NATIVE_WORLD_CALIBRATION")
 	}
 	budget := 22 * time.Second
 	if due {
 		budget = 29 * time.Second
 	}
-	if snapshot || inbox {
+	if snapshot || inbox || timed {
 		budget = 35 * time.Second
 	}
 	switch calibration {
@@ -173,7 +178,7 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	var privateAuthority, privateMessages string
 	var pairConfig map[string]any
 	var addReceiver, addSecond func() *emulatorAccessToken
-	if !leased && !due {
+	if !leased && !due && !timed {
 		privateAuthority = localfixture.PrivateTestTable(t, ctx, client)
 		if inbox {
 			privateMessages = localfixture.PrivateInboxTable(t, ctx, client, PrivateInboxIndex, inboxIndexPK, inboxIndexSK)
@@ -224,6 +229,9 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		"broker_endpoint": valkey.endpoint, "broker_ca_pem": valkey.ca, "broker_namespace": "protected-world-command",
 		"broker_username": "default", "broker_password": valkey.password,
 	}
+	var machineToken string
+	var outsider *emulatorAccessToken
+
 	if leased {
 		settings["world_role"] = "leased-writer-v1"
 	} else if due {
@@ -237,6 +245,27 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		}
 		delete(settings, "stream_arn")
 		delete(settings, "shard")
+	} else if timed {
+		id, token := ownedEventMachineClient(t, ctx, external)
+		machineToken = token
+		outsider = ownedEmulatorPoolUser(t, external.emulator, external.poolID, external.clientID, "formal-timed-outsider")
+		seedTimedOutsider(t, ctx, client, authority, directory, actor, outsider)
+		writer, _ := message.ParseID("formal-timed-event-writer")
+		scope, _ := channel.NewWorldScope(tenant, world)
+		control, err := NewTimedEventControl(client, authority, scope, writer, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := timedEventWriterKey(scope, writer)
+		for field, value := range control.writerAttributes() {
+			row[field] = value
+		}
+		if _, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: &authority, Item: row}); err != nil {
+			t.Fatal("owned formal event authority could not be provisioned", err)
+		}
+		settings["timed_events"] = map[string]string{
+			"app_client_id": id, "scope": ownedMachineScope, "writer_id": writer.String(), "writer_epoch": "1",
+		}
 	} else if inbox {
 		settings["private_inbox"] = pairConfig
 	} else {
@@ -280,6 +309,10 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 		}
 		return out
 	}
+	if timed {
+		verifyFormalTimedEventControl(t, post, external.token, machineToken)
+	}
+
 	if inbox {
 		verifyFormalPrivateInbox(t, ctx, client, privateAuthority, privateMessages, actor, cert.Certificate[0], address, post, external, addReceiver, addSecond)
 		if err := cmd.Process.Signal(os.Interrupt); err != nil {
@@ -306,7 +339,7 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	}
 	defer socket.Close()
 	readBudget := 6 * time.Second
-	if due {
+	if due || timed {
 		readBudget = 17 * time.Second
 	}
 	_ = socket.SetReadDeadline(time.Now().Add(readBudget))
@@ -351,6 +384,71 @@ func testOwnedNativeCommand(t *testing.T, mode string) {
 	if s := command(&protocol.Command{Id: 3, Subscribe: &protocol.SubscribeRequest{Channel: "foreign"}}); s.Error == nil {
 		t.Fatal("formal command admitted an unrelated topic")
 	}
+	if timed {
+		get := func(path, bearer string, expect int) map[string]any {
+			t.Helper()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+address+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != expect {
+				t.Fatalf("event GET returned %d, wanted %d", resp.StatusCode, expect)
+			}
+			out := make(map[string]any)
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+		peerSession := post(httpapi.ProtectedExchangePath, outsider.token, "", `{"characterId":"timed-outsider-character"}`, http.StatusCreated)
+		peer, _ := peerSession["sessionToken"].(string)
+		if peer == "" || peer == token {
+			t.Fatal("could not establish an independent player session")
+		}
+		peerSocket, _, err := dialer.DialContext(ctx, "wss://"+address+"/connection/websocket", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peerSocket.Close()
+		_ = peerSocket.SetReadDeadline(time.Now().Add(13 * time.Second))
+		peerCommand := func(input *protocol.Command) *protocol.Reply {
+			t.Helper()
+			data, err := protocol.NewJSONCommandEncoder().Encode(input)
+			if err != nil || peerSocket.WriteMessage(websocket.TextMessage, data) != nil {
+				t.Fatal("outsider native command could not be written")
+			}
+			kind, wire, err := peerSocket.ReadMessage()
+			if err != nil || kind != websocket.TextMessage {
+				t.Fatal("outsider did not receive a native reply", err)
+			}
+			reply, err := protocol.NewJSONReplyDecoder(wire).Decode()
+			if err != nil || reply == nil || reply.Id != input.Id {
+				t.Fatal("outsider received an invalid reply", err)
+			}
+			return reply
+		}
+		if r := peerCommand(&protocol.Command{Id: 1, Connect: &protocol.ConnectRequest{Token: peer}}); r.Error != nil || r.Connect == nil {
+			t.Fatal("independent player could not connect")
+		}
+		denyPeer := func(topic string) {
+			t.Helper()
+			if r := peerCommand(&protocol.Command{Id: 2, Subscribe: &protocol.SubscribeRequest{Channel: topic}}); r.Error == nil {
+				t.Fatal("independent unassigned player obtained a subscription")
+			}
+		}
+		verifyFormalTimedEventDataPlane(t, ctx, client, authority, actor, post, get, command, read, machineToken, token, peer, topic, address, cert.Certificate[0], valkey, denyPeer)
+		_ = peerSocket.Close()
+
+		finishOwnedNativeCommand(t, cmd, socket, errOut)
+		return
+	}
+
 	var gateway *websocket.Conn
 	var stopGateway func()
 	if !dynamic && !due && calibration == "" {

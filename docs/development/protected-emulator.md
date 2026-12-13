@@ -77,11 +77,42 @@ A successful response means the ephemeral broker operation was confirmed,
 not durable storage, delivery to every socket, or a retry key. This local
 fixture does not opt into a group production profile.
 
+## Optional timed event channels
+
+On the combined, owned loopback profile, add `timed_events` instead of
+`group_test`. The exact command tenant/world is the event scope:
+
+```json
+{
+  "timed_events": {
+    "app_client_id": "dedicated-machine-client-id",
+    "scope": "nexvox-event-control/manage",
+    "writer_id": "event-workload",
+    "writer_epoch": "1"
+  }
+}
+```
+
+Use a dedicated Cognito client-credentials app client and scope distinct from
+the player app. Keep the client secret on the game service, not in the NexVox
+config or player SDK. An operator must provision the scoped, enabled writer
+epoch in the existing authority table; the command never grants management
+on startup. See the owned timed-event integration fixture for the grant setup,
+and [the API contract](../../api/openapi/nexvox-v1.json) for machine control
+at `/v1/control/chat/events` and protected player operations at `/v1/chat/events`.
+
+The shared signed-emulator runner tests a real machine token, player session,
+TLS WebSocket, and delayed Valkey publication after the event deadline. Expiry
+does not depend on DynamoDB removing items. Discovery is a bounded active-event
+window rather than a complete catalog, and sending is ephemeral with no automatic
+retry. This profile does not qualify production AWS, multiple worlds, or engine
+clients.
+
 ### Receiver-only World gateway
 
 For an owned second gateway on the same authority and TLS Valkey namespace, set
 `world_role` to `gateway-v1` and omit `messages_table`, `stream_arn`,
-`shard`, `private_test`, and `group_test`. It exchanges and binds sessions
+`shard`, `private_test`, `group_test`, and `timed_events`. It exchanges and binds sessions
 and receives authorized World publications, but does not mount the World send
 route or construct a Streams reader. Omit `world_role` to retain the existing
 combined test fixture; all three write/stream fields remain required there.

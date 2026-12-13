@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -26,15 +27,45 @@ func NewProtectedGroupTestHandler(route channel.RoutingKey, timeout time.Duratio
 	default:
 		return nil, ErrUnavailable
 	}
-	if !route.Valid() || timeout <= 0 || timeout > 3*time.Second || publish == nil {
+	if !route.Valid() {
+		return nil, ErrUnavailable
+	}
+	return newProtectedGroupIngress(timeout, publish, func(path string) (channel.RoutingKey, bool) {
+		return route, path == GroupTestSendPath
+	})
+}
+
+// NewTimedEventSendHandler accepts an ephemeral player message for an exact event in the configured scope.
+// NewTimedEventSendHandler 为已配置范围内的确切活动接收临时玩家消息。
+func NewTimedEventSendHandler(scope channel.ChannelScope, timeout time.Duration,
+	publish func(context.Context, string, channel.RoutingKey, string) (message.ID, error)) (http.Handler, error) {
+	if !scope.Valid() {
+		return nil, ErrUnavailable
+	}
+	return newProtectedGroupIngress(timeout, publish, func(path string) (channel.RoutingKey, bool) {
+		leaf, prefix := strings.CutPrefix(path, TimedEventPlayerPath+"/")
+		raw, suffix := strings.CutSuffix(leaf, "/messages")
+		id, err := channel.ParseChannelID(raw)
+		if !prefix || !suffix || err != nil {
+			return channel.RoutingKey{}, false
+		}
+		return channel.NewRoutingKey(channel.KindEvent, scope, id)
+	})
+}
+
+func newProtectedGroupIngress(timeout time.Duration, publish func(context.Context, string, channel.RoutingKey, string) (message.ID, error),
+	pick func(string) (channel.RoutingKey, bool)) (http.Handler, error) {
+	if timeout <= 0 || timeout > 3*time.Second || publish == nil {
 		return nil, ErrUnavailable
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
-		if r.URL.Path != GroupTestSendPath || r.URL.EscapedPath() != GroupTestSendPath {
+		route, exact := pick(r.URL.Path)
+		if !exact || r.URL.Path != r.URL.EscapedPath() {
 			writeFailure(w, ErrNotFound)
 			return
 		}
+
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			writeJSON(w, http.StatusMethodNotAllowed, publicError{"invalid_request", "no_retry"})

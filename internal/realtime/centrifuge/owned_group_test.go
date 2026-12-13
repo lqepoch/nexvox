@@ -80,14 +80,14 @@ func TestOwnedGroupRecheckIgnoresReplacedActorAndNeverRenews(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	group.watched[account] = ownedGroupProof{actor: actor, version: version, until: now.Add(time.Second)}
+	group.watched[ownedGroupSubject{group.route, account}] = ownedGroupProof{actor: actor, version: version, until: now.Add(time.Second)}
 	done := make(chan struct{})
 	go func() { group.checkWatched(t.Context(), now); close(done) }()
 	<-oldAnswer
 	actor.Generation++
 	newProof := ownedGroupProof{actor: actor, version: version, until: now.Add(time.Second)}
 	group.mu.Lock()
-	group.watched[account] = newProof
+	group.watched[ownedGroupSubject{group.route, account}] = newProof
 	group.mu.Unlock()
 	close(release)
 	<-done
@@ -98,7 +98,7 @@ func TestOwnedGroupRecheckIgnoresReplacedActorAndNeverRenews(t *testing.T) {
 	group.checkWatched(t.Context(), now)
 	unavailable.Store(false)
 	group.checkWatched(t.Context(), now)
-	if group.ObservedRemovals() != 0 || group.deliver(&newProof, newProof.until) || group.watched[account].until != newProof.until {
+	if group.ObservedRemovals() != 0 || group.deliver(&newProof, newProof.until) || group.watched[ownedGroupSubject{group.route, account}].until != newProof.until {
 		t.Fatal("an authority outage or successful recheck extended a proof")
 	}
 }
@@ -117,7 +117,7 @@ func TestOwnedGroupFencesOnDifferentPositiveMembershipVersion(t *testing.T) {
 	}
 	now := time.Now()
 	p := ownedGroupProof{actor: actor, version: old, until: now.Add(time.Second)}
-	g.watched[account] = p
+	g.watched[ownedGroupSubject{g.route, account}] = p
 	if !g.deliver(&p, now) {
 		t.Fatal("expected exact initial member")
 	}
@@ -144,9 +144,9 @@ func TestOwnedGroupRenewalCannotReopenAnExpiredOrRotatedWatch(t *testing.T) {
 		}
 		if expireDuringRead {
 			g.mu.Lock()
-			current := g.watched[account]
+			current := g.watched[ownedGroupSubject{g.route, account}]
 			current.until = time.Now().Add(-time.Millisecond)
-			g.watched[account] = current
+			g.watched[ownedGroupSubject{g.route, account}] = current
 			g.mu.Unlock()
 		}
 		return version, nil
@@ -161,15 +161,15 @@ func TestOwnedGroupRenewalCannotReopenAnExpiredOrRotatedWatch(t *testing.T) {
 	}
 	now := time.Now()
 	original := ownedGroupProof{actor: actor, version: version, until: now.Add(300 * time.Millisecond), sessionUntil: now.Add(500 * time.Millisecond), stamp: 1}
-	g.watched[account], g.lastStamp = original, 1
+	g.watched[ownedGroupSubject{g.route, account}], g.lastStamp = original, 1
 	unavailable = true
 	g.checkWatched(t.Context(), now)
-	if !g.watched[account].until.Equal(original.until) {
+	if !g.watched[ownedGroupSubject{g.route, account}].until.Equal(original.until) {
 		t.Fatal("an unavailable recheck advanced the authority lease")
 	}
 	unavailable = false
 	g.checkWatched(t.Context(), now)
-	if !g.watched[account].until.Equal(original.sessionUntil) ||
+	if !g.watched[ownedGroupSubject{g.route, account}].until.Equal(original.sessionUntil) ||
 		!g.deliver(&original, original.until) || g.deliver(&original, original.sessionUntil) {
 		t.Fatal("unchanged authority did not extend only group freshness before the hard session expiry")
 	}
@@ -185,5 +185,52 @@ func TestOwnedGroupRenewalCannotReopenAnExpiredOrRotatedWatch(t *testing.T) {
 	if !g.watch(parent, &rejoined) || rejoined.stamp == original.stamp ||
 		g.deliver(&original, time.Now()) || !g.deliver(&rejoined, time.Now()) {
 		t.Fatal("the original subscription borrowed a later watch of the unchanged grant")
+	}
+}
+
+func TestTimedEventGroupCutoffDoesNotFenceUnrelatedRoute(t *testing.T) {
+	now := time.Now()
+	cutoff := now.Add(500 * time.Millisecond)
+	event, _ := channel.ParseWorldRoutingKey(channel.KindEvent, "owned-tenant", "world", "event-a")
+	control, _ := channel.ParseWorldRoutingKey(channel.KindEvent, "owned-tenant", "world", "event-b")
+	foreign, _ := channel.ParseWorldRoutingKey(channel.KindEvent, "foreign-tenant", "world", "event-a")
+	account, _ := identity.ParseUserID("current")
+	actor := identity.ProtectedActor{Tenant: event.Scope().Tenant(), World: event.Scope().World(), Account: account}
+	eventVersion := channel.GroupMembershipVersion{Definition: 1, Member: 2, EventUntil: cutoff}
+	controlVersion := channel.GroupMembershipVersion{Definition: 1, Member: 2, EventUntil: now.Add(time.Minute)}
+	g, err := NewTimedEventGroups(event.Scope(), func(_ context.Context, _ identity.ProtectedActor, key channel.RoutingKey) (channel.GroupMembershipVersion, error) {
+		if key == event {
+			return eventVersion, nil
+		}
+		if key == control {
+			return controlVersion, nil
+		}
+		return channel.GroupMembershipVersion{}, identity.ErrUnauthenticated
+	}, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventTopic, _ := TimedEventTopic(event)
+	foreignTopic, _ := TimedEventTopic(foreign)
+	if got, ok := g.resolve(eventTopic); !ok || got != event || g.matches(foreignTopic) || g.matches("v1:ev:owned-tenant:world:event-a") {
+		t.Fatal("timed event topic was not exact or isolated")
+	}
+	eventProof := ownedGroupProof{route: event, actor: actor, version: eventVersion, until: now.Add(200 * time.Millisecond), sessionUntil: now.Add(time.Second), hardUntil: cutoff, stamp: 1}
+	controlProof := ownedGroupProof{route: control, actor: actor, version: controlVersion, until: now.Add(time.Second), sessionUntil: now.Add(time.Second), hardUntil: controlVersion.EventUntil, stamp: 2}
+	ek, ck := g.proofSubject(&eventProof), g.proofSubject(&controlProof)
+	g.watched[ek], g.watched[ck] = eventProof, controlProof
+	g.checkWatched(t.Context(), now)
+	if !g.watched[ek].until.Equal(cutoff) || !g.deliver(&eventProof, cutoff.Add(-time.Nanosecond)) ||
+		g.deliver(&eventProof, cutoff) || !g.deliver(&controlProof, cutoff) {
+		t.Fatal("renewal ignored the hard cutoff or fenced the unrelated route")
+	}
+	if g.deliver(&eventProof, cutoff.Add(-time.Nanosecond)) {
+		t.Fatal("a wall-clock rollback revived the expired native subscription")
+	}
+	g.mu.Lock()
+	g.fenceLocked(ek, cutoff)
+	g.mu.Unlock()
+	if !g.deliver(&controlProof, cutoff) {
+		t.Fatal("one route's authoritative revocation closed an unrelated subscription")
 	}
 }

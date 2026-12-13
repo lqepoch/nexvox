@@ -22,3 +22,4 @@
 - [Accepted target, not enabled: durable private-send acceptance and expiry](ADR-0020-private-acceptance-linearization.md)
 - [Proposed: self-service chat connection management](ADR-0021-self-chat-connections.md)
 - [Proposed: private conversation inbox with current viewer authority](ADR-0022-private-conversation-inbox.md)
+- [Proposed: timed event channels with authoritative cutoff](ADR-0023-timed-event-channels.md)

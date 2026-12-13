@@ -33,9 +33,14 @@ func (a *Adapter) SendOwnedGroup(ctx context.Context, credential string, route c
 	}
 	var zero message.ID
 	if a == nil || ctx == nil || a.ownedGroupSend == nil || a.ownedGroup == nil ||
-		route != a.ownedGroup.route || credential == "" || len(body) > publication.MaxBytes {
+		credential == "" || len(body) > publication.MaxBytes {
 		return zero, send.ErrDenied
 	}
+	topic, accepted := a.ownedGroup.wireFor(route)
+	if !accepted {
+		return zero, send.ErrDenied
+	}
+
 	owner, complete := a.ownedGroupSend.acquire()
 	if owner == nil {
 		return zero, send.ErrUnavailable
@@ -58,12 +63,32 @@ func (a *Adapter) SendOwnedGroup(ctx context.Context, credential string, route c
 	if call.Err() != nil || owner.Err() != nil || !time.Now().Before(initial.ExpiresAt) {
 		return zero, send.ErrDenied
 	}
-	if err := a.ownedGroupSend.AuthorizeOwnedGroupSend(call, initial.Actor, route); err != nil {
-		if errors.Is(err, identity.ErrUnauthenticated) {
+	if route.Kind() == channel.KindEvent {
+		if a.ownedGroupSend.ObserveTimedEventSend == nil {
 			return zero, send.ErrDenied
 		}
-		return zero, send.ErrUnavailable
+		version, err := a.ownedGroupSend.ObserveTimedEventSend(call, initial.Actor, route)
+		if errors.Is(err, identity.ErrUnauthenticated) || err == nil && !version.ValidAt(route.Kind(), time.Now()) {
+			return zero, send.ErrDenied
+		}
+		if err != nil {
+			return zero, send.ErrUnavailable
+		}
+		var end context.CancelFunc
+		call, end = context.WithDeadline(call, version.EventUntil)
+		defer end()
+	} else {
+		if a.ownedGroupSend.AuthorizeOwnedGroupSend == nil {
+			return zero, send.ErrDenied
+		}
+		if err := a.ownedGroupSend.AuthorizeOwnedGroupSend(call, initial.Actor, route); err != nil {
+			if errors.Is(err, identity.ErrUnauthenticated) {
+				return zero, send.ErrDenied
+			}
+			return zero, send.ErrUnavailable
+		}
 	}
+
 	active, err := ref.Revalidate(call)
 	now := time.Now()
 	if err != nil || active.Actor != initial.Actor || call.Err() != nil || owner.Err() != nil ||
@@ -85,7 +110,7 @@ func (a *Adapter) SendOwnedGroup(ctx context.Context, credential string, route c
 	if call.Err() != nil || owner.Err() != nil || !time.Now().Before(active.ExpiresAt) {
 		return zero, send.ErrUnavailable
 	}
-	if err := a.PublishOwnedGroup(call, a.ownedGroup, payload); err != nil || call.Err() != nil ||
+	if err := a.publishJSON(call, topic, nil, payload); err != nil || call.Err() != nil ||
 		owner.Err() != nil || !time.Now().Before(active.ExpiresAt) {
 		return zero, send.ErrUnavailable
 	}

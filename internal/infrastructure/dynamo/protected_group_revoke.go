@@ -35,7 +35,7 @@ type GroupRemovalOwner struct {
 // NewGroupRemovalOwner pins one trusted operator-owned route; it does not create authorization rows.
 // NewGroupRemovalOwner 固定一个可信运营方频道；不创建授权记录。
 func NewGroupRemovalOwner(table string, client protectedGroupWriter, route channel.RoutingKey, writer message.ID, epoch uint64) (*GroupRemovalOwner, error) {
-	if client == nil || !validSessionAuthorityTable(table) || !route.Valid() || !groupAdmissionKind(route.Kind()) || writer.String() == "" || epoch == 0 {
+	if client == nil || !validSessionAuthorityTable(table) || !route.Valid() || (!groupAdmissionKind(route.Kind()) || route.Kind() == channel.KindEvent) || writer.String() == "" || epoch == 0 {
 		return nil, identity.ErrInvalidConfig
 	}
 	return &GroupRemovalOwner{table: table, client: client, route: route, writer: writer, epoch: epoch}, nil
@@ -66,7 +66,7 @@ func (g *GroupRemovalOwner) Revoke(ctx context.Context, member identity.Protecte
 	writerFields, writerValues := groupRouteNames(), groupRouteValues(g.route, protectedGroupWriterSchema)
 	writerFields["#owner"], writerFields["#epoch"], writerFields["#enabled"] = "owner", "epoch", "enabled"
 	writerValues[":owner"], writerValues[":epoch"], writerValues[":yes"] = str(g.writer.String()), protectedUint(g.epoch), yes
-	defFields, defValues := groupRouteNames(), groupRouteValues(g.route, protectedGroupDefinitionSchema)
+	defFields, defValues := groupRouteNames(), groupRouteValues(g.route, protectedDefinitionSchema(g.route.Kind()))
 	defFields["#revision"], defFields["#active"] = "revision", "active"
 	defValues[":definition"], defValues[":yes"] = protectedUint(definition), yes
 	memberFields, memberValues := groupRouteNames(), groupRouteValues(g.route, protectedGroupMemberSchema)

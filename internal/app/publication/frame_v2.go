@@ -53,6 +53,8 @@ func EncodeGroupPlayerV2(route channel.RoutingKey, sender string, envelope messa
 		name = "party"
 	case channel.KindRaid:
 		name = "raid"
+	case channel.KindEvent:
+		name = "event"
 	default:
 		return nil, ErrPayload
 	}
